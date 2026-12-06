@@ -15,9 +15,12 @@
 //! repeats until no open edge has a vertex to close it; the angle repair that
 //! follows every round takes the new triangles into its window.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use earthmesh_mesh::{lonlat_degrees_to_unit_xyz, xyz_points_to_lonlat_degrees, CartesianPoint};
+use earthmesh_mesh::{
+    is_ngrmm, lonlat_degrees_to_unit_xyz, spherical_polygon_signed_area_unit,
+    xyz_points_to_lonlat_degrees, CartesianPoint,
+};
 
 use super::RedGreenMesh;
 
@@ -26,6 +29,7 @@ use super::RedGreenMesh;
 /// appended and inherit their parent's refinement depth.
 pub fn close_hanging_vertices(mesh: &mut RedGreenMesh) -> usize {
     let mut splits = 0;
+    let mut touched_cells = BTreeSet::new();
     // A sweep splits every triangle with a hanging vertex once; a triangle
     // with two takes two sweeps. Each split closes a hanging vertex and opens
     // none, so the sweeps end; the bound guards a misread geometry test.
@@ -35,10 +39,16 @@ pub fn close_hanging_vertices(mesh: &mut RedGreenMesh) -> usize {
             break;
         }
         for (triangle, slot, hanging) in found {
+            let corners = mesh.cells_on_triangle[triangle];
+            for corner in corners {
+                touched_cells.insert(corner);
+            }
+            touched_cells.insert(hanging);
             split(mesh, triangle, slot, hanging);
             splits += 1;
         }
     }
+    sort_touched_cells(mesh, &touched_cells);
     splits
 }
 
@@ -162,6 +172,84 @@ fn split(mesh: &mut RedGreenMesh, triangle: usize, slot: usize, m: usize) {
     mesh.n_triangles_on_cell[m] += 1;
 }
 
+fn sort_touched_cells(mesh: &mut RedGreenMesh, touched_cells: &BTreeSet<usize>) {
+    for &cell in touched_cells {
+        if cell < 2 || cell >= mesh.triangles_on_cell.len() {
+            continue;
+        }
+        let num_inter = mesh
+            .n_triangles_on_cell
+            .get(cell)
+            .copied()
+            .unwrap_or(0)
+            .min(mesh.triangles_on_cell[cell].len());
+        if num_inter <= 1 {
+            continue;
+        }
+        let input = mesh.triangles_on_cell[cell][..num_inter].to_vec();
+        let mut neighbor_degree = vec![0_usize; num_inter];
+        for j in 0..num_inter {
+            for next_pos in 0..num_inter {
+                if next_pos != j
+                    && is_ngrmm(
+                        mesh.cells_on_triangle[input[j]],
+                        mesh.cells_on_triangle[input[next_pos]],
+                    )
+                    .is_some()
+                {
+                    neighbor_degree[j] += 1;
+                }
+            }
+        }
+        let start_pos = neighbor_degree.iter().position(|&d| d == 1).unwrap_or(0);
+        let mut sorted = Vec::with_capacity(num_inter);
+        let mut used = vec![false; num_inter];
+        let mut ref_triangle = input[start_pos];
+        sorted.push(ref_triangle);
+        used[start_pos] = true;
+        while sorted.len() < num_inter {
+            let mut found = false;
+            for j in 0..num_inter {
+                if !used[j]
+                    && is_ngrmm(
+                        mesh.cells_on_triangle[ref_triangle],
+                        mesh.cells_on_triangle[input[j]],
+                    )
+                    .is_some()
+                {
+                    ref_triangle = input[j];
+                    sorted.push(ref_triangle);
+                    used[j] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if let Some((j, &candidate)) = input.iter().enumerate().find(|(idx, _)| !used[*idx])
+                {
+                    ref_triangle = candidate;
+                    sorted.push(ref_triangle);
+                    used[j] = true;
+                } else {
+                    break;
+                }
+            }
+        }
+        if sorted.iter().all(|&t| t < mesh.triangle_points.len()) {
+            let polygon_xyz = sorted
+                .iter()
+                .map(|&t| lonlat_degrees_to_unit_xyz(mesh.triangle_points[t]))
+                .collect::<Vec<_>>();
+            if let Some(area) = spherical_polygon_signed_area_unit(&polygon_xyz) {
+                if area > 0.0 {
+                    sorted.reverse();
+                }
+            }
+        }
+        mesh.triangles_on_cell[cell] = sorted;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,10 +310,104 @@ mod tests {
         assert_eq!(mesh.n_triangles_on_cell[5], 4);
         assert!(mesh.triangles_on_cell[3].contains(&5));
         assert!(!mesh.triangles_on_cell[3].contains(&2));
+        for pair in mesh.triangles_on_cell[5].windows(2) {
+            assert!(
+                is_ngrmm(
+                    mesh.cells_on_triangle[pair[0]],
+                    mesh.cells_on_triangle[pair[1]],
+                )
+                .is_some(),
+                "touched cell 5 ring must stay edge-adjacent: {:?}",
+                mesh.triangles_on_cell[5]
+            );
+        }
+        assert!(
+            is_ngrmm(
+                mesh.cells_on_triangle[*mesh.triangles_on_cell[5].last().unwrap()],
+                mesh.cells_on_triangle[mesh.triangles_on_cell[5][0]],
+            )
+            .is_some(),
+            "touched cell 5 ring must close cyclically: {:?}",
+            mesh.triangles_on_cell[5]
+        );
         assert_eq!(
             close_hanging_vertices(&mut mesh),
             0,
             "nothing hangs any more"
         );
+    }
+
+    #[test]
+    fn two_hanging_edges_sharing_an_endpoint_preserve_cyclic_ring_order() {
+        let p = |lon: f64, lat: f64| LonLatDegrees::new(lon, lat);
+        // Shared endpoint `2` at origin (0, 0).
+        // Whole triangle [2, 3, 4] has two hanging edges meeting at `2`:
+        // - edge 2-3 split at 5 = (0.5, 0.0) across [3, 5, 6] and [5, 2, 6]
+        // - edge 4-2 split at 7 = (0.0, 0.5) across [2, 7, 8] and [7, 4, 8]
+        // Triangle [2, 6, 8] closes the fan around `2`.
+        let cell_points = vec![
+            p(0.0, 0.0),
+            p(0.0, 0.0),
+            p(0.0, 0.0),  // 2: shared endpoint
+            p(1.0, 0.0),  // 3
+            p(0.0, 1.0),  // 4
+            p(0.5, 0.0),  // 5: hanging on 2-3
+            p(0.5, -1.0), // 6
+            p(0.0, 0.5),  // 7: hanging on 4-2
+            p(-1.0, 0.5), // 8
+        ];
+        // Deliberately push triangles in an order where [2, 6, 8] sits between
+        // [5, 2, 6] and [2, 3, 4], while [2, 7, 8] comes first around `2`.
+        let cells_on_triangle = vec![
+            [1, 1, 1],
+            [1, 1, 1],
+            [2, 3, 4],
+            [2, 6, 8],
+            [5, 2, 6],
+            [2, 7, 8],
+            [3, 5, 6],
+            [7, 4, 8],
+        ];
+        let mut triangles_on_cell = vec![Vec::new(); cell_points.len()];
+        for (triangle, corners) in cells_on_triangle.iter().enumerate().skip(2) {
+            for &cell in corners {
+                triangles_on_cell[cell].push(triangle);
+            }
+        }
+        let n_triangles_on_cell = triangles_on_cell.iter().map(Vec::len).collect();
+        let mut mesh = RedGreenMesh {
+            num_vertex: 1,
+            num_center: 1,
+            triangle_points: vec![p(0.0, 0.0); cells_on_triangle.len()],
+            cell_points,
+            cells_on_triangle,
+            triangles_on_cell,
+            n_triangles_on_cell,
+            green_parents: Vec::new(),
+            refinement_levels: vec![1; 8],
+        };
+
+        assert_eq!(close_hanging_vertices(&mut mesh), 2);
+        let ring = &mesh.triangles_on_cell[2];
+        assert_eq!(ring.len(), 4);
+        for pair in ring.windows(2) {
+            assert!(
+                is_ngrmm(
+                    mesh.cells_on_triangle[pair[0]],
+                    mesh.cells_on_triangle[pair[1]],
+                )
+                .is_some(),
+                "shared endpoint ring must stay edge-adjacent: {ring:?}"
+            );
+        }
+        assert!(
+            is_ngrmm(
+                mesh.cells_on_triangle[*ring.last().unwrap()],
+                mesh.cells_on_triangle[ring[0]],
+            )
+            .is_some(),
+            "shared endpoint ring must close cyclically: {ring:?}"
+        );
+        assert_eq!(close_hanging_vertices(&mut mesh), 0);
     }
 }

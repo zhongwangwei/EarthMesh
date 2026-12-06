@@ -41,25 +41,6 @@ pub fn patchid_mesh_from_selected_domain(
     let mut lat_n = Vec::with_capacity(nlat);
     let mut lat_s = Vec::with_capacity(nlat);
     let mut latitude = Vec::with_capacity(nlat);
-    let nlat_i32 = i32::try_from(nlat).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("latitude count {nlat} does not fit i32"),
-        )
-    })?;
-    let can_descend_from_maxlat = maxlat_dm_area - nlat_i32 + 1 >= 1;
-    let can_ascend_from_maxlat = maxlat_dm_area >= 0
-        && usize::try_from(maxlat_dm_area + nlat_i32)
-            .map(|end| end < lat_vertex.len() && end <= lat_i.len())
-            .unwrap_or(false);
-    if !can_descend_from_maxlat && !can_ascend_from_maxlat {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "patchtype latitude window maxlat {maxlat_dm_area} cannot cover {nlat} rows in source order"
-            ),
-        ));
-    }
     for lat_offset in 0..nlat {
         let lat_offset_i32 = i32::try_from(lat_offset).map_err(|_| {
             io::Error::new(
@@ -67,11 +48,12 @@ pub fn patchid_mesh_from_selected_domain(
                 format!("latitude offset {lat_offset} does not fit i32"),
             )
         })?;
-        let source_lat_i32 = if can_descend_from_maxlat {
-            maxlat_dm_area - lat_offset_i32
-        } else {
-            maxlat_dm_area + lat_offset_i32
-        };
+        let source_lat_i32 = maxlat_dm_area.checked_add(lat_offset_i32).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("latitude index {maxlat_dm_area} + {lat_offset_i32} overflows i32"),
+            )
+        })?;
         let source_lat = usize_from_i32_nonnegative(source_lat_i32, "Dmlats_source")?;
         lat_n.push(lookup_f64(lat_vertex, source_lat, "lat_vertex")?);
         lat_s.push(lookup_f64(lat_vertex, source_lat + 1, "lat_vertex")?);

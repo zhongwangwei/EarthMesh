@@ -35,6 +35,22 @@ pub fn write_regional_gridfile(
     )
 }
 
+pub(crate) fn align_mask_postproc_hard_demand(
+    demand: &[bool],
+    raw_points: usize,
+    padded_points: usize,
+) -> std::borrow::Cow<'_, [bool]> {
+    let shift = padded_points.saturating_sub(raw_points);
+    if shift > 0 && demand.len() == raw_points {
+        let mut shifted = Vec::with_capacity(padded_points);
+        shifted.resize(shift, false);
+        shifted.extend_from_slice(demand);
+        std::borrow::Cow::Owned(shifted)
+    } else {
+        std::borrow::Cow::Borrowed(demand)
+    }
+}
+
 pub fn write_regional_gridfile_with_refine_levels(
     global_gridfile: impl AsRef<Path>,
     regional_gridfile: impl AsRef<Path>,
@@ -43,9 +59,31 @@ pub fn write_regional_gridfile_with_refine_levels(
     m_refine_level: Option<&[i32]>,
     w_refine_level: Option<&[i32]>,
 ) -> io::Result<usize> {
+    let (kept, _) = write_regional_gridfile_with_refine_levels_and_demand(
+        global_gridfile,
+        regional_gridfile,
+        region,
+        mode_grid,
+        m_refine_level,
+        w_refine_level,
+        None,
+    )?;
+    Ok(kept)
+}
+
+pub fn write_regional_gridfile_with_refine_levels_and_demand(
+    global_gridfile: impl AsRef<Path>,
+    regional_gridfile: impl AsRef<Path>,
+    region: &GridRegion,
+    mode_grid: &str,
+    m_refine_level: Option<&[i32]>,
+    w_refine_level: Option<&[i32]>,
+    hard_center_demand: Option<&[bool]>,
+) -> io::Result<(usize, Option<Vec<bool>>)> {
     let global_gridfile = global_gridfile.as_ref();
     let mesh = read_unstructured_mesh_netcdf(global_gridfile)?;
     let raw_layout = mask_postproc_layout_from_unstructured_mesh(&mesh, mode_grid)?;
+    let raw_points = raw_layout.ustr_points;
     let layout = ensure_leading_mask_postproc_placeholder(raw_layout);
     let mut is_in_domain = vec![-1i32; layout.ustr_points];
     let mut kept = 0usize;
@@ -83,7 +121,24 @@ pub fn write_regional_gridfile_with_refine_levels(
         &report.mesh,
         final_metadata.slices(),
     )?;
-    Ok(kept)
+    let clipped_demand = hard_center_demand.map(|demand| {
+        let aligned = align_mask_postproc_hard_demand(demand, raw_points, layout.ustr_points);
+        let clipped_points = if mode_grid.trim() == "tri" {
+            report.mesh.m_points.len()
+        } else {
+            report.mesh.w_points.len()
+        };
+        let prefix = clipped_points.saturating_sub(kept);
+        let mut out = Vec::with_capacity(clipped_points);
+        out.resize(prefix, false);
+        for i in 2..layout.ustr_points {
+            if is_in_domain[i] == 1 {
+                out.push(aligned.get(i).copied().unwrap_or(false));
+            }
+        }
+        out
+    });
+    Ok((kept, clipped_demand))
 }
 
 fn regional_cell_inside(
@@ -246,5 +301,56 @@ mod tests {
             &GridRegion::Any(vec![]).prepared(),
             "hex"
         ));
+    }
+
+    #[test]
+    fn regional_clip_aligns_and_remaps_single_placeholder_hard_center_demand() {
+        let root = std::env::temp_dir().join(format!(
+            "earthmesh_regional_hard_demand_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state = earthmesh_mesh::gridinit_voronoi_state_canonical(2, 0, 1.0, 0.25, 100).unwrap();
+        let global = crate::gridfile_mesh_from_one_based_state(&state.grid, &state.tabs).unwrap();
+        let global_path = root.join("global.nc4");
+        let regional_path = root.join("regional.nc4");
+        crate::write_unstructured_mesh_netcdf(&global_path, &global).unwrap();
+
+        let region = GridRegion::Bbox {
+            west: -20.0,
+            east: 20.0,
+            south: -20.0,
+            north: 20.0,
+        };
+        let target_row = (1..global.w_points.len())
+            .find(|&row| region.contains(global.w_points[row].lon, global.w_points[row].lat))
+            .expect("hex cell inside bbox");
+        let target_lon = global.w_points[target_row].lon;
+        let target_lat = global.w_points[target_row].lat;
+
+        let mut demand = vec![false; global.w_points.len()];
+        demand[target_row] = true;
+
+        let (kept, clipped) = write_regional_gridfile_with_refine_levels_and_demand(
+            &global_path,
+            &regional_path,
+            &region,
+            "hex",
+            None,
+            None,
+            Some(&demand),
+        )
+        .unwrap();
+        let clipped = clipped.expect("remapped demand");
+        let regional_mesh = read_unstructured_mesh_netcdf(&regional_path).unwrap();
+        assert_eq!(clipped.len(), regional_mesh.w_points.len());
+        assert_eq!(clipped.iter().filter(|&&flag| flag).count(), 1);
+        let mapped_row = clipped.iter().position(|&flag| flag).unwrap();
+        assert!((regional_mesh.w_points[mapped_row].lon - target_lon).abs() < 1e-9);
+        assert!((regional_mesh.w_points[mapped_row].lat - target_lat).abs() < 1e-9);
+        assert!(kept > 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

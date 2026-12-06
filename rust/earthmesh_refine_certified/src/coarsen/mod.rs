@@ -1620,13 +1620,7 @@ pub fn rebuild_one_level_from_complete_mother_patches(
         };
     };
     let remap_certificate = remap.certify_hierarchy_2_to_1_average(&coarse, &grid);
-    if remap_certificate.negative_weights()
-        + remap_certificate.bad_row_sums()
-        + remap_certificate.bad_lineage_rows()
-        != 0
-        || remap_certificate.constant_closure_error() > remap_certificate.closure_tolerance()
-        || remap_certificate.global_area_closure_error() > remap_certificate.closure_tolerance()
-    {
+    if !remap_certificate.is_certified() {
         return HierarchyRebuildOutcome::UnsupportedCavity {
             reason: "complete hierarchy remap certificate has residuals".into(),
             mesh: grid,

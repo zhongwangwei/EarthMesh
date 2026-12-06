@@ -38,13 +38,16 @@ pub fn write_merit_hydro_region_close_masks(
             ),
         ));
     }
+    let query_windows = crate::merit_tile_selection::split_merit_query_bbox(bbox)?;
     let mut windows = Vec::new();
     for tile in &tiles {
-        // A selected tile may still not overlap the exact bbox window; skip it.
-        match read_merit_hydro_window(tile, bbox, stride) {
-            Ok(window) => windows.push(window),
-            Err(err) if err.kind() == io::ErrorKind::InvalidInput => continue,
-            Err(err) => return Err(err),
+        for &sub_bbox in &query_windows {
+            // A selected tile may still not overlap the exact bbox window; skip it.
+            match read_merit_hydro_window(tile, sub_bbox, stride) {
+                Ok(window) => windows.push(window),
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => continue,
+                Err(err) => return Err(err),
+            }
         }
     }
     if windows.is_empty() {

@@ -81,6 +81,16 @@ impl RemapCertificate {
     pub fn closure_tolerance(&self) -> f64 {
         self.closure_tolerance
     }
+    pub fn closure_ok(&self) -> bool {
+        self.constant_closure_error.is_finite()
+            && self.global_area_closure_error.is_finite()
+            && self.closure_tolerance.is_finite()
+            && self.constant_closure_error <= self.closure_tolerance
+            && self.global_area_closure_error <= self.closure_tolerance
+    }
+    pub fn is_certified(&self) -> bool {
+        self.negative_weights + self.bad_row_sums + self.bad_lineage_rows == 0 && self.closure_ok()
+    }
     pub(crate) fn target_fingerprint(&self) -> Option<u64> {
         self.target_fingerprint
     }
@@ -606,7 +616,7 @@ impl ConservativeRemap {
                     .sources
                     .iter()
                     .map(|&(_, weight)| {
-                        if weight < 0.0 {
+                        if !weight.is_finite() || weight < 0.0 {
                             negative_weights += 1;
                         }
                         weight
@@ -615,14 +625,21 @@ impl ConservativeRemap {
                 let error = (sum - 1.0).abs();
                 (
                     negative_weights,
-                    usize::from(error > closure_tolerance),
+                    usize::from(!error.is_finite() || error > closure_tolerance),
                     usize::from(!valid_lineage(row)),
                     error,
                 )
             })
             .reduce(
                 || (0, 0, 0, 0.0_f64),
-                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3.max(b.3)),
+                |a, b| {
+                    let error = if !a.3.is_finite() || !b.3.is_finite() {
+                        f64::NAN
+                    } else {
+                        a.3.max(b.3)
+                    };
+                    (a.0 + b.0, a.1 + b.1, a.2 + b.2, error)
+                },
             );
         RemapCertificate {
             rows: self.rows.len(),
@@ -1707,15 +1724,20 @@ mod tests {
                     .sources
                     .iter()
                     .map(|&(_, weight)| {
-                        if weight < 0.0 {
+                        if !weight.is_finite() || weight < 0.0 {
                             negative_weights += 1;
                         }
                         weight
                     })
                     .sum();
                 let error = (sum - 1.0).abs();
-                constant_closure_error = constant_closure_error.max(error);
-                if error > closure_tolerance {
+                constant_closure_error =
+                    if !constant_closure_error.is_finite() || !error.is_finite() {
+                        f64::NAN
+                    } else {
+                        constant_closure_error.max(error)
+                    };
+                if !error.is_finite() || error > closure_tolerance {
                     bad_row_sums += 1;
                 }
             }
@@ -1835,5 +1857,18 @@ mod tests {
                 candidate.active_vertex_slots().count()
             )
         );
+    }
+
+    #[test]
+    fn non_finite_remap_weight_fails_certification() {
+        let remap = ConservativeRemap::from_rows_for_test(vec![RemapRow {
+            target: 2,
+            sources: vec![(2, f64::NAN)],
+        }]);
+        let cert = remap.certify_spherical_overlap(4, 1);
+        assert_eq!(cert.negative_weights(), 1);
+        assert_eq!(cert.bad_row_sums(), 1);
+        assert!(!cert.closure_ok());
+        assert!(!cert.is_certified());
     }
 }

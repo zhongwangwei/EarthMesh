@@ -372,7 +372,11 @@ impl WorstCell {
     pub fn is_refinement_repairable(&self) -> bool {
         matches!(
             self.metric.as_str(),
-            "min_angle_deg" | "aspect_ratio" | "cell_edge_length_cv" | "angle_deviation_deg"
+            "min_angle_deg"
+                | "max_angle_deg"
+                | "aspect_ratio"
+                | "cell_edge_length_cv"
+                | "angle_deviation_deg"
         )
     }
 }
@@ -474,6 +478,7 @@ impl MeshQualityReport {
                         && !matches!(
                             gate.metric.as_str(),
                             "min_angle_deg"
+                                | "max_angle_deg"
                                 | "aspect_ratio_max"
                                 | "cell_edge_length_cv_max"
                                 | "angle_deviation_deg_max"
@@ -2029,6 +2034,8 @@ fn collect_worst_cells(
     input: &QualityMeshInput,
     th: &QualityThresholds,
 ) -> (Vec<WorstCell>, Vec<WorstCell>) {
+    let triangle_mesh =
+        !input.cells.is_empty() && input.cells.iter().all(|cell| cell.vertices.len() == 3);
     let mut scored: Vec<WorstCell> = Vec::new();
     for (ci, cell) in input.cells.iter().enumerate() {
         let Some(ring) = cell_ring(input, cell) else {
@@ -2046,7 +2053,7 @@ fn collect_worst_cells(
             Ok(area) if area.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM <= 1.0e-12 => {
                 ("zero_area".to_string(), 0.0, QualityLevel::Fail)
             }
-            Ok(area) => match worst_local_shape_defect(&ring, area, th) {
+            Ok(area) => match worst_local_shape_defect(&ring, area, th, triangle_mesh) {
                 Some(defect) => defect,
                 None => continue,
             },
@@ -2083,6 +2090,7 @@ fn worst_local_shape_defect(
     ring: &[Point],
     area: SphericalArea,
     th: &QualityThresholds,
+    triangle_mesh: bool,
 ) -> Option<(String, f64, QualityLevel)> {
     let angles = interior_angles_deg(ring, area.winding);
     let edge_lengths = (0..ring.len())
@@ -2093,19 +2101,28 @@ fn worst_local_shape_defect(
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
-    let mut defects = Vec::with_capacity(4);
+    let mut defects = Vec::with_capacity(5);
 
     let min_angle = angles.iter().copied().fold(f64::INFINITY, f64::min);
-    if min_angle.is_finite() && min_angle < th.min_angle_warn_deg {
+    let (window_min, window_max) = th.triangle_angle_window_deg;
+    if min_angle.is_finite()
+        && (min_angle < th.min_angle_warn_deg || (triangle_mesh && min_angle < window_min))
+    {
         defects.push((
             "min_angle_deg".to_string(),
             min_angle,
-            if min_angle < th.min_angle_fail_deg {
+            if min_angle < th.min_angle_fail_deg || (triangle_mesh && min_angle < window_min) {
                 QualityLevel::Fail
             } else {
                 QualityLevel::Warn
             },
         ));
+    }
+    if triangle_mesh {
+        let max_angle = angles.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if max_angle.is_finite() && max_angle > window_max {
+            defects.push(("max_angle_deg".to_string(), max_angle, QualityLevel::Fail));
+        }
     }
     if edge_min.is_finite() && edge_min > 0.0 && edge_max.is_finite() {
         let aspect_ratio = edge_max / edge_min;
@@ -2164,6 +2181,7 @@ fn repair_defect_badness(cell: &WorstCell, th: &QualityThresholds) -> f64 {
 fn local_defect_badness(metric: &str, value: f64, th: &QualityThresholds) -> f64 {
     let threshold = match metric {
         "min_angle_deg" => return th.min_angle_warn_deg / value.max(f64::EPSILON),
+        "max_angle_deg" => th.triangle_angle_window_deg.1,
         "aspect_ratio" => th.aspect_ratio_warn,
         "cell_edge_length_cv" => th.cell_edge_cv_warn,
         "angle_deviation_deg" => th.angle_deviation_warn_deg,
@@ -2971,5 +2989,73 @@ mod tests {
         assert!(r.topology.max_adjacent_resolution_ratio > 2.0);
         assert!(r.topology.transition_continuity_warning_count >= 1);
         assert_ne!(r.verdict, QualityLevel::Pass); // at least Warn
+    }
+
+    #[test]
+    fn triangle_hard_window_failure_populates_worst_and_repair_cells() {
+        // An obtuse isosceles triangle (angles ~32, 32, 116 deg): above
+        // min_angle_warn_deg (25 deg) yet outside [35, 85] deg.
+        let m = QualityMeshInput {
+            vertices: vec![
+                Point::new(0.0, 0.0),
+                Point::new(1.0, 0.0),
+                Point::new(0.5, 0.31),
+            ],
+            cells: vec![QualityCell {
+                vertices: vec![0, 1, 2],
+                neighbors: Vec::new(),
+                refine_level: Some(0),
+            }],
+        };
+        let th = QualityThresholds {
+            angle_deviation_warn_deg: 90.0,
+            ..QualityThresholds::default()
+        };
+        let r = compute(&m, &th);
+        assert_eq!(r.verdict, QualityLevel::Fail);
+        assert!(
+            !r.worst_cells.is_empty() && !r.repair_cells.is_empty(),
+            "triangle hard-window fail must attribute worst_cells and repair_cells"
+        );
+        assert_eq!(r.worst_cells[0].level, QualityLevel::Fail);
+    }
+
+    #[test]
+    fn triangle_max_angle_only_failure_is_repairable_for_autorefine() {
+        // Two right triangles sharing their hypotenuse (angles ~45, 45, 90 deg):
+        // above min_angle (35 deg) with valid neighbor topology, failing only max_angle (85 deg).
+        let input = QualityMeshInput {
+            vertices: vec![
+                Point::new(0.0, 0.0),
+                Point::new(1.0, 0.0),
+                Point::new(1.0, 1.0),
+                Point::new(0.0, 1.0),
+            ],
+            cells: vec![
+                QualityCell {
+                    vertices: vec![0, 1, 2],
+                    neighbors: vec![1],
+                    refine_level: Some(0),
+                },
+                QualityCell {
+                    vertices: vec![0, 2, 3],
+                    neighbors: vec![0],
+                    refine_level: Some(0),
+                },
+            ],
+        };
+        let report = compute(&input, &QualityThresholds::default());
+        assert_eq!(report.verdict, QualityLevel::Fail);
+        assert!(report
+            .gates
+            .iter()
+            .any(|g| g.metric == "max_angle_deg" && g.level == QualityLevel::Fail));
+        assert!(!report.repair_cells.is_empty());
+        assert!(
+            !report.has_unrepairable_failure(),
+            "gates={:?}, topology_issues={:?}",
+            report.gates,
+            report.topology_issues
+        );
     }
 }

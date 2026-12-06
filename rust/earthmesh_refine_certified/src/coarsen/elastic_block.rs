@@ -1972,7 +1972,7 @@ fn solve_elastic_patch_certifying<G>(
 /// scans plus a whole-edge graph search each. Research runs ask for them with
 /// `EARTHMESH_CMRC_FAILURE_DIAGNOSTICS=1`.
 fn cmrc_failure_diagnostics_enabled() -> bool {
-    std::env::var_os("EARTHMESH_CMRC_FAILURE_DIAGNOSTICS").is_some()
+    std::env::var("EARTHMESH_CMRC_FAILURE_DIAGNOSTICS").is_ok_and(|value| value == "1")
 }
 
 /// How a failed solve is retried: at the same topology, at a wider

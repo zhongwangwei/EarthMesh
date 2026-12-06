@@ -316,7 +316,7 @@ impl ProjectConfig {
 
         // Data layers drive landtype_file + refine switches (core lowering).
         let dl = self.data_layers_namelist();
-        let lowering_layers = if self.refinement.threshold_enabled {
+        let lowering_layers = if self.refinement.enabled && self.refinement.threshold_enabled {
             dl.clone()
         } else {
             DataLayersNamelist {
@@ -351,29 +351,31 @@ impl ProjectConfig {
         }
         // Refinement runs only when a real source supplies data. LandType mask
         // availability is independent from its explicit categorical criterion.
-        if let Some(circles) = &self.refinement.specified_circle {
-            let circles = circles.as_slice();
-            refine.refine_spc = true;
-            refine.mask_refine_spc_type = "circle".to_string();
-            // Keep the single-circle form byte-identical so existing projects
-            // lower exactly as before; only a chain takes the new syntax.
-            refine.mask_refine_spc_fprefix = match circles {
-                [circle] => circle_geometry(circle.lon, circle.lat, circle.radius_km)?,
-                many => GeometryIr::circles_inline_mask_source(
-                    many.iter().map(|c| (c.lon, c.lat, c.radius_km)),
-                )?,
-            };
-        }
-        if let Some(bbox) = &self.refinement.specified_bbox {
-            refine.refine_spc = true;
-            refine.mask_refine_spc_type = "bbox".to_string();
-            refine.mask_refine_spc_fprefix = bbox_geometry(bbox.w, bbox.e, bbox.s, bbox.n)?;
-        }
-        if let Some(close) = &self.refinement.specified_close {
-            refine.refine_spc = true;
-            refine.mask_refine_spc_type = "close".to_string();
-            refine.mask_refine_spc_fprefix = close.path.clone();
-            refine.mask_refine_spc_close_boundary = close.boundary.to_engine_spec();
+        if self.refinement.enabled {
+            if let Some(circles) = &self.refinement.specified_circle {
+                let circles = circles.as_slice();
+                refine.refine_spc = true;
+                refine.mask_refine_spc_type = "circle".to_string();
+                // Keep the single-circle form byte-identical so existing projects
+                // lower exactly as before; only a chain takes the new syntax.
+                refine.mask_refine_spc_fprefix = match circles {
+                    [circle] => circle_geometry(circle.lon, circle.lat, circle.radius_km)?,
+                    many => GeometryIr::circles_inline_mask_source(
+                        many.iter().map(|c| (c.lon, c.lat, c.radius_km)),
+                    )?,
+                };
+            }
+            if let Some(bbox) = &self.refinement.specified_bbox {
+                refine.refine_spc = true;
+                refine.mask_refine_spc_type = "bbox".to_string();
+                refine.mask_refine_spc_fprefix = bbox_geometry(bbox.w, bbox.e, bbox.s, bbox.n)?;
+            }
+            if let Some(close) = &self.refinement.specified_close {
+                refine.refine_spc = true;
+                refine.mask_refine_spc_type = "close".to_string();
+                refine.mask_refine_spc_fprefix = close.path.clone();
+                refine.mask_refine_spc_close_boundary = close.boundary.to_engine_spec();
+            }
         }
         // CMRC's merge criteria are a requirement source of their own.
         let merge_requirement = self.refinement.backend == crate::RefinementBackend::Certified
@@ -445,14 +447,28 @@ impl ProjectConfig {
         }
         if self.expert.spring_global_type.is_some() || self.expert.spring_regional_type.is_some() {
             refine.is_transition = true;
-            refine.spring_global_type = self
-                .expert
-                .spring_global_type
-                .unwrap_or(refine.spring_global_type);
-            refine.spring_regional_type = self
-                .expert
-                .spring_regional_type
-                .unwrap_or(refine.spring_regional_type);
+            match (
+                self.expert.spring_global_type,
+                self.expert.spring_regional_type,
+            ) {
+                (Some(g), None) => {
+                    refine.spring_global_type = g;
+                    if g > 0 {
+                        refine.spring_regional_type = 0;
+                    }
+                }
+                (None, Some(r)) => {
+                    refine.spring_regional_type = r;
+                    if r > 0 {
+                        refine.spring_global_type = 0;
+                    }
+                }
+                (Some(g), Some(r)) => {
+                    refine.spring_global_type = g;
+                    refine.spring_regional_type = r;
+                }
+                (None, None) => {}
+            }
         }
         if matches!(self.refinement.backend, crate::RefinementBackend::Certified) {
             // These backends certify their own transactional geometry; the
@@ -563,10 +579,12 @@ impl ProjectConfig {
         // Only ever chosen by asking for it. Turning the adaptive route off
         // disables that route; it does not silently swap in another backend.
         let hfield = if mkgrd.refine && hfield_requested {
-            self.refinement
-                .hfield
-                .clone()
-                .or_else(|| Some(HfieldRefinementRecipe::default()))
+            if self.refinement.enabled {
+                self.refinement.hfield.clone()
+            } else {
+                None
+            }
+            .or_else(|| Some(HfieldRefinementRecipe::default()))
         } else {
             None
         };

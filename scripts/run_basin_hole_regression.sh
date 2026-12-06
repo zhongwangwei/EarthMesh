@@ -133,7 +133,11 @@ if [[ -z "$CLI" ]]; then
         cd "$ROOT"
         cargo build --release --bin earthmesh_cli --features static-netcdf
     )
-    CLI="$ROOT/target/release/earthmesh_cli"
+    target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+    if [[ "$target_dir" != /* ]]; then
+        target_dir="$ROOT/$target_dir"
+    fi
+    CLI="$target_dir/release/earthmesh_cli"
 fi
 
 "$CLI" --project "$OUT/project.yaml" --quiet >"$OUT/run.log" 2>&1 || {

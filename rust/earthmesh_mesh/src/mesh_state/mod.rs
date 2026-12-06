@@ -246,9 +246,13 @@ impl MeshState {
         let vertex_generations = vec![0; vertices.len()];
         let triangle_generations = vec![0; triangles.len()];
         let mut vertex_live = vec![false; vertices.len()];
-        vertex_live[MESH_STATE_FIRST_ID..].fill(true);
+        if vertices.len() > MESH_STATE_FIRST_ID {
+            vertex_live[MESH_STATE_FIRST_ID..].fill(true);
+        }
         let mut triangle_live = vec![false; triangles.len()];
-        triangle_live[MESH_STATE_FIRST_ID..].fill(true);
+        if triangles.len() > MESH_STATE_FIRST_ID {
+            triangle_live[MESH_STATE_FIRST_ID..].fill(true);
+        }
         Ok(Self {
             vertices,
             triangles,

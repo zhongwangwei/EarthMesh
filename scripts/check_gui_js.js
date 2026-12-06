@@ -320,7 +320,12 @@ check(
     html.includes('cellStride:stride, bbox') &&
     html.includes('map.on("moveend",()=>scheduleMeshViewportPreview(map))') &&
     html.includes('scheduleMeshViewportPreview = function (map, force=false)') &&
+    html.includes('if (!_meshPreview || !map || map._globeActive || hasGeojson(_coastalGeojson) || _coastalPending) return;') &&
+    html.includes('if (!_meshPreview || hasGeojson(_coastalGeojson) || _coastalPending || (!force && _meshPreview.key === key)) return;') &&
+    html.includes('if (quiet && coastalBlocked()) return false;') &&
     html.includes('if (previewChanged && _meshPreview) scheduleMeshViewportPreview(map, true)') &&
+    html.indexOf('const zh = () =>') >= 0 &&
+    html.indexOf('const zh = () =>') < html.indexOf('if (MAP_WINDOW_MODE)') &&
     html.indexOf('const openButton = (label, path) =>') < html.indexOf('function renderCertifiedRun(bundle)') &&
     (html.match(/const openButton =/g) || []).length === 1 &&
     !html.includes('function loadCompleteMeshPolygons('),
@@ -1581,11 +1586,11 @@ async function checkAnalysisOwnership() {
   const definitions = names.map(name => section(html,
     new RegExp(`  ((?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n  \\})`), name));
   const harness = new Function(`
-    let _runArtifactEpoch=0,runInfo=null,lastSummary=null,_lastQuality=null,_meshPreview=null,_meshPreviewToken=0,_meshGeojson=null,_hydroThresholds;
+    let _runArtifactEpoch=0,runInfo=null,lastSummary=null,_lastQuality=null,_meshPreview=null,_meshPreviewToken=0,_meshGeojson=null,_coastalGeojson=null,_coastalPending=false,_hydroThresholds;
     const events=[],pending=[],DEFAULT_MIN_ANGLE_DEG=25,MESH_VIEW_CELLS=50000,MERIT_SURFACE_PREVIEW_STRIDE=50;
     const invoke=(command,args)=>new Promise((resolve,reject)=>pending.push({command,args,resolve,reject}));
-    const zh=()=>false,meshPreviewStride=()=>1,certifiedPreviewCellCount=()=>0;
-    const meshMeritLayer=s=>s&&s.merit,meshLandcoverLayer=()=>null;
+    const zh=()=>false,meshPreviewStride=()=>1,certifiedPreviewCellCount=()=>0,hasGeojson=g=>!!(g&&g.features&&g.features.length);
+    const meshMeritLayer=s=>s&&s.merit,meshLandcoverLayer=()=>null,coastalOverlayExpected=()=>!!(runInfo&&!runInfo.certified&&meshMeritLayer(runInfo.summary)&&runInfo.summary&&runInfo.summary.bbox);
     const renderQualityCard=q=>events.push(['quality',q]),renderQualityNote=s=>events.push(['note',s]);
     const logLine=s=>events.push(['log',s]),clearCoastalOverlay=()=>events.push(['clear']);
     const applyCoastal=mesh=>events.push(['coastal',mesh]);
@@ -2335,7 +2340,66 @@ checkDomainBoundaryOwnership().catch(error=>{console.error(error);process.exitCo
     await new Promise(setImmediate);
     check(!superseded.outcome().applied && !superseded.outcome().cleared,
       "an old MERIT response must not alter a newer preview", superseded.outcome());
-log("MERIT overlay tracks the exact sampled preview and ignores stale responses");
+    log("MERIT overlay tracks the exact sampled preview and ignores stale responses");
+  })().catch((error) => { console.error(error); process.exitCode = 1; });
+}
+
+{
+  const names = ["meshViewKind", "readMeshQuality", "loadMeshMeritCells", "loadMeshPreview", "loadQualityAndMesh"];
+  const defs = names.map((name) => section(html, new RegExp(`  ((?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n  \\})`), name));
+  const clearDef = section(html, /(  function clearCoastalOverlay\(\) \{[\s\S]*?\n  \})/, "clearCoastalOverlay");
+  const expectedDef = section(html, /(  function coastalOverlayExpected\(\) \{[\s\S]*?\n  \})/, "coastalOverlayExpected");
+  const scheduleDef = section(html, /(  scheduleMeshViewportPreview = function \(map, force=false\) \{[\s\S]*?\n  \};)/, "scheduleMeshViewportPreview");
+  const makePanHarness = new Function(`
+    let _runArtifactEpoch=0,_meshPreviewToken=0,_meshPreview=null,_meshGeojson=null,_coastalGeojson=null,_coastalPending=false,_meshPreviewTimer=0,_lastQuality=null,_hydroThresholds={};
+    let scheduleMeshViewportPreview=()=>{};
+    const MESH_VIEW_CELLS=50000,MERIT_SURFACE_PREVIEW_STRIDE=50;
+    const runInfo={gridfile:"/run.nc",summary:{cell:"tri",merit:{path:"/merit"},bbox:[100,120,0,40]}};
+    const hasGeojson=g=>!!(g&&g.features&&g.features.length);
+    const meshMeritLayer=s=>s&&s.merit,meshLandcoverLayer=()=>null,zh=()=>false,logLine=()=>{};
+    const certifiedPreviewCellCount=()=>0,meshPreviewStride=()=>1,meshViewportBbox=()=>[105,15,115,25];
+    const renderQualityCard=()=>{},renderQualityNote=()=>{};
+    const pending=[];
+    const invoke=(command,args)=>new Promise((resolve,reject)=>pending.push({command,args,resolve,reject}));
+    const applyMesh=(g)=>{_meshGeojson=g;},applyCoastal=(g)=>{_coastalGeojson=g;};
+    ${clearDef}\n${expectedDef}\n${scheduleDef}\n${defs.join("\n")}
+    return {
+      pending,
+      token:()=>_meshPreviewToken,
+      pendingCoast:()=>_coastalPending,
+      coastal:()=>_coastalGeojson,
+      load:()=>loadQualityAndMesh("/run.nc",{cell_count:2}),
+      panSchedule:()=>scheduleMeshViewportPreview({_globeActive:false},true),
+      quietPan:()=>loadMeshPreview("/run.nc","tri",2,[105,115,10,30],false,true),
+    };
+  `);
+  (async () => {
+    const h = makePanHarness();
+    const take = (cmd) => {
+      const idx = h.pending.findIndex((p) => p.command === cmd);
+      check(idx >= 0, `expected ${cmd}`);
+      return h.pending.splice(idx, 1)[0];
+    };
+    const flush = () => new Promise((r) => setImmediate(r));
+    h.load();
+    check(h.pendingCoast() === true, "coastalPending must turn true when MERIT overlay is expected");
+    const previewReq = take("mesh_cell_polygons");
+    const meshTxt = JSON.stringify({features:[{properties:{cell_id:"a"}},{properties:{cell_id:"b"}}]});
+    previewReq.resolve(meshTxt);
+    await flush();
+    const coastReq = take("mesh_merit_cells");
+    const tokenBeforePan = h.token();
+    h.panSchedule();
+    await new Promise((r) => setTimeout(r, 15));
+    check(h.pending.length === 0, "scheduleMeshViewportPreview must not fire while initial MERIT classification is pending");
+    const panApplied = await h.quietPan();
+    check(panApplied === false && h.token() === tokenBeforePan && h.pending.length === 0,
+      "quiet pan while MERIT classification is pending must not bump _meshPreviewToken or overwrite preview");
+    coastReq.resolve(meshTxt);
+    await flush();
+    check(h.pendingCoast() === false && h.coastal() && h.coastal().features.length === 2,
+      "pending MERIT coastal overlay must apply after viewport pan attempt during in-flight classification");
+    log("MERIT coastal pending guard protects initial classification from pan races");
   })().catch((error) => { console.error(error); process.exitCode = 1; });
 }
 
@@ -2439,6 +2503,10 @@ log("expert numeric inputs parse fully and reject malformed overrides");
     qualityStep.fields.qualityMinAngle.listeners.input();
     check(qualityStep.state().policy === "auto_refine" && qualityStep.state().batchCells === 2,
       "correcting quality inputs must preserve AutoRefine mode", qualityStep.state());
+    qualityStep.fields.qualityViolationPolicy.value="block";
+    qualityStep.fields.qualityViolationPolicy.listeners.change();
+    check(qualityStep.state().policy === "block" && !qualityStep.fields.qualityAutoRefineOn.checked,
+      "changing the violation policy dropdown must override AutoRefine instead of being ignored", qualityStep.state());
 log("quality inputs reject invalid active values without trapping AutoRefine controls");
   })().catch((error) => { console.error(error); process.exitCode = 1; });
 }

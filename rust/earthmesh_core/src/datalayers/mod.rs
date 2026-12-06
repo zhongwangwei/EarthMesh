@@ -140,18 +140,25 @@ pub struct DataLayersNamelist {
 impl DataLayersNamelist {
     /// Parse a `&datalayers` block. Each layer is one
     /// `NL%layer = 'id|role|path|var|enabled|required|mean_enabled|std_enabled|categorical_enabled'`
-    /// line. The final three fields are optional for compatibility. Legacy
-    /// records do not implicitly enable categorical LandType refinement.
+    /// line (parsed literally for backward compatibility) or a percent-escaped
+    /// `NL%layer_v2 = ...` line (emitted when any text field contains `|`,
+    /// `\r`, or `\n`). The final three fields are optional for compatibility.
+    /// Legacy records do not implicitly enable categorical LandType refinement.
     /// Lenient: malformed or unknown-role lines are skipped; an absent block
     /// yields an empty list.
     pub fn from_datalayers_namelist(input: &str) -> Self {
         let mut layers = Vec::new();
         for assignment in namelist_assignments(input, "datalayers").unwrap_or_default() {
-            if assignment.field.eq_ignore_ascii_case("layer") {
-                let token = parse_canonical_string(&assignment.value);
-                if let Some(layer) = parse_data_layer_token(&token) {
-                    layers.push(layer);
-                }
+            let escaped = if assignment.field.eq_ignore_ascii_case("layer") {
+                false
+            } else if assignment.field.eq_ignore_ascii_case("layer_v2") {
+                true
+            } else {
+                continue;
+            };
+            let token = parse_canonical_string(&assignment.value);
+            if let Some(layer) = parse_data_layer_token(&token, escaped) {
+                layers.push(layer);
             }
         }
         DataLayersNamelist { layers }
@@ -161,9 +168,11 @@ impl DataLayersNamelist {
     pub fn to_datalayers_namelist(&self) -> String {
         let mut out = String::from("&datalayers\n");
         for l in &self.layers {
+            let escaped = needs_datalayer_escaping(l);
+            let field = if escaped { "NL%layer_v2" } else { "NL%layer" };
             out.push_str(&format!(
-                "  NL%layer = {}\n",
-                canonical_quote(&data_layer_token(l))
+                "  {field} = {}\n",
+                canonical_quote(&data_layer_token(l, escaped))
             ));
         }
         out.push_str("/\n");
@@ -171,13 +180,79 @@ impl DataLayersNamelist {
     }
 }
 
-fn data_layer_token(l: &DataLayerConfig) -> String {
+fn needs_datalayer_escaping(l: &DataLayerConfig) -> bool {
+    let has_reserved = |s: &str| s.contains('|') || s.contains('\r') || s.contains('\n');
+    has_reserved(&l.id) || has_reserved(&l.path) || l.var.as_deref().is_some_and(has_reserved)
+}
+
+fn escape_datalayer_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '|' => out.push_str("%7C"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_datalayer_field(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match &bytes[i + 1..i + 3] {
+                b"25" => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
+                b"7C" | b"7c" => {
+                    out.push('|');
+                    i += 3;
+                    continue;
+                }
+                b"0D" | b"0d" => {
+                    out.push('\r');
+                    i += 3;
+                    continue;
+                }
+                b"0A" | b"0a" => {
+                    out.push('\n');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = s[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn data_layer_token(l: &DataLayerConfig, escaped: bool) -> String {
+    let encode = |s: &str| {
+        if escaped {
+            escape_datalayer_field(s)
+        } else {
+            s.to_string()
+        }
+    };
     format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        l.id,
+        encode(&l.id),
         l.role.to_token(),
-        l.path,
-        l.var.as_deref().unwrap_or(""),
+        encode(&l.path),
+        encode(l.var.as_deref().unwrap_or("")),
         if l.enabled { "T" } else { "F" },
         if l.required { "T" } else { "F" },
         if l.mean_enabled { "T" } else { "F" },
@@ -186,7 +261,7 @@ fn data_layer_token(l: &DataLayerConfig) -> String {
     )
 }
 
-fn parse_data_layer_token(s: &str) -> Option<DataLayerConfig> {
+fn parse_data_layer_token(s: &str, escaped: bool) -> Option<DataLayerConfig> {
     let p: Vec<&str> = s.split('|').collect();
     if p.len() < 6 {
         return None;
@@ -194,15 +269,19 @@ fn parse_data_layer_token(s: &str) -> Option<DataLayerConfig> {
     let role = DataLayerRole::from_token(p[1])?;
     let truthy =
         |x: &str| x.eq_ignore_ascii_case("t") || x == "1" || x.eq_ignore_ascii_case("true");
-    Some(DataLayerConfig {
-        id: p[0].to_string(),
-        role,
-        path: p[2].to_string(),
-        var: if p[3].is_empty() {
-            None
+    let decode = |raw: &str| {
+        if escaped {
+            unescape_datalayer_field(raw)
         } else {
-            Some(p[3].to_string())
-        },
+            raw.to_string()
+        }
+    };
+    let var = decode(p[3]);
+    Some(DataLayerConfig {
+        id: decode(p[0]),
+        role,
+        path: decode(p[2]),
+        var: if var.is_empty() { None } else { Some(var) },
         enabled: truthy(p[4]),
         required: truthy(p[5]),
         mean_enabled: p.get(6).is_none_or(|value| truthy(value)),

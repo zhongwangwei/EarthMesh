@@ -1076,6 +1076,7 @@ impl MethodCMesh {
         mut selected: Vec<bool>,
         child_level: usize,
         max_mrows: usize,
+        project_to_radius: bool,
         mut coverage: MethodCHfieldDemandCoverage,
         diagnostics: &mut MethodCHfieldSpawnDiagnostics,
     ) -> io::Result<Self> {
@@ -1098,7 +1099,7 @@ impl MethodCMesh {
                 &selected,
                 child_level,
                 max_mrows,
-                true,
+                project_to_radius,
                 &coverage,
                 &mut ladder,
             ) {
@@ -1159,7 +1160,7 @@ impl MethodCMesh {
                         &block,
                         child_level,
                         max_mrows,
-                        true,
+                        project_to_radius,
                         &alone,
                     )
                     .is_err()
@@ -1402,6 +1403,7 @@ impl MethodCMesh {
                     selected_faces,
                     grid_number,
                     max_mrows,
+                    !use_cartesian_xy,
                     coverage,
                     &mut diagnostics,
                 )

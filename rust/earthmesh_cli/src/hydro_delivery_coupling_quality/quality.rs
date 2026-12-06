@@ -37,7 +37,11 @@ pub fn landtype_coupling_quality(
         .iter()
         .enumerate()
         .map(|(i, &lf)| {
-            let lf = lf.clamp(0.0, 1.0);
+            let lf = if lf.is_finite() {
+                lf.clamp(0.0, 1.0)
+            } else {
+                lf
+            };
             CoupledCellInput {
                 fractions: CoupledCellFractions {
                     land_fraction: lf,
@@ -76,6 +80,16 @@ pub fn write_coupling_quality_from_gridfile(
     let w_has_two_placeholders = mesh_w_has_two_placeholder_rows(&mesh);
     let m_has_two_placeholders = mesh_m_has_two_placeholder_rows(&mesh);
 
+    let m_first_is_placeholder = !m_has_two_placeholders
+        && mesh
+            .m_points
+            .first()
+            .is_some_and(|p| p.lon == 0.0 && p.lat == 0.0)
+        && mesh
+            .m_to_w
+            .first()
+            .is_some_and(|row| row.iter().all(|&id| (0..=1).contains(&id)));
+
     let mut dense_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let mut wi_list: Vec<usize> = Vec::new();
     for wi in 0..mesh.w_points.len() {
@@ -98,12 +112,21 @@ pub fn write_coupling_quality_from_gridfile(
         let center = &mesh.w_points[wi];
         sample_points.push(*center);
         if let Some(corners) = mesh.w_to_m.get(wi) {
-            for &mi in corners {
+            let count = mesh
+                .n_w_to_m
+                .get(wi)
+                .and_then(|count| usize::try_from(*count).ok())
+                .unwrap_or(corners.len())
+                .min(corners.len());
+            for &mi in &corners[..count] {
                 if let Some(m_row) = crate::unstructured_mesh_support::mesh_row_for_canonical_id(
                     mi,
                     mesh.m_points.len(),
                     m_has_two_placeholders,
                 ) {
+                    if m_first_is_placeholder && m_row == 0 {
+                        continue;
+                    }
                     sample_points.push(mesh.m_points[m_row]);
                 }
             }
@@ -280,4 +303,122 @@ pub fn write_landtype_cell_mask_geojson(
     crate::ensure_parent_dir(output_geojson.as_ref())?;
     fs::write(output_geojson, out)?;
     Ok(out_features.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_coupling_quality_from_gridfile;
+    use crate::{write_unstructured_mesh_netcdf, LonLatPoint, UnstructuredMesh};
+    use earthmesh_quality::QualityLevel;
+    use std::fs;
+    use std::path::Path;
+
+    fn write_synthetic_landtype_ocean_at_origin(path: &Path) {
+        let mut file = crate::create_netcdf_quiet(path).expect("create synthetic landtype NetCDF");
+        file.add_dimension("longitude", 360).expect("longitude dim");
+        file.add_dimension("latitude", 180).expect("latitude dim");
+        // Set all cells to Land (1), except around (0.0, 0.0) to Ocean (0).
+        let mut values = vec![1_i8; 360 * 180];
+        for lon in 178..=182 {
+            for lat in 88..=92 {
+                values[lon * 180 + lat] = 0;
+            }
+        }
+        file.add_variable::<i8>("landtype", &["longitude", "latitude"])
+            .expect("landtype var")
+            .put_values(&values, (.., ..))
+            .expect("write landtype");
+    }
+
+    #[test]
+    fn compact_one_placeholder_gridfile_ignores_w_to_m_padding_when_sampling() {
+        let root = std::env::temp_dir().join(format!(
+            "earthmesh_coupling_quality_padding_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp root");
+        let grid_path = root.join("grid.nc4");
+        let landtype_path = root.join("landtype.nc");
+        let out_json = root.join("coupling_quality.json");
+
+        write_synthetic_landtype_ocean_at_origin(&landtype_path);
+
+        // Compact 1-placeholder layout: row 0 is the (0, 0) sentinel (canonical ID 1),
+        // physical M vertices are rows 1..=6 (canonical IDs 2..=7) around inland (30, 30),
+        // and two neighboring physical W cells (rows 1..=2, canonical IDs 2..=3) share
+        // M corners 2 and 3 via m_to_w so neither cell is an isolated orphan.
+        // Both W rows carry trailing `1` padding in w_to_m beyond n_w_to_m.
+        let mut m_points = vec![LonLatPoint { lon: 0.0, lat: 0.0 }];
+        for k in 0..6 {
+            let angle = (k as f64) * std::f64::consts::FRAC_PI_3;
+            m_points.push(LonLatPoint {
+                lon: 30.0 + angle.cos(),
+                lat: 30.0 + angle.sin(),
+            });
+        }
+        let m_to_w = vec![
+            [1, 1, 1],
+            [2, 3, 1],
+            [2, 3, 1],
+            [2, 1, 1],
+            [2, 1, 1],
+            [2, 1, 1],
+            [2, 1, 1],
+        ];
+        let w_points = vec![
+            LonLatPoint { lon: 0.0, lat: 0.0 },
+            LonLatPoint {
+                lon: 30.0,
+                lat: 30.0,
+            },
+            LonLatPoint {
+                lon: 31.0,
+                lat: 30.0,
+            },
+        ];
+        let w_to_m = vec![
+            vec![1; 7],
+            vec![2, 3, 4, 5, 6, 7, 1],
+            vec![2, 3, 4, 1, 1, 1, 1],
+        ];
+        let n_w_to_m = vec![1, 6, 3];
+        write_unstructured_mesh_netcdf(
+            &grid_path,
+            &UnstructuredMesh {
+                m_points,
+                w_points,
+                m_to_w,
+                w_to_m,
+                n_w_to_m,
+            },
+        )
+        .expect("write gridfile");
+
+        let report = write_coupling_quality_from_gridfile(&grid_path, &landtype_path, 1, &out_json)
+            .expect("compute coupling quality");
+
+        assert_eq!(report.total_land_cells, 2);
+        assert_eq!(report.total_ocean_cells, 0);
+        assert_eq!(report.mixed_coastline_cells, 0);
+        assert_eq!(report.orphan_land_cells, 0);
+        assert_eq!(report.verdict, QualityLevel::Pass);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn landtype_coupling_quality_rejects_non_finite_fractions() {
+        use super::landtype_coupling_quality;
+
+        let neighbors = vec![vec![1], vec![0]];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let report = landtype_coupling_quality(&[bad, 1.0], &neighbors);
+            assert_eq!(
+                report.verdict,
+                QualityLevel::Fail,
+                "non-finite fraction {bad:?} must fail"
+            );
+        }
+    }
 }

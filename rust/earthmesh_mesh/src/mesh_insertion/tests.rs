@@ -499,6 +499,36 @@ fn boundary_edge_insertion_rejects_a_stale_known_face() {
     assert_eq!(state, before);
 }
 
+#[test]
+fn boundary_edge_insertion_rejects_a_retired_containing_face() {
+    let mut state = MeshState::from_parts(
+        vec![
+            CartesianPoint::new(0.0, 0.0, 0.0),
+            CartesianPoint::new(0.0, 0.0, 0.0),
+            p(0.0, 0.0),
+            p(90.0, 0.0),
+            p(0.0, 90.0),
+        ],
+        vec![[1, 1, 1], [1, 1, 1], [2, 3, 4]],
+    )
+    .expect("open triangle");
+    let region: std::collections::BTreeSet<_> = state.active_triangle_slots().collect();
+    let [tail, head, _] = state.triangles()[2];
+    state.retire_triangle_in_region_for_test(2, &region);
+    let mid = CartesianPoint::new(
+        0.5 * (state.vertices()[tail].x + state.vertices()[head].x),
+        0.5 * (state.vertices()[tail].y + state.vertices()[head].y),
+        0.5 * (state.vertices()[tail].z + state.vertices()[head].z),
+    );
+    let error = state
+        .insert_site_on_boundary_edge_from_transactionally(mid, 2, tail, head, |_, _| true)
+        .expect_err("a retired triangle slot must not be treated as live");
+    assert!(matches!(
+        error,
+        InsertionTransactionError::Insert(InsertionError::BoundaryEdgeNotOpen { .. })
+    ));
+}
+
 fn p(lon: f64, lat: f64) -> CartesianPoint {
     lonlat_degrees_to_unit_xyz(LonLatDegrees::new(lon, lat))
 }

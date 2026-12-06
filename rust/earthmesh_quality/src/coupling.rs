@@ -252,6 +252,14 @@ fn valid_outlet_ocean_cell(
         )
 }
 
+fn max_propagating_non_finite(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        f64::INFINITY
+    } else {
+        a.max(b)
+    }
+}
+
 /// Max over source cells of `(sum of outgoing exchange weight) - 1`, clamped at
 /// zero. Multiple land cells may legitimately exchange with the same ocean
 /// cell; conservation constrains each source allocation, not the aggregate
@@ -260,12 +268,21 @@ pub fn max_ocean_oversubscription(maps: &[CouplingMap]) -> f64 {
     use std::collections::BTreeMap;
     let mut outgoing: BTreeMap<usize, f64> = BTreeMap::new();
     for m in maps {
+        if !m.exchange_weight.is_finite() {
+            return f64::INFINITY;
+        }
         *outgoing.entry(m.land_cell_id).or_insert(0.0) += m.exchange_weight;
     }
     outgoing
         .values()
-        .map(|&w| (w - 1.0).max(0.0))
-        .fold(0.0_f64, f64::max)
+        .map(|&w| {
+            if w.is_finite() {
+                (w - 1.0).max(0.0)
+            } else {
+                f64::INFINITY
+            }
+        })
+        .fold(0.0_f64, max_propagating_non_finite)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -289,8 +306,11 @@ pub struct CouplingQualityReport {
     pub verdict: QualityLevel,
 }
 
-/// Out-of-[0,1] amount for a fraction (0 if in range).
+/// Out-of-[0,1] amount for a fraction (`f64::INFINITY` if non-finite).
 fn range_error(f: f64) -> f64 {
+    if !f.is_finite() {
+        return f64::INFINITY;
+    }
     (-f).max(0.0) + (f - 1.0).max(0.0)
 }
 
@@ -359,12 +379,19 @@ pub fn build_coupling_quality(
             }
         }
 
-        r.land_fraction_error = r.land_fraction_error.max(range_error(f.land_fraction));
-        r.sea_fraction_error = r.sea_fraction_error.max(range_error(f.ocean_fraction));
+        r.land_fraction_error =
+            max_propagating_non_finite(r.land_fraction_error, range_error(f.land_fraction));
+        r.sea_fraction_error =
+            max_propagating_non_finite(r.sea_fraction_error, range_error(f.ocean_fraction));
 
         // mass conservation: land + ocean should sum to 1 (within tolerance)
-        let resid = (1.0 - (f.land_fraction + f.ocean_fraction)).abs();
-        r.mass_conservation_residual = r.mass_conservation_residual.max(resid);
+        let resid = if f.land_fraction.is_finite() && f.ocean_fraction.is_finite() {
+            (1.0 - (f.land_fraction + f.ocean_fraction)).abs()
+        } else {
+            f64::INFINITY
+        };
+        r.mass_conservation_residual =
+            max_propagating_non_finite(r.mass_conservation_residual, resid);
 
         // orphan: a classified cell with no neighbors at all (disconnected)
         if cell.neighbors.is_empty() {
@@ -402,13 +429,14 @@ pub fn build_coupling_quality(
     }
 
     // verdict
+    let exceeds_or_non_finite = |v: f64| !v.is_finite() || v > th.fraction_tolerance;
     let oversub = max_ocean_oversubscription(maps);
-    if r.mass_conservation_residual > th.fraction_tolerance
-        || r.land_fraction_error > th.fraction_tolerance
-        || r.sea_fraction_error > th.fraction_tolerance
+    if exceeds_or_non_finite(r.mass_conservation_residual)
+        || exceeds_or_non_finite(r.land_fraction_error)
+        || exceeds_or_non_finite(r.sea_fraction_error)
         || r.orphan_land_cells > 0
         || r.orphan_ocean_cells > 0
-        || oversub > th.fraction_tolerance
+        || exceeds_or_non_finite(oversub)
     {
         r.verdict = QualityLevel::Fail;
     } else if r.outlet_matching_error > 0.0
@@ -794,5 +822,34 @@ mod tests {
             "escaped manifest was: {manifest:?}"
         );
         assert!(!manifest.contains("a\"b\nc"), "raw role leaked through");
+    }
+
+    #[test]
+    fn non_finite_fractions_and_weights_fail_coupling_quality_and_emit_valid_json() {
+        let th = CoupledThresholds::default();
+        for (land, ocean) in [(f64::NAN, f64::NAN), (f64::NAN, 0.5), (0.5, f64::INFINITY)] {
+            let cells = vec![cell(land, ocean)];
+            let classes = classify_all(&cells, &th);
+            let maps = build_coupling_map(&cells, &classes);
+            let report = build_coupling_quality(&cells, &classes, &maps, &th);
+            assert_eq!(report.verdict, QualityLevel::Fail);
+            assert!(!report.mass_conservation_residual.is_finite());
+            let json = to_coupling_quality_json(&report);
+            assert!(!json.contains("NaN") && !json.contains("inf"));
+            assert!(json.contains("\"verdict\": \"fail\""));
+        }
+
+        let valid_cells = vec![cell(0.5, 0.5), cell(0.0, 1.0)];
+        let classes = classify_all(&valid_cells, &th);
+        let bad_maps = vec![CouplingMap {
+            land_cell_id: 0,
+            ocean_cell_id: 1,
+            overlap_fraction: 0.5,
+            exchange_weight: f64::NAN,
+            coupling_type: CouplingType::Coastline,
+            source_reason: "nan weight".to_string(),
+        }];
+        let report = build_coupling_quality(&valid_cells, &classes, &bad_maps, &th);
+        assert_eq!(report.verdict, QualityLevel::Fail);
     }
 }

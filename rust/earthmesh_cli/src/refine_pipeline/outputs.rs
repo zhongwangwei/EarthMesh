@@ -9,8 +9,9 @@ use crate::write_colm_coupling_netcdf_from_csv;
 use crate::write_colm_package_delivery_manifest_with_quality;
 use crate::write_coupling_quality_from_gridfile;
 use crate::write_landtype_masked_gridfile_with_refine_levels;
+use crate::write_mesh_with_optional_domain_and_demand;
 use crate::write_mesh_with_optional_domain_and_metadata;
-use crate::write_regional_gridfile_with_refine_levels;
+use crate::write_regional_gridfile_with_refine_levels_and_demand;
 use crate::CouplingCsvOptions;
 use crate::GridRegion;
 use crate::GridfileMetadataSlices;
@@ -176,20 +177,21 @@ pub(super) fn write_refined_outputs(
                 });
             }
         }
-        let landtype_input = if let Some(region) = domain_region {
+        let (landtype_input, clipped_demand) = if let Some(region) = domain_region {
             let domain_path = mkgrd_tmpfile_path(
                 file_dir,
                 nxp,
                 max_level,
                 &format!("refine_domain_{}{name_suffix}", config.mode_grid.trim()),
             );
-            let kept = write_regional_gridfile_with_refine_levels(
+            let (kept, clipped_demand) = write_regional_gridfile_with_refine_levels_and_demand(
                 &raw_output.output,
                 &domain_path,
                 region,
                 config.mode_grid.trim(),
                 metadata.m_refine_level,
                 metadata.w_refine_level,
+                hard_center_demand,
             )?;
             if kept == 0 {
                 return Err(io::Error::new(
@@ -197,9 +199,9 @@ pub(super) fn write_refined_outputs(
                     "Method-C domain mask kept no cells",
                 ));
             }
-            domain_path
+            (domain_path, clipped_demand)
         } else {
-            raw_output.output.clone()
+            (raw_output.output.clone(), None)
         };
         let kept = write_landtype_masked_gridfile_with_refine_levels(
             &landtype_input,
@@ -211,7 +213,7 @@ pub(super) fn write_refined_outputs(
             None,
             None,
             config.isolated_ocean,
-            hard_center_demand,
+            clipped_demand.as_deref().or(hard_center_demand),
         )?;
         let masked_mesh = read_unstructured_mesh_netcdf(&output_path)?;
         crate::validate_published_cell_degrees(&masked_mesh, config.mode_grid.trim())?;
@@ -240,14 +242,16 @@ pub(super) fn write_refined_outputs(
             max_level,
             &format!("refine_raw_{}{name_suffix}", config.mode_grid.trim()),
         );
-        let (raw_output, output) = write_mesh_with_optional_domain_and_metadata(
+        let (raw_output, output, clipped_demand) = write_mesh_with_optional_domain_and_demand(
             output_mesh,
             &raw_path,
             &output_path,
             domain_region,
             config.mode_grid.trim(),
             metadata,
+            hard_center_demand,
         )?;
+        let effective_demand = clipped_demand.as_deref().or(hard_center_demand);
         let land_output_path = file_dir.join("result").join(format!(
             "gridfile_NXP{nxp:04}_{}{name_suffix}_landmesh.nc4",
             config.mode_grid.trim(),
@@ -266,7 +270,7 @@ pub(super) fn write_refined_outputs(
             None,
             None,
             false,
-            hard_center_demand,
+            effective_demand,
         )?;
         let ocean_kept = write_landtype_masked_gridfile_with_refine_levels(
             &output.output,
@@ -278,7 +282,7 @@ pub(super) fn write_refined_outputs(
             None,
             None,
             config.isolated_ocean,
-            hard_center_demand,
+            effective_demand,
         )?;
         let land_mesh = read_unstructured_mesh_netcdf(&land_output_path)?;
         let ocean_mesh = read_unstructured_mesh_netcdf(&ocean_output_path)?;

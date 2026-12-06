@@ -479,3 +479,254 @@ fn boundary_classification_maps_vertices_and_converts_singleton_obc_to_ibc() {
     assert_eq!(classified.ibc_order, vec![1, 110, 111, 112, 113]);
     assert_eq!(classified.rotation_start, None);
 }
+
+#[test]
+fn boundary_connection_collects_multiple_boundary_edges_from_one_polygon() {
+    // A single square cell 2 with vertices [2, 3, 4, 5] where all 4 vertices
+    // sit on the boundary (original count 4 != new count 1): all 4 edges must
+    // be recorded so every vertex has degree 2 and closes into a single loop.
+    let center_neighbors_new = vec![vec![], vec![], vec![2, 3, 4, 5]];
+    let center_neighbor_counts_new = vec![0, 0, 4];
+    let vertex_neighbor_counts = vec![0, 0, 4, 4, 4, 4];
+    let vertex_neighbor_counts_new = vec![0, 0, 1, 1, 1, 1];
+
+    let connection = boundary_connection_one_based(
+        &center_neighbors_new,
+        &center_neighbor_counts_new,
+        &vertex_neighbor_counts,
+        &vertex_neighbor_counts_new,
+    )
+    .expect("single polygon with 4 boundary edges must close");
+
+    assert_eq!(connection.bdy_num_in, 5);
+    for vertex in 2..=5 {
+        assert_eq!(connection.boundary_neighbors[vertex].len(), 2);
+    }
+}
+
+#[test]
+fn boundary_classification_rotates_prefix_without_reversing_it() {
+    // Open vertices [10, 11, 12] followed by closed [13, 14]:
+    // split_idx = 2 (obc[1]!=1, obc[2]!=1, obc[3]!=1, obc[4]==1 -> idx=2 has obc[2]!=1, obc[3]!=1, obc[4]==1).
+    // Original cyclic order: [1, 10, 11, 12, 13, 14] -> rotated after idx=2 must be
+    // [1, 12, 13, 14, 10, 11], NOT [1, 12, 13, 14, 11, 10].
+    let num_bdy_long = [6, 1, 1];
+    let bdy_long_order = vec![1, 10, 11, 12, 13, 14];
+    let mut vertex_neighbors = vec![vec![]; 15];
+    let mut vertex_neighbor_counts = vec![0; 15];
+    let mut vertex_mapping = vec![0; 15];
+    for v in 10..=14 {
+        vertex_mapping[v] = v;
+        vertex_neighbor_counts[v] = 2;
+    }
+    // 10, 11, 12 touch active centers 2, 3 (is_in_domain = 1 -> obc != 1)
+    vertex_neighbors[10] = vec![2, 3];
+    vertex_neighbors[11] = vec![2, 3];
+    vertex_neighbors[12] = vec![2, 3];
+    // 13, 14 touch inactive centers 4, 5 (is_in_domain = -1 -> obc == 1)
+    vertex_neighbors[13] = vec![4, 5];
+    vertex_neighbors[14] = vec![4, 5];
+    let is_in_domain = vec![0, 0, 1, 1, -1, -1];
+
+    let classified = classify_boundary_orders_one_based(
+        num_bdy_long,
+        &bdy_long_order,
+        &vertex_neighbors,
+        &vertex_neighbor_counts,
+        &vertex_mapping,
+        &is_in_domain,
+    )
+    .expect("classify rotated boundary");
+
+    assert_eq!(classified.rotation_start, Some(3));
+    assert_eq!(classified.bdy_order, vec![1, 12, 13, 14, 10, 11]);
+}
+
+#[test]
+fn two_adjacent_triangles_share_interior_edge_without_corrupting_boundary_or_waterway() {
+    // Two active triangles sharing chord 2-4, with every vertex still on the
+    // domain boundary (original count > new count). Edge 2-4 is an interior
+    // ocean edge used twice and must be ignored by both boundary connection and
+    // narrow-waterway widening.
+    let center_neighbors_new = vec![vec![], vec![], vec![2, 3, 4], vec![2, 4, 5]];
+    let center_neighbor_counts_new = vec![0, 0, 3, 3];
+    let vertex_neighbor_counts = vec![0, 0, 4, 4, 4, 4];
+    let vertex_neighbor_counts_new = vec![0, 0, 2, 1, 2, 1];
+
+    let connection = boundary_connection_one_based(
+        &center_neighbors_new,
+        &center_neighbor_counts_new,
+        &vertex_neighbor_counts,
+        &vertex_neighbor_counts_new,
+    )
+    .expect("shared interior chord must not create degree-4 boundary vertices");
+
+    assert_eq!(connection.bdy_num_in, 5);
+    assert_eq!(connection.curves.num_closed_curve, 1);
+    for vertex in 2..=5 {
+        assert_eq!(connection.boundary_neighbors[vertex].len(), 2);
+    }
+
+    // Also verify widen_narrow_waterway does not misread chord 2-4 as a
+    // duplicated boundary connection and activate inactive faces 4 and 5.
+    let mut is_in_domain = vec![0, -1, 1, 1, -1, -1];
+    let mut vertex_neighbors = vec![vec![1; 4]; 6];
+    vertex_neighbors[2] = vec![2, 3, 4, 5];
+    vertex_neighbors[4] = vec![2, 3, 4, 5];
+
+    widen_narrow_waterway_one_based(
+        &mut is_in_domain,
+        &vertex_neighbors,
+        &center_neighbors_new,
+        &vertex_neighbor_counts,
+        &vertex_neighbor_counts_new,
+        &center_neighbor_counts_new,
+    )
+    .expect("shared interior chord must not trigger waterway widening");
+
+    assert_eq!(is_in_domain[4], -1);
+    assert_eq!(is_in_domain[5], -1);
+}
+
+#[test]
+fn tri_production_pipeline_widens_one_edge_strait_between_interior_basins() {
+    // Embed two 6-triangle basins centered at interior vertices (2,2) and (4,3)
+    // on a 7x6 planar triangulation so they meet across the single strait edge
+    // (3,2)-(3,3), then run the production pre-steps and waterway widening.
+    let nx = 7usize;
+    let ny = 6usize;
+    let vid = |i: usize, j: usize| 2 + j * nx + i;
+    let mut center_neighbors = vec![vec![1, 1, 1]; 2];
+    let mut center_neighbor_counts = vec![0usize, 0];
+    let mut lower_id = vec![vec![0usize; ny - 1]; nx - 1];
+    let mut upper_id = vec![vec![0usize; ny - 1]; nx - 1];
+    for j in 0..(ny - 1) {
+        for i in 0..(nx - 1) {
+            lower_id[i][j] = center_neighbors.len();
+            center_neighbors.push(vec![vid(i, j), vid(i + 1, j), vid(i + 1, j + 1)]);
+            center_neighbor_counts.push(3);
+
+            upper_id[i][j] = center_neighbors.len();
+            center_neighbors.push(vec![vid(i, j), vid(i + 1, j + 1), vid(i, j + 1)]);
+            center_neighbor_counts.push(3);
+        }
+    }
+
+    let ustr_points = center_neighbors.len();
+    let ustr_bounds = 2 + nx * ny - 1;
+    let mut vertex_neighbors = vec![vec![1; 6]; ustr_bounds + 1];
+    let mut vertex_neighbor_counts = vec![0usize; ustr_bounds + 1];
+    for j in 1..(ny - 1) {
+        for i in 1..(nx - 1) {
+            let v = vid(i, j);
+            vertex_neighbors[v] = vec![
+                lower_id[i][j],
+                upper_id[i][j],
+                lower_id[i - 1][j],
+                upper_id[i - 1][j - 1],
+                lower_id[i - 1][j - 1],
+                upper_id[i][j - 1],
+            ];
+            vertex_neighbor_counts[v] = 6;
+        }
+    }
+
+    let mut is_in_domain = vec![-1_i32; ustr_points];
+    is_in_domain[0] = 0;
+    for center_id in [
+        // West basin wheel around (2,2)
+        lower_id[2][2],
+        upper_id[2][2],
+        lower_id[1][2],
+        upper_id[1][1],
+        lower_id[1][1],
+        upper_id[2][1],
+        // East basin wheel around (4,3)
+        lower_id[4][3],
+        upper_id[4][3],
+        lower_id[3][3],
+        upper_id[3][2],
+        lower_id[3][2],
+        upper_id[4][2],
+    ] {
+        is_in_domain[center_id] = 1;
+    }
+
+    let renew_from_domain = |mask: &[i32]| {
+        let active: Vec<bool> = mask.iter().map(|&v| v == 1).collect();
+        renew_mask_postproc_data_one_based(
+            "tri",
+            &active,
+            &center_neighbors,
+            &center_neighbor_counts,
+            ustr_bounds,
+        )
+        .expect("renew tri mask data")
+    };
+
+    let mut renewed = renew_from_domain(&is_in_domain);
+    assert_eq!(renewed.points_next, 13); // 1 placeholder + 12 active faces
+
+    let mut points_new = isize::try_from(renewed.points_next).unwrap();
+    renew_mask_postproc_domain_triangles_one_based(
+        &mut is_in_domain,
+        &vertex_neighbors,
+        &renewed.vertex_neighbors_next,
+        &vertex_neighbor_counts,
+        &renewed.vertex_neighbor_counts_next,
+        &mut points_new,
+    )
+    .expect("renew domain triangles");
+    is_in_domain[0] = 0;
+    is_in_domain[1] = -1;
+    renewed = renew_from_domain(&is_in_domain);
+
+    let mut points_new = isize::try_from(renewed.points_next).unwrap();
+    renew_mask_postproc_opposite_domain_triangles_one_based(
+        &mut is_in_domain,
+        &vertex_neighbors,
+        &vertex_neighbor_counts,
+        &renewed.vertex_neighbor_counts_next,
+        &mut points_new,
+    )
+    .expect("renew opposite triangles");
+    is_in_domain[0] = 0;
+    is_in_domain[1] = -1;
+    renewed = renew_from_domain(&is_in_domain);
+    assert_eq!(renewed.points_next, 13);
+
+    widen_narrow_waterway_one_based(
+        &mut is_in_domain,
+        &vertex_neighbors,
+        &renewed.center_neighbors_next,
+        &vertex_neighbor_counts,
+        &renewed.vertex_neighbor_counts_next,
+        &renewed.center_neighbor_counts_next,
+    )
+    .expect("widen one-edge tri strait");
+    is_in_domain[0] = 0;
+    is_in_domain[1] = -1;
+
+    fill_vertex_only_ocean_contacts_one_based(
+        &mut is_in_domain,
+        &vertex_neighbors,
+        &vertex_neighbor_counts,
+    )
+    .expect("fill vertex-only ocean contacts");
+    is_in_domain[0] = 0;
+    is_in_domain[1] = -1;
+    renewed = renew_from_domain(&is_in_domain);
+
+    assert_eq!(
+        renewed.points_next, 17,
+        "widen_narrow_waterway must expand the 1-edge strait from 12 to 16 active faces (points_next = 17)"
+    );
+    let boundary = boundary_connection_one_based(
+        &renewed.center_neighbors_next,
+        &renewed.center_neighbor_counts_next,
+        &vertex_neighbor_counts,
+        &renewed.vertex_neighbor_counts_next,
+    )
+    .expect("widened tri domain must have a valid closed boundary");
+    assert_eq!(boundary.curves.num_closed_curve, 1);
+}

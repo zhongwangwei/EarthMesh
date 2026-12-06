@@ -181,6 +181,9 @@ pub fn edge_neighbours(address: TriangleAddress) -> Result<Vec<TriangleAddress>,
 /// planar barycentric coordinates of the point's projection place it exactly
 /// (up to rounding on shared edges, where either face is returned).
 pub fn locate(n: usize, point: [f64; 3]) -> Option<TriangleAddress> {
+    if n == 0 || !point.iter().all(|coord| coord.is_finite()) {
+        return None;
+    }
     let base = icosahedron_vertices().map(|vertex| [vertex.x, vertex.y, vertex.z]);
     let faces = icosahedron_faces();
     let mut best = None::<(f64, u8, [f64; 3])>;
@@ -197,12 +200,15 @@ pub fn locate(n: usize, point: [f64; 3]) -> Option<TriangleAddress> {
             triple(a, b, point) / det,
         ];
         let sum = weights[0] + weights[1] + weights[2];
-        if sum <= 0.0 {
+        if !sum.is_finite() || sum <= 0.0 {
             continue;
         }
         let weights = weights.map(|weight| weight / sum);
         // The face whose least weight is largest holds the point.
         let least = weights[0].min(weights[1]).min(weights[2]);
+        if !least.is_finite() {
+            continue;
+        }
         if best.is_none_or(|(score, _, _)| least > score) {
             best = Some((least, face as u8, weights));
         }
@@ -587,5 +593,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn locate_rejects_zero_level_and_non_finite_points() {
+        assert_eq!(locate(0, [1.0, 0.0, 0.0]), None);
+        assert_eq!(locate(4, [f64::NAN, 0.0, 0.0]), None);
+        assert_eq!(locate(4, [0.0, f64::INFINITY, 0.0]), None);
     }
 }

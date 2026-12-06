@@ -133,14 +133,16 @@ pub fn write_clean_regional_ocean_gridfile(
         .collect::<Vec<_>>();
     let lon_vertex = std::iter::once(f64::NAN)
         .chain(
-            axes.lon_vertex[bounds.minlon_source..=bounds.maxlon_source]
+            axes.lon_vertex
+                [bounds.minlon_source..=(bounds.maxlon_source + 1).min(axes.lon_vertex.len() - 1)]
                 .iter()
                 .copied(),
         )
         .collect::<Vec<_>>();
     let lat_vertex = std::iter::once(f64::NAN)
         .chain(
-            axes.lat_vertex[bounds.maxlat_source..=bounds.minlat_source]
+            axes.lat_vertex
+                [bounds.maxlat_source..=(bounds.minlat_source + 1).min(axes.lat_vertex.len() - 1)]
                 .iter()
                 .copied(),
         )

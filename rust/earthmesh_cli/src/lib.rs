@@ -244,7 +244,7 @@ pub use earthmesh_inputs::mask_counts;
 use mask_counts::MaskCountState;
 use regional_gridfile_writers::{
     write_clean_regional_ocean_gridfile, write_landtype_masked_gridfile_with_refine_levels,
-    write_regional_gridfile_with_refine_levels,
+    write_regional_gridfile_with_refine_levels_and_demand,
 };
 pub mod mask_operation_apply;
 use mask_operation_apply::{

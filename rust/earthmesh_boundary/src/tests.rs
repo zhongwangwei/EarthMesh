@@ -1281,3 +1281,36 @@ fn a_prepared_minor_ring_answers_as_the_ring_does() {
         }
     }
 }
+
+#[test]
+fn points_on_boundary_edge_interior_are_contained_independent_of_winding_and_refused_by_enclosing()
+{
+    let ccw_coords = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+    let mut cw_coords = ccw_coords.to_vec();
+    cw_coords.reverse();
+
+    assert!(spherical_ring_contains_minor(&ccw_coords, 5.0, 0.0, |&p| p));
+    assert!(spherical_ring_contains_minor(&cw_coords, 5.0, 0.0, |&p| p));
+
+    let ccw_prepared = PreparedMinorRing::new(&ccw_coords, |&p| p);
+    let cw_prepared = PreparedMinorRing::new(&cw_coords, |&p| p);
+    assert!(ccw_prepared.contains(5.0, 0.0));
+    assert!(cw_prepared.contains(5.0, 0.0));
+
+    let vertices = ccw_coords
+        .iter()
+        .map(|&(lon, lat)| vertex(lon, lat))
+        .collect::<Vec<_>>();
+    assert!(
+        BoundaryLoop::enclosing(
+            LoopType::Outer,
+            BoundaryRole::HardDomain,
+            vec![0, 1, 2, 3],
+            None,
+            &vertices,
+            (5.0, 0.0),
+        )
+        .is_none(),
+        "an edge midpoint must not be accepted as an interior point by BoundaryLoop::enclosing"
+    );
+}

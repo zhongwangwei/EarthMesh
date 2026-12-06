@@ -38,9 +38,9 @@
 use std::io;
 
 use earthmesh_mesh::{
-    boundary_closed_curves_one_based, is_ngrmm, push_boundary_neighbor, robust_spherical_area_unit,
-    spherical_centroid_degrees, BoundaryConnection, LonLatDegrees, RefineBoundarySegments,
-    RefineWeakConcavitySegments,
+    boundary_closed_curves_one_based, is_ngrmm, lonlat_degrees_to_unit_xyz, push_boundary_neighbor,
+    spherical_centroid_degrees, spherical_polygon_signed_area_unit, BoundaryConnection,
+    LonLatDegrees, RefineBoundarySegments, RefineWeakConcavitySegments,
 };
 
 mod refine_iter;

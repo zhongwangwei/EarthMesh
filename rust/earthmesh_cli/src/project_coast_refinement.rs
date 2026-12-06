@@ -37,23 +37,25 @@ impl CoastRect {
 struct CoastRectIndex {
     rects: Vec<CoastRect>,
     buckets: HashMap<(i32, i32), Vec<usize>>,
-    bucket_deg: f64,
+    lat_bucket_deg: f64,
+    lon_bucket_deg: f64,
     lon_bucket_count: i32,
 }
 
 impl CoastRectIndex {
     fn new(rects: Vec<CoastRect>, buffer_km: f64) -> Self {
-        let bucket_deg = (buffer_km / KM_PER_DEGREE).clamp(0.05, 5.0);
-        let lon_bucket_count = (360.0 / bucket_deg).ceil() as i32;
+        let lat_bucket_deg = (buffer_km / KM_PER_DEGREE).clamp(0.05, 5.0);
+        let lon_bucket_count = (360.0 / lat_bucket_deg).ceil() as i32;
+        let lon_bucket_deg = 360.0 / f64::from(lon_bucket_count);
         let mut buckets = HashMap::<(i32, i32), Vec<usize>>::new();
         let lat_pad = buffer_km / KM_PER_DEGREE;
         for (index, rect) in rects.iter().enumerate() {
             let max_abs_lat = (rect.south.abs().max(rect.north.abs()) + lat_pad).min(89.999);
             let lon_pad = (lat_pad / max_abs_lat.to_radians().cos().max(1.0e-6)).min(180.0);
-            let lat_start = lat_bucket(rect.south - lat_pad, bucket_deg);
-            let lat_end = lat_bucket(rect.north + lat_pad, bucket_deg);
-            let lon_start = ((rect.west - lon_pad + 180.0) / bucket_deg).floor() as i32;
-            let lon_end = ((rect.east + lon_pad + 180.0) / bucket_deg).floor() as i32;
+            let lat_start = lat_bucket(rect.south - lat_pad, lat_bucket_deg);
+            let lat_end = lat_bucket(rect.north + lat_pad, lat_bucket_deg);
+            let lon_start = ((rect.west - lon_pad + 180.0) / lon_bucket_deg).floor() as i32;
+            let lon_end = ((rect.east + lon_pad + 180.0) / lon_bucket_deg).floor() as i32;
             let lon_count = (lon_end - lon_start + 1).min(lon_bucket_count);
             for lat_key in lat_start..=lat_end {
                 for offset in 0..lon_count {
@@ -65,15 +67,16 @@ impl CoastRectIndex {
         Self {
             rects,
             buckets,
-            bucket_deg,
+            lat_bucket_deg,
+            lon_bucket_deg,
             lon_bucket_count,
         }
     }
 
     fn nearest_km(&self, lon: f64, lat: f64) -> Option<f64> {
-        let lon_key = (((wrap_lon(lon) + 180.0) / self.bucket_deg).floor() as i32)
+        let lon_key = (((wrap_lon(lon) + 180.0) / self.lon_bucket_deg).floor() as i32)
             .rem_euclid(self.lon_bucket_count);
-        let lat_key = lat_bucket(lat, self.bucket_deg);
+        let lat_key = lat_bucket(lat, self.lat_bucket_deg);
         self.buckets.get(&(lon_key, lat_key)).and_then(|indices| {
             indices
                 .iter()
@@ -554,5 +557,23 @@ mod tests {
         .expect("load the real cross-tile coast-distance plan into HField");
         assert_eq!(target.summary.refined_rows, report.cells_refined);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn coast_rect_index_finds_cells_west_of_antimeridian_when_360_is_not_divisible() {
+        let rect = CoastRect {
+            west: -179.99,
+            east: -179.98,
+            south: -0.01,
+            north: 0.01,
+        };
+        let index = CoastRectIndex::new(vec![rect], 100.0);
+        let distance = index
+            .nearest_km(179.5, 0.0)
+            .expect("point 56 km west of +180 must hit the wrapped coastal rect bucket");
+        assert!(
+            distance < 100.0,
+            "expected distance < 100 km across antimeridian, got {distance}"
+        );
     }
 }

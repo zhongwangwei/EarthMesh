@@ -2311,8 +2311,16 @@ pub(super) fn certified_requirement_plan(
         }
         _ => (specified_regions, calculated_regions),
     };
-    let specified_present = !specified_regions.is_empty();
-    let calculated_present = !calculated_regions.is_empty();
+    let specified_requested_max = specified_regions
+        .iter()
+        .map(earthmesh_mesh::RefinementRegion::level)
+        .max()
+        .unwrap_or(0);
+    let calculated_requested_max = calculated_regions
+        .iter()
+        .map(earthmesh_mesh::RefinementRegion::level)
+        .max()
+        .unwrap_or(0);
     let mut regions = specified_regions;
     regions.extend(calculated_regions);
     if regions.is_empty() && !has_threshold_sources && hydro_level == 0 {
@@ -2389,12 +2397,14 @@ pub(super) fn certified_requirement_plan(
         }
         None => levels.fill(level),
     };
-    if specified_present && levels.iter().copied().max().unwrap_or(0) < specified_level {
-        raise(&mut levels, specified_level);
+    let specified_target = specified_requested_max.min(field_max_level);
+    let calculated_target = calculated_requested_max.min(field_max_level);
+    if specified_target > 0 && levels.iter().copied().max().unwrap_or(0) < specified_target {
+        raise(&mut levels, specified_target);
         conservative_global_bound = true;
     }
-    if calculated_present && levels.iter().copied().max().unwrap_or(0) < calculated_level {
-        raise(&mut levels, calculated_level);
+    if calculated_target > 0 && levels.iter().copied().max().unwrap_or(0) < calculated_target {
+        raise(&mut levels, calculated_target);
         conservative_global_bound = true;
     }
     Ok(CertifiedRequirementPlan {
@@ -2634,6 +2644,29 @@ mod tests {
         assert_eq!(level_at(&bounded, 100.0, 10.0), 0);
         let unbounded = plan(&tiny, None).unwrap();
         assert!(unbounded.effective_levels.iter().all(|&level| level == 2));
+
+        // When a specified mask asks for level 1 below a higher max_iter_spc cap (2),
+        // the conservative bound must honor the requested level (1), not inflate to the cap (2).
+        let root = std::env::temp_dir().join(format!("earthmesh_cmrc_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let close_nml = root.join("close_level1.nml");
+        std::fs::write(
+            &close_nml,
+            "close_num = 4\nclose_refine = 1\n10.1 10.1\n10.3 10.1\n10.3 10.3\n10.1 10.3\n",
+        )
+        .unwrap();
+        let close_refine = RefineConfig {
+            refine_spc: true,
+            max_iter_spc: 2,
+            mask_refine_spc_type: "close".into(),
+            mask_refine_spc_fprefix: close_nml.display().to_string(),
+            ..RefineConfig::default()
+        };
+        let close_plan =
+            certified_requirement_plan(contents, &config, &close_refine, 144, 2, 0, None).unwrap();
+        assert_eq!(close_plan.effective_levels.iter().max(), Some(&1));
+        assert!(close_plan.conservative_global_bound);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// By address, a domain delivers the base faces the whole base finds:

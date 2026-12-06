@@ -43,8 +43,9 @@ fn unit(a: P) -> Option<P> {
 /// Local mesh size after a Schmidt stretch by `factor`, relative to before,
 /// at `angle` (radians) from the focus.
 pub fn schmidt_local_scale(angle: f64, factor: f64) -> f64 {
-    let c2 = factor * factor;
-    ((c2 + 1.0) - (c2 - 1.0) * angle.cos()) / (2.0 * factor)
+    let half_sin = (0.5 * angle).sin();
+    let half_cos = (0.5 * angle).cos();
+    factor * half_sin * half_sin + (half_cos * half_cos) / factor
 }
 
 /// Move unit vectors `points` by the Schmidt transformation toward `focus`
@@ -171,6 +172,9 @@ pub struct SchmidtFactor {
     pub factor: f64,
     /// Demanded points no factor can serve from this focus.
     pub unreachable: usize,
+    /// Individually reachable demanded points whose upper root `c_max` is
+    /// exceeded by the joint `factor` required by other points.
+    pub jointly_unmet: usize,
     /// The farthest of them from the focus, in degrees (0 when none); the
     /// margin is not included.
     pub farthest_unreachable_deg: f64,
@@ -241,18 +245,39 @@ pub fn schmidt_factor_for_scales(
             farthest = farthest.max(distance.to_degrees());
             continue;
         }
-        let one_minus_cos = 1.0 - angle.cos();
-        let needed = if one_minus_cos < 1e-12 {
-            1.0 / s
-        } else {
-            (s - (s * s - sin * sin).max(0.0).sqrt()) / one_minus_cos
-        };
+        let disc = ((s - sin) * (s + sin)).max(0.0).sqrt();
+        let needed = (1.0 + angle.cos()) / (s + disc);
         factor = factor.max(needed);
     }
+    let jointly_unmet = match f {
+        Some(f) => points
+            .iter()
+            .zip(scales)
+            .filter(|(point, &s)| {
+                if s.is_nan() || s >= 1.0 {
+                    return false;
+                }
+                let angle = dot(**point, f).clamp(-1.0, 1.0).acos() + margin.max(0.0);
+                let sin = angle.sin();
+                if angle >= std::f64::consts::FRAC_PI_2 || sin > s {
+                    return false;
+                }
+                let half_sin = (0.5 * angle).sin();
+                if half_sin <= 0.0 {
+                    return false;
+                }
+                let disc = ((s - sin) * (s + sin)).max(0.0).sqrt();
+                let c_max = (s + disc) / (2.0 * half_sin * half_sin);
+                factor > c_max && schmidt_local_scale(angle, factor) > s * (1.0 + 1e-12)
+            })
+            .count(),
+        None => 0,
+    };
     let cap = cap.max(1.0);
     SchmidtFactor {
         factor: factor.min(cap),
         unreachable,
+        jointly_unmet,
         farthest_unreachable_deg: farthest,
         capped: factor > cap,
     }
@@ -468,5 +493,54 @@ mod tests {
         let before = points.clone();
         schmidt_stretch(&mut points, [0.0, 0.0, 1.0], 1.0);
         assert_eq!(points, before);
+    }
+
+    #[test]
+    fn conflicting_upper_root_reports_jointly_unmet_even_when_each_point_is_individually_reachable()
+    {
+        let focus = [0.0, 0.0, 1.0];
+        let at = |deg: f64| {
+            let a = deg.to_radians();
+            [a.sin(), 0.0, a.cos()]
+        };
+        // Both points satisfy sin(a) <= s individually, yet level-3 at 7 deg needs a
+        // factor past the upper root c_max for level-1 at 25 deg.
+        let result = schmidt_factor_for_levels(&[at(7.0), at(25.0)], &[3, 1], focus, 0.0, 64.0);
+        assert_eq!(result.unreachable, 0);
+        assert_eq!(result.jointly_unmet, 1);
+        assert!(schmidt_local_scale(25f64.to_radians(), result.factor) > 0.5);
+    }
+
+    #[test]
+    fn cancellation_free_schmidt_solver_avoids_false_jointly_unmet_near_unit_scale() {
+        let focus = [0.0, 0.0, 1.0];
+        let at = |rad: f64| [rad.sin(), 0.0, rad.cos()];
+        // Mirrors stretched_mother screening at n=198 and n=199 for an off-focus
+        // point near the reach edge where small `one_minus_cos` caused severe
+        // cancellation in `(s - sqrt(s^2 - sin^2)) / (1 - cos)`.
+        for n in [198usize, 199, 200] {
+            let ratio = n as f64 / 200.0;
+            let s = ratio * 0.5;
+            let spacing = (4.0 * std::f64::consts::PI / (10 * n * n + 2) as f64).sqrt();
+            let margin = spacing / 2.0;
+            let angle = (s * 0.999999).asin() - margin;
+            let result = schmidt_factor_for_scales(
+                &[at(0.0), at(angle), at(1e-6)],
+                &[s, s, s],
+                focus,
+                margin,
+                64.0,
+            );
+            assert_eq!(result.unreachable, 0, "n={n}");
+            assert_eq!(
+                result.jointly_unmet, 0,
+                "n={n} got factor {}",
+                result.factor
+            );
+            assert!(
+                schmidt_local_scale(angle + margin, result.factor) <= s * (1.0 + 1e-12),
+                "n={n}"
+            );
+        }
     }
 }

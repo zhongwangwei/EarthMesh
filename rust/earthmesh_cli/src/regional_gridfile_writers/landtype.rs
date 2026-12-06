@@ -80,6 +80,7 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
     let input_gridfile = input_gridfile.as_ref();
     let mesh = read_unstructured_mesh_netcdf(input_gridfile)?;
     let raw_layout = mask_postproc_layout_from_unstructured_mesh(&mesh, mode_grid)?;
+    let raw_points = raw_layout.ustr_points;
     let layout = ensure_leading_mask_postproc_placeholder(raw_layout);
     let landtype_values = sample_landtype_values_for_points_one_based(
         landtype_file,
@@ -112,13 +113,16 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
         ));
     }
     if retain_largest_ocean_component && !keep_land {
+        let aligned_demand = hard_center_demand.map(|demand| {
+            super::regional::align_mask_postproc_hard_demand(demand, raw_points, layout.ustr_points)
+        });
         let retention = retain_edge_connected_components_with_hard_demand_one_based(
             &mut is_in_domain,
             &layout.center_neighbors,
             &layout.center_neighbor_counts,
             &layout.vertex_neighbors,
             &layout.vertex_neighbor_counts,
-            hard_center_demand.unwrap_or(&[]),
+            aligned_demand.as_deref().unwrap_or(&[]),
         )?;
         if !retention.removed_cell_ids.is_empty() {
             eprintln!(

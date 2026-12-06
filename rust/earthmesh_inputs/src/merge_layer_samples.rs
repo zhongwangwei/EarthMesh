@@ -20,7 +20,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::area_judge_threshold_inputs::numeric_missing_values;
+use crate::area_judge_threshold_inputs::{numeric_missing_values, NetcdfPacking};
 
 /// A window of longitudes `west..=east` (degrees, `west < east`; a window
 /// across the dateline is two windows) and latitudes `south..=north`.
@@ -243,6 +243,7 @@ fn read_file_window(
         vec![(window.west + 360.0, 360.0), (0.0, window.east)]
     };
     let missing = numeric_missing_values(&variable)?;
+    let packing = NetcdfPacking::from_variable(&variable)?;
     let mut samples = Vec::new();
     for (west, east) in pieces {
         let (Some((lat_start, lat_count)), Some((lon_start, lon_count))) = (
@@ -258,12 +259,12 @@ fn read_file_window(
         };
         let values = read_values(&variable, start, count)?;
         samples.reserve(values.len());
-        for (index, value) in values.into_iter().enumerate() {
-            if !value.is_finite()
-                || value.abs() >= 1.0e30
-                || value == UNDECLARED_MISSING
-                || missing.contains(&value)
-            {
+        for (index, raw_value) in values.into_iter().enumerate() {
+            if !raw_value.is_finite() || missing.contains(&raw_value) {
+                continue;
+            }
+            let value = packing.unpack(raw_value);
+            if !value.is_finite() || value.abs() >= 1.0e30 || value == UNDECLARED_MISSING {
                 continue;
             }
             let (row, column) = (index / count[1], index % count[1]);
@@ -533,6 +534,49 @@ mod tests {
             let column = ((lon + 180.0) * 2.0 - 0.5).round() as usize;
             assert_eq!(value, (row * nlon + column) as f64);
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn packed_netcdf_values_unpack_with_scale_and_offset_after_fill_check() {
+        let path = temp("packed.nc");
+        let mut file = crate::create_netcdf(&path).unwrap();
+        file.add_dimension("latitude", 2).unwrap();
+        file.add_dimension("longitude", 2).unwrap();
+        file.add_variable::<f64>("latitude", &["latitude"])
+            .unwrap()
+            .put_values(&[10.0, 11.0], ..)
+            .unwrap();
+        file.add_variable::<f64>("longitude", &["longitude"])
+            .unwrap()
+            .put_values(&[20.0, 21.0], ..)
+            .unwrap();
+        let mut var = file
+            .add_variable::<i16>("temp", &["latitude", "longitude"])
+            .unwrap();
+        var.put_attribute("_FillValue", -32767_i16).unwrap();
+        var.put_attribute("scale_factor", 0.01_f64).unwrap();
+        var.put_attribute("add_offset", 273.15_f64).unwrap();
+        var.put_values(&[-32767_i16, 1000_i16, 1500_i16, 2000_i16], (.., ..))
+            .unwrap();
+        drop(file);
+
+        let samples = read_window_samples(
+            &path,
+            "temp",
+            LonLatWindow {
+                west: 19.0,
+                east: 22.0,
+                south: 9.0,
+                north: 12.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(samples.len(), 3);
+        let values: Vec<f64> = samples.iter().map(|s| s.2).collect();
+        assert!((values[0] - 283.15).abs() < 1e-12);
+        assert!((values[1] - 288.15).abs() < 1e-12);
+        assert!((values[2] - 293.15).abs() < 1e-12);
         std::fs::remove_file(&path).unwrap();
     }
 }

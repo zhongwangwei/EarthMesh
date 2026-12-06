@@ -107,32 +107,39 @@ pub(crate) fn saved_project_yaml(yaml: &str) -> Result<String, String> {
 /// Save PNG bytes through the native file dialog. Returns the chosen path, or
 /// `None` when the user cancels.
 #[tauri::command]
-pub(crate) fn save_map_png(
+pub(crate) async fn save_map_png(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<Option<String>, String> {
     let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Raw(bytes) => {
+            validate_png_bytes(bytes)?;
+            bytes.to_vec()
+        }
         tauri::ipc::InvokeBody::Json(_) => {
             return Err("invalid PNG payload: raw IPC bytes are required".to_string());
         }
     };
-    validate_png_bytes(bytes)?;
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("PNG image", &["png"])
-        .set_file_name("EarthMesh-grid.png")
-        .blocking_save_file();
-    let Some(fp) = picked else {
-        return Ok(None);
-    };
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("PNG image", &["png"])
+            .set_file_name("EarthMesh-grid.png")
+            .blocking_save_file();
+        let Some(fp) = picked else {
+            return Ok(None);
+        };
 
-    let selected_path = PathBuf::from(fp.to_string());
-    let path = ensure_png_extension(selected_path.clone());
-    let display_path = path.to_string_lossy().into_owned();
-    write_png_output(&selected_path, bytes).map_err(|e| format!("write {display_path}: {e}"))?;
-    Ok(Some(display_path))
+        let selected_path = PathBuf::from(fp.to_string());
+        let path = ensure_png_extension(selected_path.clone());
+        let display_path = path.to_string_lossy().into_owned();
+        write_png_output(&selected_path, &bytes)
+            .map_err(|e| format!("write {display_path}: {e}"))?;
+        Ok(Some(display_path))
+    })
+    .await
+    .map_err(|err| format!("save PNG task failed: {err}"))?
 }
 
 pub(crate) fn write_png_output(selected_path: &Path, bytes: &[u8]) -> io::Result<()> {

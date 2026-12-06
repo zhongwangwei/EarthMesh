@@ -21,9 +21,9 @@ fn mask_postproc_patchtype_writer_uses_plan_path_and_coordinate_builder() {
         1,
         3,
         &[10.0, 11.0, 12.0, 13.0],
-        &[50.0, 49.0, 48.0, 47.0, 46.0],
+        &[50.0, 49.0, 48.0, 47.0, 46.0, 45.0],
         &[10.5, 11.5, 12.5],
-        &[49.5, 48.5, 47.5, 46.5],
+        &[49.5, 48.5, 47.5, 46.5, 45.5],
     )
     .expect("write patchtype through plan");
 
@@ -35,10 +35,10 @@ fn mask_postproc_patchtype_writer_uses_plan_path_and_coordinate_builder() {
     assert_eq!(read_i32(&file, "elmindex"), vec![2, 3, 0, 4]);
     assert_eq!(read_f64(&file, "lon_w"), vec![11.0, 12.0]);
     assert_eq!(read_f64(&file, "lon_e"), vec![12.0, 13.0]);
-    assert_eq!(read_f64(&file, "lat_n"), vec![47.0, 48.0]);
-    assert_eq!(read_f64(&file, "lat_s"), vec![46.0, 47.0]);
+    assert_eq!(read_f64(&file, "lat_n"), vec![47.0, 46.0]);
+    assert_eq!(read_f64(&file, "lat_s"), vec![46.0, 45.0]);
     assert_eq!(read_f64(&file, "longitude"), vec![11.5, 12.5]);
-    assert_eq!(read_f64(&file, "latitude"), vec![46.5, 47.5]);
+    assert_eq!(read_f64(&file, "latitude"), vec![46.5, 45.5]);
 
     let _ = std::fs::remove_dir_all(&root);
 }

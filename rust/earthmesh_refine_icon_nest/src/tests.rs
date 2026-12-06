@@ -298,3 +298,94 @@ fn uncovered_demand_is_detected_from_the_planned_domains() {
     assert_eq!(wanted, 2);
     assert!(triangle < two_levels[0].triangles.len());
 }
+
+#[test]
+fn partial_child_coverage_of_a_global_triangle_counts_as_uncovered() {
+    let options = IconNestOptions::default();
+    let (points, triangles) = icosphere(5);
+    let centre = lonlat(115.0, 23.0);
+    let target = circles(vec![(centre, 6.0, 1), (centre, 2.0, 2)]);
+    let mut domains = plan_icon_nests(points, triangles, &target, &options).unwrap();
+    let root_tri = domains[0]
+        .triangles
+        .iter()
+        .enumerate()
+        .find_map(|(idx, &tri)| {
+            (triangle_target(&domains[0].points, tri, &target) >= 2).then_some(idx)
+        })
+        .expect("at least one global triangle requests level 2");
+
+    // Trace which level-1 indices descend from root_tri, then drop 1 of the 4
+    // level-2 children descending from it so only 15/16 of root_tri is covered.
+    let l1_indices: BTreeSet<usize> = domains[1]
+        .parent_triangle
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| (p == root_tri).then_some(i))
+        .collect();
+    let drop_l2 = domains[2]
+        .parent_triangle
+        .iter()
+        .position(|p| l1_indices.contains(p))
+        .expect("level-2 child under demanded root triangle");
+    domains[2].parent_triangle.remove(drop_l2);
+    domains[2].triangles.remove(drop_l2);
+    domains[2].cell_row.remove(drop_l2);
+
+    let (triangle, reached, wanted) =
+        first_uncovered_demand(&domains, &target).expect("partial coverage must be reported");
+    assert_eq!(triangle, root_tri);
+    assert_eq!(reached, 1);
+    assert_eq!(wanted, 2);
+}
+
+#[test]
+fn deep_local_demand_passes_per_level_coverage_check() {
+    let options = IconNestOptions::default();
+    let (points, triangles) = icosphere(5);
+    let centre = lonlat(115.0, 23.0);
+    let target = circles(vec![(centre, 2.0, 5)]);
+    let domains = plan_icon_nests(points, triangles, &target, &options)
+        .expect("2 deg radius target=5 local demand must satisfy per-level coverage");
+    assert_eq!(domains.len(), 6, "global + levels 1..=5");
+    assert!(first_uncovered_demand(&domains, &target).is_none());
+}
+
+#[test]
+fn close_pinches_rejects_unresolved_pinch_on_disallowed_boundary() {
+    // 4-triangle fan around vertex 0: opposite triangles 0 and 2 selected,
+    // triangle 1 disallowed so the pinch at vertex 0 cannot be closed.
+    let triangles = vec![[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]];
+    let incident = vertex_triangles(5, &triangles);
+    let mut region = vec![true, false, true, false];
+    let allowed = vec![true, false, true, true];
+    let err = close_pinches(&mut region, &triangles, &incident, &allowed).expect_err(
+        "pinch blocked by boundary allowance must fail rather than emit non-manifold nest",
+    );
+    assert_eq!(err, 0);
+}
+
+#[test]
+fn mother_centroid_demand_missed_by_child_resampling_is_rejected() {
+    let options = IconNestOptions {
+        boundary_depth: 0,
+        boundary_zone: 0,
+        ..IconNestOptions::default()
+    };
+    let (points, triangles) = icosphere(2);
+    let root_centroid = centroid(&points, triangles[0]);
+    let target = |p: P| {
+        let d2 = (p[0] - root_centroid[0]).powi(2)
+            + (p[1] - root_centroid[1]).powi(2)
+            + (p[2] - root_centroid[2]).powi(2);
+        if d2 < 1.0e-12 {
+            2
+        } else {
+            0
+        }
+    };
+    let err = plan_icon_nests(points, triangles, target, &options)
+        .expect_err("mother centroid level-2 demand reaching only level 1 must be rejected");
+    assert!(err.contains("global triangle 0 asks level 2"), "{err}");
+    assert!(err.contains("only reach level 1"), "{err}");
+}

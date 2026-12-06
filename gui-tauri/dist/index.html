@@ -1052,6 +1052,7 @@ const MESH_VIEW_CELLS=50000;
 let scheduleMeshViewportPreview=()=>{};
 let _domainGeojson=null; // watershed/domain outline overlay
 let _coastalGeojson=null; // real MERIT-Hydro land/coast/ocean overlay
+let _coastalPending=false; // true while initial MERIT coastal classification is in flight
 let _hydroThresholds={r2WidthM:50,r2UpaKm2:5000,r3WidthM:300,r3UpaKm2:50000,coastBufferKm:50,coastLandEnabled:true,coastOceanEnabled:true};
 let syncMapWindow=()=>{};
 function hasGeojson(geojson){ return !!(geojson && geojson.features && geojson.features.length); }
@@ -2063,13 +2064,15 @@ if(MAP_WINDOW_MODE){
   const tauriEvent = window.__TAURI__.event;
   const WebviewWindow = window.__TAURI__.webviewWindow.WebviewWindow;
 
+  const zh = () => (typeof lang !== "undefined" && lang) ? true : false;
+
   scheduleMeshViewportPreview = function (map, force=false) {
-    if (!_meshPreview || !map || map._globeActive) return;
+    if (!_meshPreview || !map || map._globeActive || hasGeojson(_coastalGeojson) || _coastalPending) return;
     clearTimeout(_meshPreviewTimer);
     _meshPreviewTimer = setTimeout(()=>{
       const bbox = meshViewportBbox(map);
       const key = bbox ? bbox.map((value)=>value.toFixed(3)).join(",") : "global";
-      if (!_meshPreview || (!force && _meshPreview.key === key)) return;
+      if (!_meshPreview || hasGeojson(_coastalGeojson) || _coastalPending || (!force && _meshPreview.key === key)) return;
       _meshPreview.key = key;
       loadMeshPreview(_meshPreview.gridfile,_meshPreview.kind,_meshPreview.totalCells,bbox,false,true)
         .catch((e)=>logLine((zh()?"网格视野加载失败：":"mesh viewport load failed: ")+e));
@@ -2244,7 +2247,6 @@ if(MAP_WINDOW_MODE){
     if (el) return el.value.trim();
     return "earthmesh-project";
   }
-  const zh = () => (typeof lang !== "undefined" && lang) ? true : false;
 
   // ---- live project model ----------------------------------------------------
   const layerEdits = {};   // layer id -> { path, enabled }
@@ -2725,7 +2727,12 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
   }
 
   function clearCoastalOverlay() {
+    _coastalPending = false;
     if (typeof applyCoastal === "function") applyCoastal(null, false);
+  }
+  function coastalOverlayExpected() {
+    const summary = typeof runInfo !== "undefined" && runInfo && runInfo.summary;
+    return !!(runInfo && !runInfo.certified && meshMeritLayer(summary) && summary && summary.bbox);
   }
   function meshMeritLayer(summary) {
     return summary && (summary.layers || []).find((l) => l.role_kind === "merit" && l.enabled && l.path);
@@ -2791,6 +2798,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     _lastQuality = null;
     _meshPreview = null;
     _meshPreviewToken++;
+    _coastalPending = false;
     clearTimeout(_meshPreviewTimer);
     if (typeof applyMesh === "function") applyMesh(null);
     if (typeof applyCoastal === "function") applyCoastal(null, false);
@@ -3108,7 +3116,10 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         paintAutoRefine();
       }
     };
-    if (sel) sel.addEventListener("change", update);
+    if (sel) sel.addEventListener("change", () => {
+      if (autoIn && autoIn.checked) autoIn.checked = false;
+      update();
+    });
     if (minIn) minIn.addEventListener("input", update);
     if (autoIn) autoIn.addEventListener("change", update);
     if (batchIn) batchIn.addEventListener("input", update);
@@ -3885,9 +3896,9 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     const syncPasses = () => {
       const spc = spcPass ? +spcPass.value : shownSpcPasses;
       const cal = calPass ? +calPass.value : shownCalPasses;
-      expertEdit.maxIterSpc = spc;
-      expertEdit.maxIterCal = cal;
-      maxPasses = Math.max(spc, cal);
+      if (spcPass) expertEdit.maxIterSpc = spc;
+      if (calPass) expertEdit.maxIterCal = cal;
+      maxPasses = Math.max(spcPass ? spc : 0, calPass ? cal : 0) || Math.max(spc, cal);
       const sv = document.getElementById("spcPassVal"); if (sv) sv.textContent = spc;
       const sf = document.getElementById("spcPassFine"); if (sf) sf.textContent = "→ ≈" + fmtKm(fineAt(spc));
       const cv = document.getElementById("calPassVal"); if (cv) cv.textContent = cal;
@@ -5128,6 +5139,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     const landcover = meshLandcoverLayer(summary);
     const b = summary && summary.bbox;
     if (!merit || !b) { clearCoastalOverlay(); return; }
+    _coastalPending = true;
     _hydroThresholds = {
       r2WidthM: summary.hydro_r2_width_m ?? 50,
       r2UpaKm2: summary.hydro_r2_upa_km2 ?? 5000,
@@ -5139,6 +5151,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     };
     invoke("mesh_merit_cells", { gridfile, kind, meritRoot: merit.path, w: b[0], e: b[1], s: b[2], n: b[3], stride: MERIT_SURFACE_PREVIEW_STRIDE, cellStride, landtypeFile: landcover && landcover.path ? landcover.path : null, r2WidthM:_hydroThresholds.r2WidthM, r2UpaKm2:_hydroThresholds.r2UpaKm2, r3WidthM:_hydroThresholds.r3WidthM, r3UpaKm2:_hydroThresholds.r3UpaKm2 })
       .then((txt) => {
+        if (epoch === _runArtifactEpoch && previewToken === _meshPreviewToken) _coastalPending = false;
         if (epoch !== _runArtifactEpoch || previewToken !== _meshPreviewToken || previewMesh !== _meshGeojson) return;
 
         const classified = JSON.parse(txt);
@@ -5153,7 +5166,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         applyCoastal(classified, false);
         logLine(zh() ? "✓ 最终网格预览已按 MERIT-Hydro R3/R2 + land-cover fraction 区分海岸带/陆地/海洋" : "✓ final mesh preview classified with MERIT-Hydro R3/R2 plus land-cover coastal fractions");
       })
-      .catch((e) => { if (epoch !== _runArtifactEpoch || previewToken !== _meshPreviewToken || previewMesh !== _meshGeojson) return; clearCoastalOverlay(); logLine((zh() ? "⚠ 最终网格海岸带分类失败：" : "⚠ final coastal classification failed: ") + e); });
+      .catch((e) => { if (epoch === _runArtifactEpoch && previewToken === _meshPreviewToken) _coastalPending = false; if (epoch !== _runArtifactEpoch || previewToken !== _meshPreviewToken || previewMesh !== _meshGeojson) return; clearCoastalOverlay(); logLine((zh() ? "⚠ 最终网格海岸带分类失败：" : "⚠ final coastal classification failed: ") + e); });
 
   }
   function certifiedPreviewCellCount(kind) {
@@ -5185,6 +5198,10 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     return Math.max(1, Math.ceil(estimated/MESH_VIEW_CELLS));
   }
   async function loadMeshPreview(gridfile,kind,totalCells,bbox,doFit,quiet=false) {
+    const coastalBlocked = () =>
+      (typeof hasGeojson === "function" && hasGeojson(_coastalGeojson))
+      || (typeof _coastalPending !== "undefined" && _coastalPending);
+    if (quiet && coastalBlocked()) return false;
     const token = ++_meshPreviewToken;
     const stride = meshPreviewStride(totalCells,bbox);
     let text;
@@ -5195,6 +5212,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       return false;
     }
     if (token !== _meshPreviewToken) return false;
+    if (quiet && coastalBlocked()) return false;
     const mesh = JSON.parse(text);
     applyMesh(mesh,doFit);
     if (!quiet) {
@@ -5207,6 +5225,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
   async function loadQualityAndMesh(gridfile, knownQuality) {
     const epoch = _runArtifactEpoch;
     const isCurrent = () => epoch === _runArtifactEpoch;
+    _coastalPending = typeof coastalOverlayExpected === "function" && coastalOverlayExpected();
     renderQualityNote(zh() ? "分析中…" : "analyzing…");
     const kind = meshViewKind();
     const quality = knownQuality ? Promise.resolve(knownQuality) : readMeshQuality(gridfile);
@@ -5222,8 +5241,15 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       return loaded.then(applied => applied ? {totalCells,token} : null);
     };
     (knownCells > 0 ? startPreview(knownCells) : quality.then((q)=>startPreview(Number(q.cell_count)||MESH_VIEW_CELLS)))
-      .then((preview) => { if (preview && isCurrent() && preview.token === _meshPreviewToken && !(runInfo && runInfo.certified)) loadMeshMeritCells(gridfile, kind, meshPreviewStride(preview.totalCells,null), preview.token); })
-      .catch((e) => { if (isCurrent()) logLine((zh() ? "网格叠加失败：" : "mesh overlay failed: ") + e); });
+      .then((preview) => {
+        if (!isCurrent()) return;
+        if (preview && preview.token === _meshPreviewToken && !(runInfo && runInfo.certified)) {
+          loadMeshMeritCells(gridfile, kind, meshPreviewStride(preview.totalCells,null), preview.token);
+        } else {
+          _coastalPending = false;
+        }
+      })
+      .catch((e) => { if (isCurrent()) { _coastalPending = false; logLine((zh() ? "网格叠加失败：" : "mesh overlay failed: ") + e); } });
 
   }
 
@@ -5262,7 +5288,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     setMini(1, num(q.vertex_count));
     setMini(2, typeof q.min_angle_deg === "number" ? q.min_angle_deg.toFixed(1) + "°" : "N/A", color);
     if (q.aspect_ratio) setMini(3, q.aspect_ratio.max.toFixed(2));
-    document.querySelectorAll('.live-pane[data-pane="quality"] .badge').forEach((b) => { b.style.display = ""; b.style.background = color; b.textContent = "● " + verdict; });
+    document.querySelectorAll('.live-pane[data-pane="quality"] .badge').forEach((b) => { b.style.display = ""; b.style.background = color; b.style.color = "#fff"; b.textContent = "● " + verdict; });
 
     const card = document.getElementById("qualityCard"); if (!card) return;
     card.innerHTML = `<h3>${z ? "质量指标" : "Quality metrics"}</h3>

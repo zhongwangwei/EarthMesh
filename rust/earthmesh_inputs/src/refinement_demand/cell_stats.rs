@@ -61,8 +61,11 @@ pub fn cell_landcover_stats(
         if count == 0 {
             continue;
         }
+        let Some(start) = offset.checked_sub(1) else {
+            continue;
+        };
         counts.clear();
-        for entry in offset..offset.saturating_add(count) {
+        for entry in start..start.saturating_add(count) {
             let Some(pair) = contain.ustr_ii.get(entry) else {
                 continue;
             };

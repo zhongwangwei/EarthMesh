@@ -530,17 +530,18 @@ impl MeshState {
         postcondition: impl FnOnce(&Self, &InsertionReport) -> bool,
     ) -> Result<InsertionReport, InsertionTransactionError> {
         let key = (tail.min(head), tail.max(head));
-        let edge_is_open = self
-            .triangles()
-            .get(containing)
-            .zip(self.neighbours().get(containing))
-            .is_some_and(|(corners, neighbours)| {
-                (0..3).any(|corner| {
-                    let a = corners[(corner + 1) % 3];
-                    let b = corners[(corner + 2) % 3];
-                    (a.min(b), a.max(b)) == key && neighbours[corner] == 0
-                })
-            });
+        let edge_is_open = self.is_triangle_live(containing)
+            && self
+                .triangles()
+                .get(containing)
+                .zip(self.neighbours().get(containing))
+                .is_some_and(|(corners, neighbours)| {
+                    (0..3).any(|corner| {
+                        let a = corners[(corner + 1) % 3];
+                        let b = corners[(corner + 2) % 3];
+                        (a.min(b), a.max(b)) == key && neighbours[corner] == 0
+                    })
+                });
         if !edge_is_open {
             return Err(InsertionTransactionError::Insert(
                 InsertionError::BoundaryEdgeNotOpen { tail, head },

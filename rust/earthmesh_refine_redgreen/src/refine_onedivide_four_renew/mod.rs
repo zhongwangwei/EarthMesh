@@ -157,7 +157,26 @@ pub fn refine_onedivide_four_renew_one_based(
         refined += 1;
     }
 
-    crossline_check_canonical(iter, num_mp, num_wp, triangle_points, cell_points)
+    crossline_check_canonical(iter, num_mp, num_wp, triangle_points, cell_points)?;
+    for point in triangle_points
+        .iter_mut()
+        .take(sjx_points + refined * 4 + 1)
+        .skip(sjx_points + 1)
+    {
+        if point.lon_degrees == -180.0 {
+            point.lon_degrees = 180.0;
+        }
+    }
+    for point in cell_points
+        .iter_mut()
+        .take(lbx_points + refined * 3 + 1)
+        .skip(lbx_points + 1)
+    {
+        if point.lon_degrees == -180.0 {
+            point.lon_degrees = 180.0;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -302,5 +321,44 @@ mod tests {
         .expect("nothing marked");
 
         assert_eq!((triangle_points, cell_points, new_table), before);
+    }
+
+    #[test]
+    fn judge_grown_batches_canonicalize_antimeridian_midpoints_across_earlier_slots() {
+        let cells_on_triangle = vec![[1, 1, 1], [1, 1, 1], [3, 4, 5], [4, 5, 6]];
+        let ref_sjx_segment = vec![0, 0, 1, 1];
+        let mut triangle_points = vec![LonLatDegrees::new(0.0, 0.0); 2 + 2 + 8];
+        let mut cell_points = vec![LonLatDegrees::new(0.0, 0.0); 6 + 1 + 6];
+        // Edge (3, 4) lies exactly on the antimeridian at -180.0 (stored as +180 or -180);
+        // symmetric around (-180, 0) / (-180, 10) yields midpoint lon == -180.0.
+        cell_points[3] = LonLatDegrees::new(-180.0, -5.0);
+        cell_points[4] = LonLatDegrees::new(-180.0, 5.0);
+        cell_points[5] = LonLatDegrees::new(-170.0, 0.0);
+        cell_points[6] = LonLatDegrees::new(170.0, 0.0);
+        let mut new_table = vec![[1usize, 1, 1]; 2 + 2 + 8];
+
+        // iter = 3 simulates a judge-grown round where num_wp[2] > num_wp[1].
+        let num_mp = [0, 3, 7, 11];
+        let num_wp = [0, 6, 9, 12];
+        refine_onedivide_four_renew_one_based(
+            3,
+            1,
+            &num_mp,
+            &num_wp,
+            &cells_on_triangle,
+            &ref_sjx_segment,
+            &mut triangle_points,
+            &mut cell_points,
+            &mut new_table,
+        )
+        .expect("subdivide across judge-grown batches");
+
+        // Triangle 2's midpoints sit in cell_points[7..=9] (before num_wp[2] + 1).
+        for slot in 7..=9 {
+            assert_ne!(
+                cell_points[slot].lon_degrees, -180.0,
+                "earlier batch midpoint at slot {slot} must be canonicalized to +180.0"
+            );
+        }
     }
 }

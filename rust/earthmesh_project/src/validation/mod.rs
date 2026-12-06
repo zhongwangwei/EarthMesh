@@ -46,6 +46,18 @@ fn drop_retired_yaml_keys(document: &mut serde_yaml::Value) -> bool {
     dropped
 }
 
+fn reject_namelist_control_chars(field: &str, value: &str) -> Result<(), String> {
+    if value
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\'' | '\0'))
+    {
+        return Err(format!(
+            "{field} must not contain quotes, null bytes, or line breaks"
+        ));
+    }
+    Ok(())
+}
+
 impl ProjectConfig {
     pub fn from_json(s: &str) -> Result<Self, String> {
         let mut document: serde_json::Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
@@ -97,6 +109,7 @@ impl ProjectConfig {
         if self.metadata.name.chars().any(|c| matches!(c, '/' | '\\')) {
             return Err("project metadata.name must not contain path separators".to_string());
         }
+        reject_namelist_control_chars("project metadata.name", &self.metadata.name)?;
         self.domain.validate()?;
         self.target.validate()?;
         self.validate_delivery()?;
@@ -723,6 +736,7 @@ impl RegionShape {
                 Ok(())
             }
             RegionShape::Shapefile { path } => {
+                reject_namelist_control_chars("watershed shapefile path", path)?;
                 if path.trim().is_empty() {
                     return Err("watershed shapefile path must not be empty".to_string());
                 }
@@ -738,6 +752,7 @@ impl RegionShape {
                 boundary,
             } => {
                 boundary.validate()?;
+                reject_namelist_control_chars("close domain path", path)?;
                 if path.trim().is_empty() {
                     return Err("close domain path must not be empty".to_string());
                 }
@@ -831,6 +846,7 @@ impl ProjectDataLayer {
                 self.id
             ));
         }
+        reject_namelist_control_chars(&format!("data layer '{}' path", self.id), &self.path)?;
         if self.threshold_value.is_some()
             && !matches!(
                 self.role,
@@ -910,6 +926,18 @@ impl RefinementRecipe {
         }
         if let Some(hfield) = &self.hfield {
             hfield.validate()?;
+        }
+        if let Some(adaptive) = &self.adaptive {
+            if adaptive.max_level > METHOD_C_MAX_AUTO_REFINE_LEVEL {
+                return Err(format!(
+                    "refinement.adaptive.max_level must be <= {METHOD_C_MAX_AUTO_REFINE_LEVEL}"
+                ));
+            }
+            if let Some(base_m) = adaptive.base_m {
+                if !base_m.is_finite() || base_m <= 0.0 {
+                    return Err("refinement.adaptive.base_m must be finite and > 0".to_string());
+                }
+            }
         }
         let shape_count = usize::from(self.specified_circle.is_some())
             + usize::from(self.specified_bbox.is_some())
@@ -1092,6 +1120,7 @@ impl SpecifiedBboxRefinement {
 impl SpecifiedCloseRefinement {
     fn validate(&self) -> Result<(), String> {
         self.boundary.validate()?;
+        reject_namelist_control_chars("specified refinement close path", &self.path)?;
         let path = self.path.trim();
         if path.is_empty() {
             return Err("specified refinement close path must not be empty".to_string());
@@ -1234,8 +1263,12 @@ fn validate_expert_i32_list(values: &Option<Vec<i32>>, label: &str) -> Result<()
 
 impl HydroCoastConfig {
     fn validate(&self) -> Result<(), String> {
+        reject_namelist_control_chars("hydro_coast merit_root", &self.merit_root)?;
         if self.merit_root.trim().is_empty() {
             return Err("hydro_coast merit_root must not be empty".to_string());
+        }
+        if let Some(path) = &self.cama_root {
+            reject_namelist_control_chars("hydro_coast cama_root", path)?;
         }
         if matches!(&self.cama_root, Some(path) if path.trim().is_empty()) {
             return Err("hydro_coast cama_root must not be empty when set".to_string());

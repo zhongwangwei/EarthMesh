@@ -24,6 +24,135 @@ pub fn push_boundary_neighbor(
     Ok(())
 }
 
+/// Controls whether shared interior chords between boundary vertices are
+/// ignored (`ExteriorOnly`, used for `boundary_connection_one_based`) or kept
+/// when both incident active cells touch an interior vertex
+/// (`ExteriorAndInteriorWaterwayChords`, used for narrow-waterway widening).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundaryEdgeMode {
+    ExteriorOnly,
+    ExteriorAndInteriorWaterwayChords,
+}
+
+/// Build the exterior boundary-vertex adjacency graph from active centers.
+///
+/// An edge shared by two active polygons (`count >= 3`) has `uses >= 2` and is
+/// an interior ocean edge rather than a coastline edge, even if both of its
+/// endpoints sit on the boundary.  Under
+/// `BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords`, a real 1-edge TRI
+/// strait edge (`uses == 2`) whose two incident active triangles each contain
+/// an interior ocean vertex is also emitted twice so
+/// `widen_narrow_waterway_one_based` sees the compatibility 4-connection
+/// signature, whereas two adjacent all-boundary triangles remain suppressed.
+pub(crate) fn collect_boundary_vertex_neighbors_one_based(
+    center_neighbors_new: &[Vec<usize>],
+    center_neighbor_counts_new: &[usize],
+    vertex_neighbor_counts: &[usize],
+    vertex_neighbor_counts_new: &[usize],
+    ustr_bounds: usize,
+    mode: BoundaryEdgeMode,
+) -> io::Result<Vec<Vec<usize>>> {
+    let mut edge_uses = std::collections::HashMap::<(usize, usize), usize>::new();
+    let mut edge_has_all_boundary_cell = std::collections::HashMap::<(usize, usize), bool>::new();
+    for center_id in 2..center_neighbors_new.len() {
+        let count = center_neighbor_counts_new[center_id];
+        if count > center_neighbors_new[center_id].len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("center {center_id} neighbor count exceeds available row width"),
+            ));
+        }
+        if count < 2 {
+            continue;
+        }
+        for &vertex_id in center_neighbors_new[center_id].iter().take(count) {
+            if vertex_id > ustr_bounds {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "center {center_id} canonicals vertex {vertex_id}, outside 0..={ustr_bounds}"
+                    ),
+                ));
+            }
+        }
+        let has_interior_vertex = count >= 3
+            && center_neighbors_new[center_id][..count]
+                .iter()
+                .any(|&vertex_id| {
+                    vertex_neighbor_counts_new[vertex_id] == vertex_neighbor_counts[vertex_id]
+                });
+        let edge_count = if count == 2 { 1 } else { count };
+        for slot in 0..edge_count {
+            let left_vertex_id = center_neighbors_new[center_id][slot];
+            let right_vertex_id = center_neighbors_new[center_id][(slot + 1) % count];
+            let key = (
+                left_vertex_id.min(right_vertex_id),
+                left_vertex_id.max(right_vertex_id),
+            );
+            *edge_uses.entry(key).or_default() += 1;
+            if count >= 3 && !has_interior_vertex {
+                edge_has_all_boundary_cell.insert(key, true);
+            }
+        }
+    }
+
+    let mut boundary_vertex_neighbors = vec![Vec::<usize>::new(); ustr_bounds + 1];
+    for center_id in 2..center_neighbors_new.len() {
+        let count = center_neighbor_counts_new[center_id];
+        if count < 2 {
+            continue;
+        }
+        let edge_count = if count == 2 { 1 } else { count };
+        for slot in 0..edge_count {
+            let left_vertex_id = center_neighbors_new[center_id][slot];
+            if vertex_neighbor_counts_new[left_vertex_id] == vertex_neighbor_counts[left_vertex_id]
+            {
+                continue;
+            }
+            let right_vertex_id = center_neighbors_new[center_id][(slot + 1) % count];
+            if vertex_neighbor_counts_new[right_vertex_id]
+                == vertex_neighbor_counts[right_vertex_id]
+            {
+                continue;
+            }
+            let key = (
+                left_vertex_id.min(right_vertex_id),
+                left_vertex_id.max(right_vertex_id),
+            );
+            let uses = edge_uses.get(&key).copied().unwrap_or(0);
+            let skip = match mode {
+                BoundaryEdgeMode::ExteriorOnly => uses >= 2,
+                BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords => {
+                    if count == 2 {
+                        false
+                    } else {
+                        let all_boundary = edge_has_all_boundary_cell
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(false);
+                        !(uses == 1 || (uses == 2 && !all_boundary))
+                    }
+                }
+            };
+            if skip {
+                continue;
+            }
+            push_boundary_neighbor(
+                &mut boundary_vertex_neighbors,
+                left_vertex_id,
+                right_vertex_id,
+            )?;
+            push_boundary_neighbor(
+                &mut boundary_vertex_neighbors,
+                right_vertex_id,
+                left_vertex_id,
+            )?;
+        }
+    }
+
+    Ok(boundary_vertex_neighbors)
+}
+
 /// Port of `MOD_mask_postproc.F90:bdy_connection_closed_curve`.
 ///
 /// `boundary_order[0]` and output curve slot `0` are placeholders matching the
@@ -81,6 +210,12 @@ pub fn boundary_closed_curves_one_based(
         let mut selected_neighbor = boundary_neighbors[start_vertex][0];
         while selected_neighbor != boundary_end {
             require_boundary_neighbor_row(selected_neighbor, boundary_neighbors)?;
+            if boundary_queue.len() >= boundary_order.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("boundary curve loop starting at {start_vertex} failed to close"),
+                ));
+            }
             let previous_vertex = *boundary_queue.last().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "empty boundary queue")
             })?;
@@ -95,6 +230,12 @@ pub fn boundary_closed_curves_one_based(
                         format!("boundary vertex {selected_neighbor} not found in boundary_order"),
                     )
                 })?;
+            if !boundary_available[selected_pos] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("boundary curve revisited vertex {selected_neighbor}"),
+                ));
+            }
             boundary_available[selected_pos] = false;
 
             selected_neighbor = if boundary_neighbors[selected_neighbor][0] == previous_vertex {
@@ -165,4 +306,24 @@ fn require_boundary_neighbor_row(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::boundary_closed_curves_one_based;
+
+    #[test]
+    fn boundary_closed_curves_rejects_revisited_cycle_without_looping() {
+        // 2 -> [3, 4], 3 -> [2, 5], 5 -> [3, 6], 6 -> [5, 3] never reaches 4.
+        let boundary_order = vec![1, 2, 3, 4, 5, 6];
+        let mut boundary_neighbors = vec![vec![1, 1]; 7];
+        boundary_neighbors[2] = vec![3, 4];
+        boundary_neighbors[3] = vec![2, 5];
+        boundary_neighbors[4] = vec![1, 1];
+        boundary_neighbors[5] = vec![3, 6];
+        boundary_neighbors[6] = vec![5, 3];
+        let err = boundary_closed_curves_one_based(&boundary_order, &boundary_neighbors)
+            .expect_err("malformed boundary graph must error rather than spin forever");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

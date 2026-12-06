@@ -45,16 +45,27 @@ pub(super) fn getcontain_south_pole_scan_polygons(
         return vec![polygon.to_vec()];
     }
 
-    if polygon.len() == 3 {
+    if polygon.len() == 3 && cell_min_lat <= -89.999 {
+        let pole_idx = polygon
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+            .map_or(0, |(idx, _)| idx);
+        let pole = polygon[pole_idx];
+        let a = polygon[(pole_idx + 1) % 3];
+        let b = polygon[(pole_idx + 2) % 3];
         return vec![vec![
-            AreaJudgePoint::new(polygon[2].x, polygon[0].y),
-            AreaJudgePoint::new(polygon[1].x, polygon[0].y),
-            polygon[1],
-            polygon[2],
+            AreaJudgePoint::new(b.x, pole.y),
+            AreaJudgePoint::new(a.x, pole.y),
+            a,
+            b,
         ]];
     }
 
-    if polygon.len() != 5 {
+    if polygon.len() != 5
+        || global_min_lat >= 0.0
+        || !polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+    {
         return vec![polygon.to_vec()];
     }
 
@@ -64,6 +75,13 @@ pub(super) fn getcontain_south_pole_scan_polygons(
             .partial_cmp(&right.x)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    let max_cyclic_gap = (0..4)
+        .map(|i| sorted[i + 1].x - sorted[i].x)
+        .chain(std::iter::once((sorted[0].x + 360.0) - sorted[4].x))
+        .fold(0.0_f64, f64::max);
+    if max_cyclic_gap >= 180.0 {
+        return vec![polygon.to_vec()];
+    }
 
     let mut wedges = Vec::with_capacity(sorted.len());
     for i in 0..sorted.len() {
@@ -182,4 +200,59 @@ pub fn getcontain_validate_source_matrix<T>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::getcontain_south_pole_scan_polygons;
+    use earthmesh_geometry::Point as AreaJudgePoint;
+
+    #[test]
+    fn south_pole_scan_leaves_regional_pentagon_and_handles_any_pole_triangle_corner() {
+        let regional_pentagon = vec![
+            AreaJudgePoint::new(10.0, -30.0),
+            AreaJudgePoint::new(11.0, -30.0),
+            AreaJudgePoint::new(12.0, -29.0),
+            AreaJudgePoint::new(11.0, -28.0),
+            AreaJudgePoint::new(10.0, -29.0),
+        ];
+        assert_eq!(
+            getcontain_south_pole_scan_polygons(&regional_pentagon, -30.0),
+            vec![regional_pentagon]
+        );
+
+        let regional_dateline_pentagon = vec![
+            AreaJudgePoint::new(178.0, -30.0),
+            AreaJudgePoint::new(179.5, -29.0),
+            AreaJudgePoint::new(-179.0, -30.0),
+            AreaJudgePoint::new(-179.5, -28.0),
+            AreaJudgePoint::new(178.5, -28.0),
+        ];
+        assert_eq!(
+            getcontain_south_pole_scan_polygons(&regional_dateline_pentagon, -30.0),
+            vec![regional_dateline_pentagon]
+        );
+
+        let pole_last = vec![
+            AreaJudgePoint::new(0.0, -88.0),
+            AreaJudgePoint::new(72.0, -88.0),
+            AreaJudgePoint::new(0.0, -90.0),
+        ];
+        let rect = getcontain_south_pole_scan_polygons(&pole_last, -90.0);
+        assert_eq!(rect.len(), 1);
+        assert_eq!(rect[0][0].y, -90.0);
+        assert_eq!(rect[0][1].y, -90.0);
+
+        let south_pole_pentagon = vec![
+            AreaJudgePoint::new(-144.0, -88.0),
+            AreaJudgePoint::new(-72.0, -88.0),
+            AreaJudgePoint::new(0.0, -88.0),
+            AreaJudgePoint::new(72.0, -88.0),
+            AreaJudgePoint::new(144.0, -88.0),
+        ];
+        assert_eq!(
+            getcontain_south_pole_scan_polygons(&south_pole_pentagon, -88.0).len(),
+            5
+        );
+    }
 }

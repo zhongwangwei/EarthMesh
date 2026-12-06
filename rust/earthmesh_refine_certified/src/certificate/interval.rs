@@ -40,6 +40,17 @@ impl Interval {
             self.hi * rhs.lo,
             self.hi * rhs.hi,
         ];
+        if self.lo.is_nan()
+            || self.hi.is_nan()
+            || rhs.lo.is_nan()
+            || rhs.hi.is_nan()
+            || p.iter().any(|value| value.is_nan())
+        {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
         Self {
             lo: next_down(p.iter().copied().fold(f64::INFINITY, f64::min)),
             hi: next_up(p.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
@@ -84,5 +95,7 @@ mod tests {
         assert!(a.add_out(b).contains(0.3));
         assert!(b.sub_out(a).contains(0.1));
         assert!(a.mul_out(b).contains(0.02));
+        let nan = Interval::point(f64::NAN).mul_out(Interval::point(1.0));
+        assert!(nan.lo.is_nan() && nan.hi.is_nan());
     }
 }

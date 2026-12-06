@@ -1,4 +1,5 @@
 use super::*;
+use crate::mask_postproc_boundary::BoundaryEdgeMode;
 
 /// Port of `MOD_mask_postproc.F90:narrow_waterway_widen`.
 ///
@@ -25,62 +26,14 @@ pub fn widen_narrow_waterway_one_based(
 
     let ustr_points = is_in_domain.len().saturating_sub(1);
     let ustr_bounds = vertex_neighbors.len().saturating_sub(1);
-    let mut boundary_vertex_neighbors = vec![Vec::<usize>::new(); ustr_bounds + 1];
-
-    for center_id in 2..center_neighbors_new.len() {
-        let count = center_neighbor_counts_new[center_id];
-        if count > center_neighbors_new[center_id].len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("center {center_id} neighbor count exceeds available row width"),
-            ));
-        }
-        if count == 0 {
-            continue;
-        }
-        for slot in 0..count {
-            let left_vertex_id = center_neighbors_new[center_id][slot];
-            if left_vertex_id > ustr_bounds {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "center {center_id} canonicals vertex {left_vertex_id}, outside 0..={ustr_bounds}"
-                    ),
-                ));
-            }
-            if vertex_neighbor_counts_new[left_vertex_id] == vertex_neighbor_counts[left_vertex_id]
-            {
-                continue;
-            }
-
-            let right_vertex_id = center_neighbors_new[center_id][(slot + 1) % count];
-            if right_vertex_id > ustr_bounds {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "center {center_id} canonicals vertex {right_vertex_id}, outside 0..={ustr_bounds}"
-                    ),
-                ));
-            }
-            if vertex_neighbor_counts_new[right_vertex_id]
-                == vertex_neighbor_counts[right_vertex_id]
-            {
-                continue;
-            }
-
-            push_boundary_neighbor(
-                &mut boundary_vertex_neighbors,
-                left_vertex_id,
-                right_vertex_id,
-            )?;
-            push_boundary_neighbor(
-                &mut boundary_vertex_neighbors,
-                right_vertex_id,
-                left_vertex_id,
-            )?;
-            break;
-        }
-    }
+    let boundary_vertex_neighbors = collect_boundary_vertex_neighbors_one_based(
+        center_neighbors_new,
+        center_neighbor_counts_new,
+        vertex_neighbor_counts,
+        vertex_neighbor_counts_new,
+        ustr_bounds,
+        BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords,
+    )?;
 
     for vertex_id in 2..=ustr_bounds {
         if boundary_vertex_neighbors[vertex_id].len() != 4 {

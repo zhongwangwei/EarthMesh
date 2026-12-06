@@ -868,3 +868,46 @@ fn empty_field_is_identity_and_zero_level_rejected_paths() {
         "max_mrows == 0 must be rejected"
     );
 }
+
+#[test]
+fn cartesian_xy_hfield_spawn_keeps_planar_points_unprojected() {
+    let deltax = 1_000_000.0;
+    let mesh = MethodCMesh::from_cart_hex(18, deltax).expect("cart_hex Method-C mesh");
+    let (cx, cy) = (10_200_000.0, -310_000.0);
+    let radius_m = 2_500_000.0;
+    let (refined, spring_passes, _diag) = mesh
+        .spawn_nest_from_cartesian_xy_target_levels_with_spring_deltax(
+            |x, y| {
+                if (x - cx).hypot(y - cy) <= radius_m {
+                    1
+                } else {
+                    0
+                }
+            },
+            1,
+            MethodCMesh::MAX_MROWS_ATMOS,
+            18,
+            0,
+            deltax,
+        )
+        .expect("Cartesian XY h-field spawn should not collapse onto a circle");
+
+    assert_eq!(spring_passes, 0);
+    assert!(refined.nwd > mesh.nwd, "expected Cartesian refinement");
+    let mut radii = refined
+        .m_points
+        .iter()
+        .skip(2)
+        .map(|p| {
+            assert_eq!(p.z, 0.0, "planar vertex must keep z == 0");
+            p.x.hypot(p.y)
+        })
+        .collect::<Vec<_>>();
+    radii.sort_by(f64::total_cmp);
+    let min_r = radii.first().copied().unwrap_or(0.0);
+    let max_r = radii.last().copied().unwrap_or(0.0);
+    assert!(
+        max_r - min_r > deltax,
+        "planar mesh vertices collapsed onto a circle: min_r={min_r}, max_r={max_r}"
+    );
+}

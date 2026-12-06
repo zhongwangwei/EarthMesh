@@ -50,6 +50,68 @@ fn unit(a: P) -> P {
     [a[0] / n, a[1] / n, a[2] / n]
 }
 
+fn dot(a: P, b: P) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: P, b: P) -> P {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn point_in_spherical_triangle(points: &[P], tri: [usize; 3], p: P) -> bool {
+    let [a, b, c] = tri.map(|i| points[i]);
+    [(a, b, c), (b, c, a), (c, a, b)]
+        .into_iter()
+        .all(|(u, w, opp)| {
+            let normal = cross(u, w);
+            let norm = dot(normal, normal).sqrt();
+            if norm <= 0.0 {
+                return false;
+            }
+            let sign = if dot(normal, opp) >= 0.0 { 1.0 } else { -1.0 };
+            dot(normal, p) * (sign / norm) >= -1.0e-11
+        })
+}
+
+fn deepest_depth_covering_point(
+    domains: &[IconNestDomain],
+    children_of: &[Vec<Vec<(usize, usize)>>],
+    d_idx: usize,
+    tri_idx: usize,
+    point: P,
+) -> u32 {
+    let children = &children_of[d_idx][tri_idx];
+    if children.len() != 4 {
+        return domains[d_idx].depth;
+    }
+    let mut best = None;
+    for &(child_d, child_t) in children {
+        let child_domain = &domains[child_d];
+        if point_in_spherical_triangle(&child_domain.points, child_domain.triangles[child_t], point)
+        {
+            let depth = deepest_depth_covering_point(domains, children_of, child_d, child_t, point);
+            best = Some(best.map_or(depth, |current: u32| current.max(depth)));
+        }
+    }
+    if let Some(depth) = best {
+        return depth;
+    }
+    if let Some(&(child_d, child_t)) = children.iter().max_by(|&&(da, ta), &&(db, tb)| {
+        let ca = centroid(&domains[da].points, domains[da].triangles[ta]);
+        let cb = centroid(&domains[db].points, domains[db].triangles[tb]);
+        dot(ca, point)
+            .partial_cmp(&dot(cb, point))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) {
+        return deepest_depth_covering_point(domains, children_of, child_d, child_t, point);
+    }
+    domains[d_idx].depth
+}
+
 fn centroid(points: &[P], t: [usize; 3]) -> P {
     let [a, b, c] = t.map(|i| points[i]);
     unit([a[0] + b[0] + c[0], a[1] + b[1] + c[1], a[2] + b[2] + c[2]])
@@ -166,12 +228,14 @@ fn fill_holes(
 /// Close pinched vertices: where the region's triangles around a vertex fall
 /// into more than one fan, the boundary would touch itself there. Take the
 /// whole fan instead, so every boundary vertex has one run of triangles.
+/// Return `Err(vertex)` if any vertex remains pinched on the region boundary
+/// (typically because expanding its fan would enter `allowed == false`).
 fn close_pinches(
     region: &mut [bool],
     triangles: &[[usize; 3]],
     incident: &[Vec<usize>],
     allowed: &[bool],
-) {
+) -> Result<(), usize> {
     loop {
         let mut added = false;
         for (v, around) in incident.iter().enumerate() {
@@ -187,7 +251,14 @@ fn close_pinches(
             }
         }
         if !added {
-            return;
+            for (v, around) in incident.iter().enumerate() {
+                let inside = around.iter().filter(|&&t| region[t]).count();
+                if inside > 0 && inside < around.len() && fan_runs(v, around, triangles, region) > 1
+                {
+                    return Err(v);
+                }
+            }
+            return Ok(());
         }
     }
 }
@@ -339,58 +410,109 @@ fn margin_rows(level: u32, deepest: u32, options: &IconNestOptions) -> u32 {
     child_rows.div_ceil(2)
 }
 
-/// The deepest nest level covering each triangle of the global grid.
+/// The first parent triangle whose local refinement demand (or partial child
+/// split) is not served by its immediate child domain level.
 ///
 /// Domain ids are 1-based and a parent is always emitted before its children,
 /// so a chain of `parent_triangle` indexes maps every nest triangle back to
-/// exactly one global triangle (guide 11.86).
-fn covered_depths(domains: &[IconNestDomain]) -> Vec<u32> {
-    let Some(global) = domains.first() else {
-        return Vec::new();
-    };
-    let mut depths = vec![0u32; global.triangles.len()];
-    let mut roots: Vec<Vec<usize>> = vec![(0..global.triangles.len()).collect()];
-    for domain in &domains[1..] {
-        let parent_roots = domain
-            .parent
-            .checked_sub(1)
-            .and_then(|index| roots.get(index))
-            .cloned()
-            .unwrap_or_default();
-        let own = domain
-            .parent_triangle
-            .iter()
-            .filter_map(|&triangle| parent_roots.get(triangle).copied())
-            .collect::<Vec<_>>();
-        for &root in &own {
-            depths[root] = depths[root].max(domain.depth);
-        }
-        roots.push(own);
-    }
-    depths
-}
-
-/// The first global triangle whose demand the planned nests do not reach.
+/// exactly one global root triangle (`domains[0]`, guide 11.86).
 ///
-/// `Ok(domains)` alone does not prove coverage: a demand inside a parent's
-/// boundary indexing band is dropped by the planner, and a closed-form
-/// `margin_rows` can leave too little interior for the actual geometry.
+/// Checking each parent triangle at depth `d` against its 4 children at
+/// depth `d + 1` ensures every locally demanded triangle reaches its target
+/// depth without falsely requiring non-demanded sibling subtriangles inside a
+/// coarse global triangle to refine as deeply.
 /// Returns `(global_triangle, deepest_covered_level, demanded_level)`.
 fn first_uncovered_demand(
     domains: &[IconNestDomain],
     target: impl Fn(P) -> u32,
 ) -> Option<(usize, u32, u32)> {
     let global = domains.first()?;
-    let covered = covered_depths(domains);
-    global
-        .triangles
+    let mut roots: Vec<Vec<usize>> = Vec::with_capacity(domains.len());
+    roots.push((0..global.triangles.len()).collect());
+
+    let mut children_of: Vec<Vec<Vec<(usize, usize)>>> = domains
         .iter()
-        .enumerate()
-        .find_map(|(triangle, &tri)| {
-            let wanted = triangle_target(&global.points, tri, &target);
-            let reached = covered[triangle];
-            (wanted > reached).then_some((triangle, reached, wanted))
-        })
+        .map(|domain| vec![Vec::new(); domain.triangles.len()])
+        .collect();
+
+    for (child_d_idx, domain) in domains.iter().enumerate().skip(1) {
+        let own = domain
+            .parent
+            .checked_sub(1)
+            .and_then(|parent_index| {
+                let parent_roots = roots.get(parent_index)?;
+                let parent_children = children_of.get_mut(parent_index)?;
+                Some(
+                    domain
+                        .parent_triangle
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(child_tri_idx, &triangle)| {
+                            if let Some(children) = parent_children.get_mut(triangle) {
+                                children.push((child_d_idx, child_tri_idx));
+                            }
+                            parent_roots.get(triangle).copied()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        roots.push(own);
+    }
+
+    let mut order: Vec<usize> = (0..domains.len()).collect();
+    order.sort_by_key(|&idx| (domains[idx].depth, idx));
+
+    for d_idx in order {
+        let domain = &domains[d_idx];
+        for (tri_idx, &tri) in domain.triangles.iter().enumerate() {
+            let children = children_of[d_idx][tri_idx].len();
+            let sample_wants = [
+                domain.points[tri[0]],
+                domain.points[tri[1]],
+                domain.points[tri[2]],
+                centroid(&domain.points, tri),
+            ]
+            .map(|sample| (sample, target(sample)));
+            let wanted = sample_wants
+                .iter()
+                .map(|&(_, level)| level)
+                .max()
+                .unwrap_or(0);
+            if wanted > domain.depth && children != 4 {
+                let root_tri = roots[d_idx][tri_idx];
+                return Some((root_tri, domain.depth, wanted));
+            }
+            if children == 4 {
+                for (sample, sample_wanted) in sample_wants {
+                    if sample_wanted > domain.depth {
+                        let reached = deepest_depth_covering_point(
+                            domains,
+                            &children_of,
+                            d_idx,
+                            tri_idx,
+                            sample,
+                        );
+                        if reached < sample_wanted {
+                            let root_tri = roots[d_idx][tri_idx];
+                            return Some((root_tri, reached, sample_wanted));
+                        }
+                    }
+                }
+            }
+            if children > 0 && children < 4 {
+                let root_tri = roots[d_idx][tri_idx];
+                let root_wanted =
+                    triangle_target(&global.points, global.triangles[root_tri], &target);
+                return Some((
+                    root_tri,
+                    domain.depth,
+                    wanted.max(root_wanted).max(domain.depth + 1),
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Plan the global domain plus nests serving `target` (a level per point).
@@ -452,7 +574,14 @@ pub fn plan_icon_nests(
             }
             dilate(&mut region, margin, &parent.triangles, &incident, &allowed);
             fill_holes(&mut region, &parent.triangles, &incident, &allowed);
-            close_pinches(&mut region, &parent.triangles, &incident, &allowed);
+            if let Err(vertex) = close_pinches(&mut region, &parent.triangles, &incident, &allowed)
+            {
+                return Err(format!(
+                    "ICON nest at level {level} from domain {} leaves a pinched boundary at vertex \
+                     {vertex} adjacent to its parent boundary indexing depth (boundary_depth {})",
+                    parent.id, options.boundary_depth
+                ));
+            }
             for members in components(&region, &parent.triangles, &incident) {
                 let id = domains.len() + next.len() + 1;
                 next.push(bisect(&domains[index], &members, id));

@@ -61,7 +61,11 @@ impl MethodCMesh {
 
             for far_im in [im1, im2, im3] {
                 let far_neighbors = m_neighbors[far_im];
-                for &far_iw in far_neighbors.iw.iter().take(6) {
+                for &far_iw in far_neighbors
+                    .iw
+                    .iter()
+                    .take(far_neighbors.npoly.min(far_neighbors.iw.len()))
+                {
                     if far_iw > self.nwd {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -102,7 +106,7 @@ impl MethodCMesh {
             .map(|iw| self.w_faces[iw].mrlw);
         let mut changed = false;
         for iw in self.method_c_rad3_faces_with_neighbors(im, m_neighbors)? {
-            if mask_mrlw.is_some_and(|mrlw| self.w_faces[iw].mrlw != mrlw) {
+            if iw <= 1 || mask_mrlw.is_some_and(|mrlw| self.w_faces[iw].mrlw != mrlw) {
                 continue;
             }
             changed |= !selected_faces[iw];

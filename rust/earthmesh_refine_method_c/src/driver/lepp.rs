@@ -165,20 +165,24 @@ pub fn refine_lepp(mut state: MeshState, request: LeppRequest<'_>) -> io::Result
         report.stop_reason,
         refinement_started.elapsed().as_secs_f64()
     );
-    if !pre_unresolved.is_empty() {
-        for unresolved in pre_unresolved {
-            report.add_unresolved_demand(unresolved);
+    let finalize_lepp_report = |report: &mut AdaptiveHybridReport| -> io::Result<()> {
+        if !pre_unresolved.is_empty() {
+            for unresolved in &pre_unresolved {
+                report.add_unresolved_demand(unresolved.clone());
+            }
+            if matches!(report.stop_reason, AdaptiveHybridStopReason::Satisfied) {
+                report.stop_reason = AdaptiveHybridStopReason::NoCommittableInsertion;
+            }
         }
-        if matches!(report.stop_reason, AdaptiveHybridStopReason::Satisfied) {
-            report.stop_reason = AdaptiveHybridStopReason::NoCommittableInsertion;
+        if hex && report.path_stats.committed == 0 && report.unresolved_demand_count > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LEPP AdaptiveHybrid HEX refinement committed no insertions while demands remain unresolved; refusing unchanged 5..=7 publication",
+            ));
         }
-    }
-    if hex && report.path_stats.committed == 0 && report.unresolved_demand_count > 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "LEPP AdaptiveHybrid HEX refinement committed no insertions while demands remain unresolved; refusing unchanged 5..=7 publication",
-        ));
-    }
+        Ok(())
+    };
+    finalize_lepp_report(&mut report)?;
     let (state, window, dual) = match repair_lepp_state(
         &state,
         report.initial_vertices,
@@ -198,7 +202,8 @@ pub fn refine_lepp(mut state: MeshState, request: LeppRequest<'_>) -> io::Result
                 gates: method_c_lepp_insertion_gates(pentagons, hex),
                 ..adaptive_config.clone()
             };
-            let strict_report = refine(&mut strict_state, &mut strict_segments, &strict_config)?;
+            let mut strict_report =
+                refine(&mut strict_state, &mut strict_segments, &strict_config)?;
             eprintln!(
                     "earthmesh_cli: LEPP AdaptiveHybrid strict refinement complete: {} cycles, {} committed insertions, {} -> {} faces, stop={:?}",
                     strict_report.cycles,
@@ -207,6 +212,7 @@ pub fn refine_lepp(mut state: MeshState, request: LeppRequest<'_>) -> io::Result
                     strict_report.final_faces,
                     strict_report.stop_reason,
                 );
+            finalize_lepp_report(&mut strict_report)?;
             report = strict_report;
             repair_lepp_state(&strict_state, report.initial_vertices, pentagons, hex)?
         }
@@ -287,7 +293,7 @@ fn repair_lepp_state(
     let mut options = earthmesh_mesh::AngleWindowOptions::new((lo + 0.25, hi - 0.25));
     options.first_vertex = first;
     options.first_face = first;
-    options.removable_from = initial_vertices;
+    options.removable_from = first + initial_vertices;
     // Toward 60 only where LEPP left more than the base grid's own spread:
     // the icosahedral far field (54-72 degrees) is left where it is.
     options.equilateral_rounds = 4;

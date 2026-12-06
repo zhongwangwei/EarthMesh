@@ -53,17 +53,22 @@ pub fn spherical_circumcenter_from_barycenter_with_radius(
         let radius = magnitude(vertex);
         CartesianPoint::new(vertex.x / radius, vertex.y / radius, vertex.z / radius)
     });
-    let spherical_determinant = dot(unit_vertices[0], cross(unit_vertices[1], unit_vertices[2]));
-    if !spherical_determinant.is_finite() || spherical_determinant.abs() <= 128.0 * f64::EPSILON {
+    let u = vector_between(unit_vertices[0], unit_vertices[1]);
+    let v = vector_between(unit_vertices[0], unit_vertices[2]);
+    let mut normal = cross(u, v);
+    let normal_norm = magnitude(normal);
+    let scale = magnitude(u) * magnitude(v);
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !normal_norm.is_finite()
+        || normal_norm <= scale * 128.0 * f64::EPSILON
+    {
         return None;
     }
-
-    let mut normal = cross(
-        vector_between(unit_vertices[0], unit_vertices[1]),
-        vector_between(unit_vertices[0], unit_vertices[2]),
-    );
-    let normal_norm = magnitude(normal);
-    if !normal_norm.is_finite() || normal_norm <= 128.0 * f64::EPSILON {
+    let spherical_determinant = dot(unit_vertices[0], normal);
+    if !spherical_determinant.is_finite()
+        || spherical_determinant.abs() <= scale * 128.0 * f64::EPSILON
+    {
         return None;
     }
     if dot(normal, barycenter) < 0.0 {

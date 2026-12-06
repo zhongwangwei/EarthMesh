@@ -161,6 +161,12 @@ fn run_refinement_adapter_with_controls(
     // grid from NXP/niter invalidates cell identity and degrades the far field.
     config.mode_file = initial_gridfile.display().to_string();
     config.mode_file_description = "EarthMesh".to_string();
+    let configured_backend = config.refine_backend.trim().to_ascii_lowercase();
+    if !configured_backend.is_empty() && configured_backend != "method_c" {
+        return Err(invalid(format!(
+            "local quality/hydro refinement adapter requires method_c backend; refusing to switch configured backend '{configured_backend}'"
+        )));
+    }
     config.refine_backend = "method_c".to_string();
     config.refine = true;
     if config.mode_grid.trim() != "tri" {
@@ -305,5 +311,54 @@ mod tests {
         };
         apply_minimum_spring_iterations(&mut expert, Some(20));
         assert_eq!(expert.niter_refine, 40);
+    }
+
+    #[test]
+    fn quality_refinement_adapter_refuses_non_method_c_backends() {
+        let root = std::env::temp_dir().join(format!(
+            "earthmesh_hydro_adapter_backend_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let gridfile = root.join("parent.nc4");
+        std::fs::write(&gridfile, b"").unwrap();
+        let cells = root.join("cells.geojson");
+        std::fs::write(&cells, b"{}").unwrap();
+        let levels = root.join("levels.json");
+        std::fs::write(&levels, b"{}").unwrap();
+
+        for backend in ["stretch", "icon_nest"] {
+            let nml = root.join(format!("{backend}.nml"));
+            let cfg = EarthmeshConfig {
+                experiment_name: format!("test_{backend}"),
+                nxp: 4,
+                base_dir: format!("{}/", root.display()),
+                mesh_type: "earthmesh".to_string(),
+                refine_backend: backend.to_string(),
+                mode_grid: "tri".to_string(),
+                output_format: "ICON".to_string(),
+                mask_domain_global: true,
+                ..EarthmeshConfig::default()
+            };
+            std::fs::write(&nml, cfg.to_mkgrd_namelist()).unwrap();
+            let err = run_quality_refinement_adapter(
+                &nml,
+                &gridfile,
+                &cells,
+                &levels,
+                root.join("adapter.nml"),
+                &root,
+                1000,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("refusing to switch configured backend"),
+                "{backend}: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

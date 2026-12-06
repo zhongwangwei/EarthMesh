@@ -4,7 +4,8 @@ use super::*;
 ///
 /// For each cell `2..=num_dbx`, walks adjacent triangles using `IsNgrmm`, falls
 /// back to the next unused input triangle when the walk is disconnected, then
-/// reverses clockwise orders according to `robust_spherical_area_unit`.
+/// reverses counter-clockwise orders so every cell (including poles) shares the
+/// uniform clockwise `triangles_on_cell` convention.
 pub fn get_sort_new_one_based(
     num_dbx: usize,
     n_triangles_on_cell: &[usize],
@@ -108,12 +109,12 @@ pub fn get_sort_new_one_based(
             }
         }
 
-        let polygon = sorted
+        let polygon_xyz = sorted
             .iter()
-            .map(|&triangle| triangle_points[triangle])
+            .map(|&triangle| lonlat_degrees_to_unit_xyz(triangle_points[triangle]))
             .collect::<Vec<_>>();
-        if let Some(area) = robust_spherical_area_unit(&polygon) {
-            if area < 0.0 {
+        if let Some(area) = spherical_polygon_signed_area_unit(&polygon_xyz) {
+            if area > 0.0 {
                 sorted.reverse();
             }
         }

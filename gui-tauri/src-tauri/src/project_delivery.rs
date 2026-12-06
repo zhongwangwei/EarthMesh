@@ -108,18 +108,23 @@ pub(crate) fn read_project_delivery(
         }
     };
     // A nested ICON run adds its nests, their grid_nml and a summary to the
-    // global grid every ICON delivery has.
-    let nested = !native_only
+    // global grid every ICON delivery has. Both when refinement is disabled and
+    // when an enabled IconNest run finds no demand above base, CLI delivers a
+    // uniform ICON grid (`icon_mesh_input` only), so require nest metadata only
+    // when nest artifacts are actually present.
+    let icon_nest_allowed = !native_only
         && cfg.target.model_format == ModelFormat::Icon
         && cfg.refinement.backend == earthmesh_project::RefinementBackend::IconNest;
-    let extra = |key: &str| {
-        nested
-            && (key == "icon_grid_nml"
-                || key == "icon_nest_summary"
-                || key
-                    .strip_prefix("icon_nest_dom")
-                    .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit())))
+    let is_nest_key = |key: &str| {
+        key == "icon_grid_nml"
+            || key == "icon_nest_summary"
+            || key
+                .strip_prefix("icon_nest_dom")
+                .is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()))
     };
+    let extra = |key: &str| icon_nest_allowed && is_nest_key(key);
+    let has_nest_artifacts = artifacts.keys().any(|key| is_nest_key(key));
+    let nested = has_nest_artifacts;
     let core = artifacts.keys().filter(|key| !extra(key)).count();
     if core != expected.len()
         || expected.iter().any(|key| !artifacts.contains_key(*key))
@@ -236,6 +241,7 @@ mod tests {
         assert!(read_icon(&nested).is_err(), "extra keys without IconNest");
         let mut nest_cfg = icon_cfg.clone();
         nest_cfg.refinement.backend = earthmesh_project::RefinementBackend::IconNest;
+        nest_cfg.refinement.enabled = true;
         let read_nest = |document: &Value| {
             fs::write(root.join("delivery.json"), document.to_string()).unwrap();
             read_project_delivery(
@@ -255,6 +261,30 @@ mod tests {
         assert!(
             read_nest(&no_nml).is_err(),
             "a nest set without its grid_nml"
+        );
+        let mut uniform_icon = report.clone();
+        uniform_icon["target"] = json!(ProjectTargetTriple::from(&icon_cfg.target));
+        uniform_icon["model_delivery_status"] = json!("model_delivered");
+        uniform_icon["skipped_reason"] = Value::Null;
+        uniform_icon["model_artifacts"] = json!({"icon_mesh_input":"other.nc4"});
+        assert!(
+            read_nest(&uniform_icon).unwrap().is_some(),
+            "enabled IconNest run with no demand above base delivering uniform ICON must succeed"
+        );
+        let mut disabled_nest_cfg = nest_cfg.clone();
+        disabled_nest_cfg.refinement.enabled = false;
+        fs::write(root.join("delivery.json"), uniform_icon.to_string()).unwrap();
+        assert!(
+            read_project_delivery(
+                &disabled_nest_cfg,
+                &root,
+                Some("native.nc4"),
+                Some("delivery.json"),
+                true,
+            )
+            .unwrap()
+            .is_some(),
+            "uniform ICON run with IconNest backend and refinement disabled must succeed"
         );
         let mut junk = nested.clone();
         junk["model_artifacts"]["icon_nest_domxx"] = json!("nest.nc");

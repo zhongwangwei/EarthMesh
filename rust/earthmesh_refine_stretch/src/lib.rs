@@ -24,6 +24,8 @@ pub struct StretchPlan {
     pub demanded: usize,
     /// Demanded vertices no factor can serve from this focus.
     pub unreachable: usize,
+    /// Individually reachable demanded vertices exceeding `c_max` at `factor`.
+    pub jointly_unmet: usize,
     /// The farthest of them from the focus, degrees.
     pub farthest_unreachable_deg: f64,
     /// Whether the cap of four times `2^deepest`, not the demand, set the
@@ -75,6 +77,7 @@ pub fn plan_stretch(
         focus_factor,
         demanded: levels.iter().filter(|&&level| level > 0).count(),
         unreachable: needed.unreachable,
+        jointly_unmet: needed.jointly_unmet,
         farthest_unreachable_deg: needed.farthest_unreachable_deg,
         capped: needed.capped,
     }))

@@ -62,7 +62,7 @@ impl GridRegion {
                 let dlon = (norm(lon) - norm(*clon)).to_radians();
                 let a =
                     (dlat / 2.0).sin().powi(2) + la1.cos() * la2.cos() * (dlon / 2.0).sin().powi(2);
-                2.0 * EARTH_RADIUS_KM * a.sqrt().asin() <= *radius_km
+                2.0 * EARTH_RADIUS_KM * a.clamp(0.0, 1.0).sqrt().asin() <= *radius_km
             }
             GridRegion::Close { points } => point_in_close_region(points, lon, lat),
             GridRegion::Any(regions) => regions.iter().any(|region| region.contains(lon, lat)),
@@ -825,5 +825,15 @@ mod tests {
         assert!(point_in_close_region(&points, 180.0, 0.0));
         assert!(point_in_close_region(&points, -179.0, 0.0));
         assert!(!point_in_close_region(&points, 0.0, 0.0));
+    }
+
+    #[test]
+    fn circle_contains_handles_antipodal_rounding_without_nan() {
+        let region = GridRegion::Circle {
+            lon: 0.0,
+            lat: 0.0,
+            radius_km: 25_000.0,
+        };
+        assert!(region.contains(180.0, 0.0));
     }
 }

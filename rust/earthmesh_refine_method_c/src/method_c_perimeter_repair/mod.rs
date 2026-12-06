@@ -132,6 +132,7 @@ impl MethodCMesh {
                     return Ok(perimeters.into_iter().flatten().collect());
                 }
                 Ok(perimeters) => {
+                    last_error = None;
                     let off: Vec<Vec<MethodCPerimeterPoint>> = perimeters
                         .into_iter()
                         .filter(|perimeter| !perimeter.len().is_multiple_of(3))
@@ -202,7 +203,9 @@ impl MethodCMesh {
                 {
                     return Ok(repaired_perimeters.into_iter().flatten().collect());
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    last_error = None;
+                }
                 Err(error) => last_error = Some(error),
             }
         }

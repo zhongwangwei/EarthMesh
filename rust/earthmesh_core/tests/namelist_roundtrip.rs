@@ -851,3 +851,65 @@ fn regional_mother_levels_round_trip_and_are_bounded() {
     );
     assert!(EarthmeshConfig::from_mkgrd_namelist(&bad).is_err());
 }
+
+#[test]
+fn datalayers_roundtrip_preserves_pipes_percents_and_enabled_flags() {
+    use earthmesh_core::{DataLayerConfig, DataLayerRole, DataLayersNamelist, ThresholdVar};
+
+    let original = DataLayersNamelist {
+        layers: vec![
+            DataLayerConfig {
+                id: "dem|roughness|v1".to_string(),
+                role: DataLayerRole::ThresholdField(ThresholdVar::Dem),
+                path: r"C:\data\100%25_run|part\dem.nc".to_string(),
+                var: Some("topo|std".to_string()),
+                enabled: true,
+                required: false,
+                mean_enabled: true,
+                std_enabled: true,
+                categorical_enabled: false,
+            },
+            DataLayerConfig {
+                id: "land|50%_cover".to_string(),
+                role: DataLayerRole::LandType,
+                path: "/mnt/data/a|b|c/land.nc".to_string(),
+                var: None,
+                enabled: false,
+                required: true,
+                mean_enabled: false,
+                std_enabled: false,
+                categorical_enabled: true,
+            },
+        ],
+    };
+    let rendered = original.to_datalayers_namelist();
+    assert!(rendered.contains("NL%layer_v2 = "), "{rendered}");
+    let reparsed = DataLayersNamelist::from_datalayers_namelist(&rendered);
+    assert_eq!(reparsed, original, "rendered:\n{rendered}");
+
+    // Legacy NL%layer records with literal `%7C` must stay unescaped on parse,
+    // re-emission, and lowering into mkgrd config.
+    let legacy_nml = format!(
+        "{SAMPLE_MKGRD}&datalayers\n  NL%layer = 'lc|landtype|./land%7C2024.nc|landtype|T|T'\n/\n"
+    );
+    let parsed_legacy = DataLayersNamelist::from_datalayers_namelist(&legacy_nml);
+    assert_eq!(parsed_legacy.layers[0].path, "./land%7C2024.nc");
+    let legacy_rendered = parsed_legacy.to_datalayers_namelist();
+    assert!(legacy_rendered.contains("NL%layer = "), "{legacy_rendered}");
+    assert!(
+        !legacy_rendered.contains("NL%layer_v2"),
+        "{legacy_rendered}"
+    );
+    let lowered = lower_datalayers_namelist(&legacy_nml, None).expect("lower legacy ok");
+    let cfg = EarthmeshConfig::from_mkgrd_namelist(&lowered.namelist).expect("parse mkgrd ok");
+    assert_eq!(cfg.landtype_file, "./land%7C2024.nc");
+
+    for escaped_ctrl in ["%0A", "%0D"] {
+        let bad_nml = format!(
+            "{SAMPLE_MKGRD}&datalayers\n  NL%layer_v2 = 'lc|landtype|./land{escaped_ctrl}2024.nc|landtype|T|T'\n/\n"
+        );
+        let err = lower_datalayers_namelist(&bad_nml, None)
+            .expect_err("newline/CR in enabled datalayer path must be rejected before mkgrd");
+        assert!(err.contains("newline or NUL"), "{err}");
+    }
+}

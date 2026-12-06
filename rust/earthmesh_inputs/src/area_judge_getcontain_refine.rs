@@ -144,28 +144,58 @@ fn area_judge_bounds_to_getcontain_bounds(
             "minlon_source exceeds lon_vertex",
         )
     })?;
-    let east = *lon_vertex.get(bounds.maxlon_source).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "maxlon_source exceeds lon_vertex",
-        )
-    })?;
+    let east = *lon_vertex
+        .get(bounds.maxlon_source + 1)
+        .or_else(|| lon_vertex.get(bounds.maxlon_source))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "maxlon_source exceeds lon_vertex",
+            )
+        })?;
     let north = *lat_vertex.get(bounds.maxlat_source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "maxlat_source exceeds lat_vertex",
         )
     })?;
-    let south = *lat_vertex.get(bounds.minlat_source).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "minlat_source exceeds lat_vertex",
-        )
-    })?;
+    let south = *lat_vertex
+        .get(bounds.minlat_source + 1)
+        .or_else(|| lat_vertex.get(bounds.minlat_source))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "minlat_source exceeds lat_vertex",
+            )
+        })?;
     Ok(GetContainAreaBounds {
         west,
         east,
         south,
         north,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::area_judge_bounds_to_getcontain_bounds;
+    use earthmesh_mesh::AreaJudgeSourceBounds;
+
+    #[test]
+    fn area_judge_bounds_include_trailing_east_and_south_cell_edges() {
+        let lon_vertex = [f64::NAN, 10.0, 11.0, 12.0];
+        let lat_vertex = [f64::NAN, 22.0, 21.0, 20.0];
+        let single_cell = AreaJudgeSourceBounds {
+            minlon_source: 2,
+            maxlon_source: 2,
+            maxlat_source: 1,
+            minlat_source: 1,
+        };
+        let bounds =
+            area_judge_bounds_to_getcontain_bounds(single_cell, &lon_vertex, &lat_vertex).unwrap();
+        assert_eq!(bounds.west, 11.0);
+        assert_eq!(bounds.east, 12.0);
+        assert_eq!(bounds.north, 22.0);
+        assert_eq!(bounds.south, 21.0);
+    }
 }

@@ -124,6 +124,13 @@ pub fn stretched_certified_mother(
                 needed.unreachable, needed.farthest_unreachable_deg
             ));
         }
+        if needed.jointly_unmet > 0 {
+            return Err(format!(
+                "one focus cannot jointly satisfy all demanded cells ({} cells exceed their \
+                 upper stretch root c_max at factor {:.2})",
+                needed.jointly_unmet, needed.factor
+            ));
+        }
         if needed.capped {
             return Err(format!(
                 "the demand needs a factor above {cap:.2}, which would take the far side below \

@@ -1089,6 +1089,79 @@ fn close_transition_rows(
             }
         }
 
+        // `MOD_refine.F90:450` -- the pair pass decides which outward triangles
+        // the LOP judge will pair up, so it runs first and splits them 1-to-2
+        // before sharp/weak LOP runs.
+        if let Some(weak) = weak.as_mut().filter(|weak| weak.num_weak_concav_pair > 0) {
+            let mut pair_marking = vec![0i32; sjx_points + 1];
+            crate::refine_weak_concav_pair_special_one_based(
+                weak.num_weak_concav_pair,
+                weak.num_ref_weak_concav,
+                triangle_neighbors,
+                &mesh.cells_on_triangle,
+                mrl_new,
+                &mut pair_marking,
+                &mut weak.weak_concav_pair,
+                &mut weak.weak_concav_segment,
+            )?;
+            let mut pair_reverse = vec![0i32; sjx_points + 1];
+            let mut pair_forward = vec![0i32; sjx_points + 1];
+            let mut reverse_pair_count = 0usize;
+            let mut forward_pair_count = 0usize;
+            for triangle in mesh.num_vertex + 1..=sjx_points {
+                if pair_marking[triangle] != 1
+                    || mrl_new[triangle] == 4
+                    || sjx_child[triangle] != [0, 0]
+                {
+                    continue;
+                }
+                if triangle_neighbors[triangle]
+                    .iter()
+                    .any(|&n| mrl_new.get(n).copied() == Some(1))
+                {
+                    pair_reverse[triangle] = 1;
+                    reverse_pair_count += 1;
+                } else if triangle_neighbors[triangle]
+                    .iter()
+                    .any(|&n| mrl_new.get(n).copied() == Some(4))
+                {
+                    pair_forward[triangle] = 1;
+                    forward_pair_count += 1;
+                }
+            }
+            for (is_reverse, batch, count) in [
+                (true, &pair_reverse, reverse_pair_count),
+                (false, &pair_forward, forward_pair_count),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                let last_mp = *num_mp.last().expect("seeded");
+                let last_wp = *num_wp.last().expect("seeded");
+                num_mp.push(last_mp + 2 * count);
+                num_wp.push(last_wp + count);
+                refine_onedivide_two_one_based(
+                    num_mp.len() - 1,
+                    is_reverse,
+                    mesh.num_vertex,
+                    num_mp,
+                    num_wp,
+                    triangle_neighbors,
+                    &mesh.cells_on_triangle,
+                    batch,
+                    mrl_new,
+                    triangle_points,
+                    cell_points,
+                    cells_on_triangle_new,
+                    &mut sjx_child,
+                )?;
+                for triangle in mesh.num_vertex + 1..=sjx_points {
+                    if batch[triangle] == 1 {
+                        mrl_new[triangle] = 4;
+                    }
+                }
+            }
+        }
         // What the flips below consume and create, found by comparison: a flip
         // deletes its two rows and writes the flipped pair to two new ones.
         let before_flips = cells_on_triangle_new.to_vec();
@@ -1107,22 +1180,7 @@ fn close_transition_rows(
             .unwrap_or(0);
         let mut lop_counts = vec![0usize; segments.num_bdy_refine_segment + weak_rows];
         let mut lop_rows = vec![vec![1usize; num_end]; segments.num_bdy_refine_segment + weak_rows];
-        // `MOD_refine.F90:450` -- the pair pass decides which outward triangles
-        // the LOP judge will pair up, so it runs first.
         let mut flips = 0usize;
-        if let Some(weak) = weak.as_mut().filter(|weak| weak.num_weak_concav_pair > 0) {
-            let mut pair_marking = vec![0i32; sjx_points + 1];
-            crate::refine_weak_concav_pair_special_one_based(
-                weak.num_weak_concav_pair,
-                weak.num_ref_weak_concav,
-                triangle_neighbors,
-                cells_on_triangle_new,
-                mrl_new,
-                &mut pair_marking,
-                &mut weak.weak_concav_pair,
-                &mut weak.weak_concav_segment,
-            )?;
-        }
         refine_sharp_concav_lop_judge_one_based(
             &mut flips,
             segments.num_bdy_refine_segment,
@@ -1512,6 +1570,31 @@ mod tests {
             "a refined mesh has more triangles than it started with: {} vs {}",
             outcome.mesh.triangle_count(),
             mesh.triangle_count()
+        );
+    }
+
+    #[test]
+    fn non_eliminated_weak_concavities_run_pair_splits_and_close_cleanly() {
+        let mesh = icosahedron(6);
+        let mut marking = vec![0i32; mesh.triangle_count() + 1];
+        for triangle in 40..56 {
+            marking[triangle] = 1;
+        }
+        let settings = RedGreenSettings {
+            eliminate_weak_concavity: false,
+            ..Default::default()
+        };
+
+        let outcome = refine_redgreen_round_one_based(&mesh, &marking, &settings)
+            .expect("weak_concav_eliminate = false round must complete");
+
+        assert!(
+            outcome.refined_triangle_count > 0,
+            "round must refine marked triangles: {outcome:?}"
+        );
+        assert!(
+            outcome.mesh.triangle_count() > mesh.triangle_count(),
+            "weak_concav_eliminate = false must grow the mesh"
         );
     }
 }

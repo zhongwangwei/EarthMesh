@@ -115,7 +115,7 @@ fn rotate_boundary_order_like_canonical(values: &mut [usize], split_idx: usize) 
         values[write_idx] = value;
         write_idx += 1;
     }
-    for &value in original[1..=split_idx].iter().rev() {
+    for &value in &original[1..=split_idx] {
         values[write_idx] = value;
         write_idx += 1;
     }

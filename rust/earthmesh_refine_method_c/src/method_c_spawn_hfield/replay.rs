@@ -309,6 +309,7 @@ mod tests {
                 pass.selected,
                 pass.child_level,
                 pass.max_mrows,
+                true,
                 pass.coverage,
                 &mut diagnostics,
             );

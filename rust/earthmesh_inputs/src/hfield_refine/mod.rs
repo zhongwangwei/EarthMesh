@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::area_judge_threshold_inputs::{
     enabled_mean_threshold_field_specs, enabled_std_threshold_field_specs, numeric_missing_values,
-    threshold_latitude_order, threshold_longitude_coordinates, LatitudeOrder,
+    threshold_latitude_order, threshold_longitude_coordinates, LatitudeOrder, NetcdfPacking,
 };
 use crate::namelist_reader::{namelist_assignments, namelist_has_section};
 use crate::refinement_demand::threshold_support::{
@@ -2785,6 +2785,7 @@ fn read_threshold_stats_on_hfield_for_criteria_with_options(
         )
     })?;
     let missing = numeric_missing_values(&variable)?;
+    let packing = NetcdfPacking::from_variable(&variable)?;
     let dims = variable.dimensions();
     if dims.len() != 2 {
         return Err(io::Error::new(
@@ -3022,11 +3023,12 @@ fn read_threshold_stats_on_hfield_for_criteria_with_options(
                         local_i * band_count + local_file_j
                     };
                     let out = cell_index(domain, field.nlat(), field_i, field_j);
-                    let value = raw[raw_index];
-                    if is_fill_threshold_value(name, value, &missing)? {
+                    let raw_value = raw[raw_index];
+                    if is_fill_threshold_value(name, raw_value, &missing)? {
                         skipped += 1;
                         continue;
                     }
+                    let value = packing.unpack(raw_value);
                     count[out] += 1;
                     sum[out] += value;
                     sumsq[out] += value * value;
@@ -3115,7 +3117,7 @@ fn read_threshold_stats_on_hfield_for_criteria_with_options(
                 LatitudeOrder::SouthToNorth => src_nlat - 1 - src_j,
             };
             if !is_fill_threshold_value(name, row[file_j], &missing)? {
-                mean[out] = row[file_j];
+                mean[out] = packing.unpack(row[file_j]);
             }
         }
     }
@@ -4621,6 +4623,42 @@ mod tests {
         let stats = read_threshold_stats_on_hfield_masked(&file, "lai", &field, None, None)
             .expect("unwritten cells are left out");
         assert_eq!(stats.samples.iter().sum::<usize>(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn streamed_threshold_rows_unpack_scale_factor_and_add_offset() {
+        let path = std::env::temp_dir().join(format!(
+            "earthmesh_hfield_threshold_packed_{}.nc",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut file = crate::create_netcdf(&path).unwrap();
+        file.add_dimension("longitude", 4).unwrap();
+        file.add_dimension("latitude", 2).unwrap();
+        let mut variable = file
+            .add_variable::<i16>("lai", &["longitude", "latitude"])
+            .unwrap();
+        variable.put_attribute("_FillValue", -32767_i16).unwrap();
+        variable.put_attribute("scale_factor", 0.5_f64).unwrap();
+        variable.put_attribute("add_offset", 10.0_f64).unwrap();
+        variable
+            .put_values(
+                &[-32767_i16, 4_i16, 4_i16, 4_i16, 4_i16, 4_i16, 4_i16, 4_i16],
+                (.., ..),
+            )
+            .unwrap();
+        drop(file);
+        let file = crate::open_netcdf(&path).unwrap();
+        let field = HField::uniform(4, 2, 100.0).unwrap();
+        let stats = read_threshold_stats_on_hfield_masked(&file, "lai", &field, None, None)
+            .expect("packed threshold layer should unpack after fill check");
+        assert_eq!(stats.samples.iter().sum::<usize>(), 7);
+        assert!(stats
+            .mean
+            .iter()
+            .zip(&stats.samples)
+            .all(|(&mean, &n)| n == 0 || (mean - 12.0).abs() < 1e-12));
         let _ = std::fs::remove_file(path);
     }
 

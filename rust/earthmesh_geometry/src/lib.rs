@@ -485,25 +485,23 @@ fn convex_clip_planes(vertices: &[[f64; 3]]) -> Result<ConvexClipPlanes, Spheric
     let mut planes = Vec::with_capacity(vertices.len());
     for index in 0..vertices.len() {
         let normal = arc_normal(vertices[index], vertices[(index + 1) % vertices.len()]);
-        let center_side = dot3(normal, center);
-        if center_side.abs() <= 64.0 * f64::EPSILON {
+        let length = norm3(normal);
+        if !length.is_finite() || length <= 0.0 {
+            return Err(SphericalPolygonError::NonConvex { vertex: index });
+        }
+        let unit_normal = [normal[0] / length, normal[1] / length, normal[2] / length];
+        let center_side = dot3(unit_normal, center);
+        if !center_side.is_finite() || center_side.abs() <= 64.0 * f64::EPSILON {
             return Err(SphericalPolygonError::NonConvex { vertex: index });
         }
         let sign = center_side.signum();
         if vertices
             .iter()
-            .any(|&point| sign * dot3(normal, point) < -1.0e-12)
+            .any(|&point| sign * dot3(unit_normal, point) < -1.0e-12)
         {
             return Err(SphericalPolygonError::NonConvex { vertex: index });
         }
-        // Clip with the unit normal: `normal . point` is then the sine of the
-        // angular distance, so the clipping tolerances mean the same at every
-        // scale. (The checks above keep their old, unnormalized meaning.)
-        let length = norm3(normal);
-        planes.push((
-            [normal[0] / length, normal[1] / length, normal[2] / length],
-            sign,
-        ));
+        planes.push((unit_normal, sign));
     }
     Ok(planes)
 }
@@ -2239,6 +2237,19 @@ mod tests {
         ];
 
         assert_eq!(intersection_area(&outer, &inner), 1.0);
+    }
+
+    #[test]
+    fn convex_clip_planes_accept_meter_scale_spherical_triangle() {
+        let deg = (1.0 / 6_371_220.0_f64).to_degrees();
+        let poly = [
+            Point::new(0.0, 0.0),
+            Point::new(deg, 0.0),
+            Point::new(0.0, deg),
+        ];
+        let area = spherical_convex_overlap_fraction(&poly, &poly)
+            .expect("1 m spherical triangle must not fail non-convexity scale threshold");
+        assert!((area - 1.0).abs() < 1e-9);
     }
 }
 

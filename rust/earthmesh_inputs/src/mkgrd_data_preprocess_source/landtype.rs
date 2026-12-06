@@ -1,3 +1,7 @@
+use crate::area_judge_threshold_inputs::{
+    canonical_to_file_lon_index, contiguous_index_runs, file_longitude_index_for_degrees,
+    threshold_latitude_order, threshold_longitude_coordinates, LatitudeOrder,
+};
 use crate::build_global_source_axes_one_based;
 use crate::build_v3_data_source_descriptor;
 use crate::classify_area_judge_landtype_one_based;
@@ -17,6 +21,49 @@ const MAX_DENSE_LANDTYPE_CELLS: usize = 16 * 1024 * 1024;
 
 /// A longitude-major landtype hyperslab whose bounds retain Canonical global
 /// one-based source indices.
+fn landtype_variable_axes<'f>(
+    file: &'f netcdf::File,
+    nlons_source: usize,
+    nlats_source: usize,
+) -> io::Result<(netcdf::Variable<'f>, bool, LatitudeOrder, Option<Vec<f64>>)> {
+    let variable = file
+        .variable("landtype")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing landtype variable"))?;
+    let dimensions = variable.dimensions();
+    if dimensions.len() != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "landtype must be 2-D over longitude and latitude",
+        ));
+    }
+    let dimension_names = dimensions
+        .iter()
+        .map(|dimension| dimension.name())
+        .collect::<Vec<_>>();
+    let dimension_lengths = dimensions
+        .iter()
+        .map(|dimension| dimension.len())
+        .collect::<Vec<_>>();
+    let lon_lat_order = if dimension_lengths == [nlons_source, nlats_source] {
+        true
+    } else if dimension_lengths == [nlats_source, nlons_source] {
+        false
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "landtype dimensions {:?} with lengths {:?} do not match expected longitude x latitude",
+                dimension_names, dimension_lengths
+            ),
+        ));
+    };
+    let lon_dim_name = &dimension_names[usize::from(!lon_lat_order)];
+    let lat_dim_name = &dimension_names[usize::from(lon_lat_order)];
+    let latitude_order = threshold_latitude_order(file, lat_dim_name, nlats_source)?;
+    let longitudes = threshold_longitude_coordinates(file, lon_dim_name, nlons_source)?;
+    Ok((variable, lon_lat_order, latitude_order, longitudes))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandtypeWindow {
     pub bounds: AreaJudgeSourceBounds,
@@ -106,6 +153,8 @@ pub fn read_landtype_data_preprocess_one_based(
             ),
         ));
     }
+    let (_, _, latitude_order, longitudes) =
+        landtype_variable_axes(&file, nlons_source, nlats_source)?;
     let values = required_values_i8_matrix(
         &file,
         "landtype",
@@ -114,11 +163,20 @@ pub fn read_landtype_data_preprocess_one_based(
         nlons_source,
         nlats_source,
     )?;
+    let file_lons: Vec<usize> = (0..nlons_source)
+        .map(|canon_lon| {
+            canonical_to_file_lon_index(canon_lon, nlons_source, longitudes.as_deref())
+        })
+        .collect();
     let mut landtypes_global = vec![vec![0_i32; nlats_source + 1]; nlons_source + 1];
     let mut maxlc = 0_i32;
-    for lon_offset in 0..nlons_source {
+    for (lon_offset, &file_lon) in file_lons.iter().enumerate() {
         for lat_offset in 0..nlats_source {
-            let value = i32::from(values[lon_offset * nlats_source + lat_offset]);
+            let file_lat = match latitude_order {
+                LatitudeOrder::NorthToSouth => lat_offset,
+                LatitudeOrder::SouthToNorth => nlats_source - 1 - lat_offset,
+            };
+            let value = i32::from(values[file_lon * nlats_source + file_lat]);
             landtypes_global[lon_offset + 1][lat_offset + 1] = value;
             maxlc = maxlc.max(value);
         }
@@ -194,73 +252,68 @@ pub fn read_landtype_bbox_window_one_based(
             ),
         ));
     }
-    let variable = file
-        .variable("landtype")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing landtype variable"))?;
-    let dimensions = variable.dimensions();
-    if dimensions.len() != 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "landtype must be 2-D over longitude and latitude",
-        ));
-    }
-    let dimension_lengths = dimensions
-        .iter()
-        .map(|dimension| dimension.len())
-        .collect::<Vec<_>>();
-    let lon_lat_order = if dimension_lengths == [nlons_source, nlats_source] {
-        true
-    } else if dimension_lengths == [nlats_source, nlons_source] {
-        false
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "landtype dimensions {:?} do not match expected longitude x latitude",
-                dimension_lengths
-            ),
-        ));
-    };
+    let (variable, lon_lat_order, latitude_order, longitudes) =
+        landtype_variable_axes(&file, nlons_source, nlats_source)?;
 
-    let start_lon = bounds.minlon_source - 1;
-    let start_lat = bounds.maxlat_source - 1;
+    let start_lat = match latitude_order {
+        LatitudeOrder::NorthToSouth => bounds.maxlat_source - 1,
+        LatitudeOrder::SouthToNorth => nlats_source - bounds.minlat_source,
+    };
     let nlons = bounds.maxlon_source - bounds.minlon_source + 1;
     let nlats = bounds.minlat_source - bounds.maxlat_source + 1;
-    let raw = if lon_lat_order {
-        variable
-            .get_values::<i8, _>((start_lon..start_lon + nlons, start_lat..start_lat + nlats))
-            .map_err(netcdf_to_io_error)?
-    } else {
-        variable
-            .get_values::<i8, _>((start_lat..start_lat + nlats, start_lon..start_lon + nlons))
-            .map_err(netcdf_to_io_error)?
-    };
     let expected = nlons.checked_mul(nlats).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "landtype window cell count overflows usize",
         )
     })?;
-    if raw.len() != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "landtype window returned {} values, expected {expected}",
-                raw.len()
-            ),
-        ));
-    }
-    let values = if lon_lat_order {
-        raw
-    } else {
-        let mut transposed = vec![0_i8; expected];
-        for lat_offset in 0..nlats {
-            for lon_offset in 0..nlons {
-                transposed[lon_offset * nlats + lat_offset] = raw[lat_offset * nlons + lon_offset];
+    let file_lon_indices: Vec<usize> = ((bounds.minlon_source - 1)..bounds.maxlon_source)
+        .map(|canon_lon| {
+            canonical_to_file_lon_index(canon_lon, nlons_source, longitudes.as_deref())
+        })
+        .collect();
+
+    let mut values = vec![0_i8; expected];
+    for (out_lon_offset, run_start, run_len) in contiguous_index_runs(&file_lon_indices) {
+        let raw = if lon_lat_order {
+            variable
+                .get_values::<i8, _>((run_start..run_start + run_len, start_lat..start_lat + nlats))
+                .map_err(netcdf_to_io_error)?
+        } else {
+            variable
+                .get_values::<i8, _>((start_lat..start_lat + nlats, run_start..run_start + run_len))
+                .map_err(netcdf_to_io_error)?
+        };
+        let run_expected = run_len.checked_mul(nlats).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "landtype window slice count overflows usize",
+            )
+        })?;
+        if raw.len() != run_expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "landtype window returned {} values, expected {run_expected}",
+                    raw.len()
+                ),
+            ));
+        }
+        for local_lon in 0..run_len {
+            for lat_offset in 0..nlats {
+                let file_lat_offset = match latitude_order {
+                    LatitudeOrder::NorthToSouth => lat_offset,
+                    LatitudeOrder::SouthToNorth => nlats - 1 - lat_offset,
+                };
+                let src = if lon_lat_order {
+                    local_lon * nlats + file_lat_offset
+                } else {
+                    file_lat_offset * run_len + local_lon
+                };
+                values[(out_lon_offset + local_lon) * nlats + lat_offset] = raw[src];
             }
         }
-        transposed
-    };
+    }
 
     Ok(LandtypeWindow {
         bounds,
@@ -342,42 +395,39 @@ fn sample_landtype_values_with_whole_read_limit(
         ));
     }
 
-    let variable = file
-        .variable("landtype")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing landtype variable"))?;
-    let dimensions = variable.dimensions();
-    if dimensions.len() != 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "landtype must be 2-D over longitude and latitude",
-        ));
+    for (index, point) in points.iter().enumerate() {
+        if !point.lon.is_finite() || !point.lat.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "landtype query coordinate at index {index} must be finite, got ({}, {})",
+                    point.lon, point.lat
+                ),
+            ));
+        }
     }
-    let dimension_names = dimensions
-        .iter()
-        .map(|dimension| dimension.name())
-        .collect::<Vec<_>>();
-    let dimension_lengths = dimensions
-        .iter()
-        .map(|dimension| dimension.len())
-        .collect::<Vec<_>>();
-    let lon_lat_order = if dimension_lengths == [nlons_source, nlats_source] {
-        true
-    } else if dimension_lengths == [nlats_source, nlons_source] {
-        false
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "landtype dimensions {:?} with lengths {:?} do not match expected longitude x latitude",
-                dimension_names, dimension_lengths
-            ),
-        ));
-    };
+
+    let (variable, lon_lat_order, latitude_order, longitudes) =
+        landtype_variable_axes(&file, nlons_source, nlats_source)?;
 
     let lon0 = axes.lon_i[1];
     let lat0 = axes.lat_i[1];
     let dlon = axes.lon_i[2] - axes.lon_i[1];
     let dlat = axes.lat_i[2] - axes.lat_i[1];
+    let file_indices_for = |point: &LonLatPoint| {
+        let lon_index = match longitudes.as_deref() {
+            Some(coords) => file_longitude_index_for_degrees(point.lon, coords),
+            None => (((point.lon - lon0) / dlon).round() as i64).rem_euclid(nlons_source as i64)
+                as usize,
+        };
+        let canon_lat =
+            (((point.lat - lat0) / dlat).round() as i64).clamp(0, nlats_source as i64 - 1) as usize;
+        let lat_index = match latitude_order {
+            LatitudeOrder::NorthToSouth => canon_lat,
+            LatitudeOrder::SouthToNorth => nlats_source - 1 - canon_lat,
+        };
+        (lon_index, lat_index)
+    };
 
     // Grouped block reads instead of one 1-element NetCDF read per sampled cell.
     // Requests are grouped by tile, each tile is read once and dropped before
@@ -399,10 +449,7 @@ fn sample_landtype_values_with_whole_read_limit(
     if let Some(all_values) = whole_variable {
         let mut sampled = Vec::with_capacity(points.len());
         for point in points {
-            let lon_index = (((point.lon - lon0) / dlon).round() as i64)
-                .rem_euclid(nlons_source as i64) as usize;
-            let lat_index = (((point.lat - lat0) / dlat).round() as i64)
-                .clamp(0, nlats_source as i64 - 1) as usize;
+            let (lon_index, lat_index) = file_indices_for(point);
             let offset = if lon_lat_order {
                 lon_index * nlats_source + lat_index
             } else {
@@ -438,10 +485,7 @@ fn sample_landtype_values_with_whole_read_limit(
     };
     let mut requests = BTreeMap::<(usize, usize), Vec<(usize, usize, usize)>>::new();
     for (output_index, point) in points.iter().enumerate() {
-        let lon_index =
-            (((point.lon - lon0) / dlon).round() as i64).rem_euclid(nlons_source as i64) as usize;
-        let lat_index =
-            (((point.lat - lat0) / dlat).round() as i64).clamp(0, nlats_source as i64 - 1) as usize;
+        let (lon_index, lat_index) = file_indices_for(point);
         let tile_key = (lon_index / lon_tile, lat_index / lat_tile);
         requests
             .entry(tile_key)
@@ -557,5 +601,118 @@ mod tile_tests {
             );
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn landtype_readers_honor_south_to_north_and_0_to_360_axes_and_reject_non_finite_coords() {
+        let path =
+            std::env::temp_dir().join(format!("earthmesh_landtype_axes_{}.nc", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (nlon, nlat) = (360usize, 180usize);
+        // Ascending south-to-north latitudes (-89.5..89.5) and 0..360 longitudes (0.5..359.5).
+        // Encode southern hemisphere (< 0°) as 10, northern (>= 0°) as 20, and
+        // western hemisphere (lon_deg >= 180 in 0..360, i.e. -180..0) adds +1 =>
+        // NW (-100, +30) => 21, SW (-100, -30) => 11, NE (+100, +30) => 20, SE (+100, -30) => 10.
+        let mut values = vec![0_i8; nlat * nlon];
+        for lat_idx in 0..nlat {
+            let lat_deg = -89.5 + lat_idx as f64;
+            let base = if lat_deg < 0.0 { 10_i8 } else { 20_i8 };
+            for lon_idx in 0..nlon {
+                let lon_deg = 0.5 + lon_idx as f64;
+                let hemi = i8::from(lon_deg >= 180.0);
+                values[lat_idx * nlon + lon_idx] = base + hemi;
+            }
+        }
+        {
+            let mut file = crate::create_netcdf(&path).unwrap();
+            file.add_dimension("lon", nlon).unwrap();
+            file.add_dimension("lat", nlat).unwrap();
+            let lons: Vec<f64> = (0..nlon).map(|i| 0.5 + i as f64).collect();
+            let lats: Vec<f64> = (0..nlat).map(|j| -89.5 + j as f64).collect();
+            file.add_variable::<f64>("lon", &["lon"])
+                .unwrap()
+                .put_values(&lons, ..)
+                .unwrap();
+            file.add_variable::<f64>("lat", &["lat"])
+                .unwrap()
+                .put_values(&lats, ..)
+                .unwrap();
+            let mut variable = file
+                .add_variable::<i8>("landtype", &["lat", "lon"])
+                .unwrap();
+            variable.set_chunking(&[45, 60]).unwrap();
+            variable.put_values(&values, (.., ..)).unwrap();
+        }
+
+        let points = vec![
+            LonLatPoint {
+                lon: -100.0,
+                lat: 30.0,
+            },
+            LonLatPoint {
+                lon: -100.0,
+                lat: -30.0,
+            },
+            LonLatPoint {
+                lon: 100.0,
+                lat: 30.0,
+            },
+            LonLatPoint {
+                lon: 100.0,
+                lat: -30.0,
+            },
+        ];
+        for limit in [usize::MAX, 0] {
+            let sampled = sample_landtype_values_with_whole_read_limit(&path, 1, &points, limit)
+                .expect("sample 0..360 S-to-N landtype");
+            assert_eq!(sampled, vec![21, 11, 20, 10]);
+        }
+
+        // Canonical bounds covering (-100, +30) => lon_1=81 (lon=-99.5), lat_1=60 (lat=+30.5)
+        // and (+100, -30) => lon_1=281 (lon=+100.5), lat_1=120 (lat=-29.5)
+        let nw = read_landtype_bbox_window_one_based(
+            &path,
+            1,
+            AreaJudgeSourceBounds {
+                minlon_source: 81,
+                maxlon_source: 81,
+                maxlat_source: 60,
+                minlat_source: 60,
+            },
+        )
+        .expect("read NW window");
+        assert_eq!(nw.value_at_global(81, 60), Some(21));
+
+        let se = read_landtype_bbox_window_one_based(
+            &path,
+            1,
+            AreaJudgeSourceBounds {
+                minlon_source: 281,
+                maxlon_source: 281,
+                maxlat_source: 120,
+                minlat_source: 120,
+            },
+        )
+        .expect("read SE window");
+        assert_eq!(se.value_at_global(281, 120), Some(10));
+
+        let dense =
+            read_landtype_data_preprocess_one_based(&path, 1).expect("read dense S-to-N 0..360");
+        assert_eq!(dense.landtypes_global[81][60], 21);
+        assert_eq!(dense.landtypes_global[81][120], 11);
+        assert_eq!(dense.landtypes_global[281][60], 20);
+        assert_eq!(dense.landtypes_global[281][120], 10);
+
+        let err = sample_landtype_values_for_points_one_based(
+            &path,
+            1,
+            &[LonLatPoint {
+                lon: f64::NAN,
+                lat: 0.0,
+            }],
+        )
+        .expect_err("non-finite query coordinate must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -48,5 +48,19 @@ export EARTHMESH_REAL_EXPECT_CELL_COUNT
 export EARTHMESH_REAL_KEEP_PRODUCTION_NITER
 export EARTHMESH_REAL_MAX_PASSES
 
-"$CARGO" test -p earthmesh_cli --lib real_merit_tiles_drive_coast_distance_across_the_antimeridian -- --ignored --nocapture
-exec "$CARGO" test -p earthmesh_cli --test project_hydro_real_e2e -- --ignored --nocapture
+CLI_FEATURES=${CLI_FEATURES---features static-netcdf}
+trimmed=${CLI_FEATURES#"${CLI_FEATURES%%[![:space:]]*}"}
+set --
+if [ -n "$trimmed" ]; then
+    case "$trimmed" in
+        -*)
+            # shellcheck disable=SC2086
+            set -- $trimmed
+            ;;
+        *)
+            set -- --features "$trimmed"
+            ;;
+    esac
+fi
+"$CARGO" test -p earthmesh_cli "$@" --lib real_merit_tiles_drive_coast_distance_across_the_antimeridian -- --ignored --nocapture
+exec "$CARGO" test -p earthmesh_cli "$@" --test project_hydro_real_e2e -- --ignored --nocapture

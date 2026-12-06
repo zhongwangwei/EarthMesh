@@ -412,12 +412,11 @@ fn refine_conforming(
     for corners in parents.iter().skip(start).filter(|&&c| c != [1; 3]) {
         minimum = minimum.min(0.5 * min_angle(corners.map(|v| points[v]))?);
     }
-    minimum = minimum
-        .max(absolute_minimum)
-        .max(balance_window.map_or(0.0, |w| w.0));
+    minimum = minimum.max(absolute_minimum);
     if let Some(fixed) = fixed {
         minimum = fixed;
     }
+    minimum = minimum.max(balance_window.map_or(0.0, |w| w.0));
     let maximum = balance_window.map_or(180.0, |w| w.1);
     let mut active_parents = parents.iter().skip(start).filter(|&&c| c != [1; 3]).count();
     let mut pending = (start..parents.len())
@@ -873,4 +872,64 @@ fn tighter_green_templates_can_improve_extrema_but_increase_bad_faces() {
         mesh, original,
         "both rejected experiments leave the input untouched"
     );
+}
+
+#[test]
+fn fixed_green_floor_does_not_lower_balance_window_minimum() {
+    let base = earthmesh_mesh::TriangularMesh::from_icosahedron(12, 0, 1.0, 0.25).unwrap();
+    let mut mesh = crate::redgreen_mesh_from_triangular(&base, &base.m_neighbors).unwrap();
+    let settings = crate::RedGreenSettings {
+        protect_triangle_quality: true,
+        min_triangle_angle_deg: 25.0,
+        ..Default::default()
+    };
+    let mut previous = None;
+    for _ in 1..=2 {
+        let marks = mesh
+            .triangle_points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                i32::from(
+                    i > mesh.num_vertex && p.lon_degrees.abs() < 35.0 && p.lat_degrees.abs() < 30.0,
+                )
+            })
+            .collect::<Vec<_>>();
+        let out =
+            crate::refine_redgreen_round_inside(&mesh, &marks, &settings, previous.as_deref())
+                .unwrap();
+        previous = Some(out.interior_marks);
+        mesh = out.mesh;
+    }
+    let count = mesh.triangle_count() - mesh.num_vertex;
+    let budget = count + count / 10;
+    let neighbors = super::triangle_neighbor_rows(&mesh).unwrap();
+    let marks = vec![0; mesh.cells_on_triangle.len()];
+    let fixed = GreenFloor {
+        absolute_minimum: 15.0,
+        fixed: Some(20.0),
+    };
+    let fixed_only = refine_conforming(&mesh, &marks, &neighbors, 0, fixed, None, budget)
+        .expect("refine conforming with fixed floor only");
+    assert_eq!(fixed_only.mesh.triangle_count(), mesh.triangle_count());
+    // Set upper bound to 120 deg so only balance_window.0 (40 deg) can trigger
+    // promotion past fixed (20 deg) on ~29 deg green half-triangles.
+    match refine_conforming(
+        &mesh,
+        &marks,
+        &neighbors,
+        0,
+        fixed,
+        Some((40.0, 120.0)),
+        budget,
+    ) {
+        Ok(with_window) => assert!(
+            with_window.mesh.triangle_count() > fixed_only.mesh.triangle_count(),
+            "expected balance_window.0=40 to promote green triangles past fixed=20",
+        ),
+        Err(err) => assert!(
+            err.to_string().contains("face budget"),
+            "unexpected error promoting green triangles under balance_window.0=40: {err}"
+        ),
+    }
 }

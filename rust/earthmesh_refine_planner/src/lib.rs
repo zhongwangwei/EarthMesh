@@ -573,6 +573,12 @@ pub fn plan(
     let ctx = CriterionContext { features, domain };
     let weight_of = |id: &str| cfg.weights.iter().find(|(c, _)| c == id).map(|(_, w)| *w);
     let total_weight: f64 = cfg.weights.iter().map(|(_, w)| *w).sum::<f64>().max(1e-12);
+    let max_weight: f64 = cfg
+        .weights
+        .iter()
+        .map(|(_, w)| *w)
+        .fold(0.0_f64, f64::max)
+        .max(1e-12);
 
     for criterion in criteria {
         let metadata = criterion.metadata();
@@ -645,14 +651,10 @@ pub fn plan(
             }
             raw_scores.push((meta.id.clone(), s.raw));
             normalized.push((meta.id.clone(), s.demand));
-            let contribution = match cfg.combine {
-                CombineRule::WeightedSum => w * s.demand,
-                CombineRule::WeightedMax => (w * s.demand).max(composite * total_weight),
-            };
             match cfg.combine {
-                CombineRule::WeightedSum => composite += contribution / total_weight,
+                CombineRule::WeightedSum => composite += (w * s.demand) / total_weight,
                 CombineRule::WeightedMax => {
-                    composite = (contribution / total_weight).max(composite)
+                    composite = composite.max((w / max_weight) * s.demand);
                 }
             }
             let weighted_demand = w * s.demand;
@@ -1427,5 +1429,37 @@ mod tests {
         let lv = &r.target_levels.level;
         assert!(lv[0].abs_diff(lv[1]) <= 1);
         assert!(r.decisions[0].final_level < r.decisions[0].target_level);
+    }
+
+    #[test]
+    fn weighted_max_normalizes_by_max_weight_across_multiple_criteria() {
+        let mut f = grid_features(2);
+        f.columns.insert("landcover_entropy".into(), vec![1.0, 0.0]);
+        f.columns.insert("slope_avg".into(), vec![0.0, 0.5]);
+        let slope: Box<dyn RefinementCriterion> = Box::new(ColumnCriterion {
+            id: "slope_avg".into(),
+            display_name: "Slope".into(),
+            physical_process: "Terrain".into(),
+            column: "slope_avg".into(),
+            domains: vec![MeshDomain::Any],
+        });
+        let crits: Vec<Box<dyn RefinementCriterion>> = vec![land_cover_entropy_criterion(), slope];
+        let mut config = cfg(vec![("land_cover_entropy", 1.0), ("slope_avg", 0.5)], 4);
+        config.combine = CombineRule::WeightedMax;
+        let r = plan(
+            &f,
+            &crits,
+            &config,
+            &RefinementBudget::default(),
+            &QualityConstraint::default(),
+            MeshDomain::Land,
+        )
+        .expect("weighted max multi-criterion plan");
+        // cell 0 has demand=1.0 on weight 1.0 (max_weight = 1.0) => composite == 1.0 (level 4)
+        assert!((r.decisions[0].composite_score - 1.0).abs() < 1e-12);
+        assert_eq!(r.decisions[0].target_level, 4);
+        // cell 1 has demand=0.5 on weight 0.5 (w / max_weight = 0.5) => composite == 0.25 (level 1)
+        assert!((r.decisions[1].composite_score - 0.25).abs() < 1e-12);
+        assert_eq!(r.decisions[1].target_level, 1);
     }
 }

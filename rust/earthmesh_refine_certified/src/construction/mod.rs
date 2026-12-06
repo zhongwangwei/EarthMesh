@@ -171,6 +171,14 @@ pub enum RegionRequirement<'a> {
     Uniform,
 }
 
+fn moved_cell_budget(triangle_budget: usize) -> usize {
+    if triangle_budget >= 4 {
+        triangle_budget / 2 + 2
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_certified_construction<R>(
     base_nxp: usize,
@@ -237,6 +245,10 @@ pub fn build_certified_construction<R>(
             .any(|&level| level < chosen_level);
     // Moved mothers: the vertices of a certified mother move toward the
     // demand, the connectivity stays, so no heptagon appears.
+    // Both `options.maximum_cells` and `max_tris` count triangles (~2V), while
+    // `adapted_certified_mother` and `stretched_certified_mother` budget
+    // Voronoi cells V (= F / 2 + 2).
+    let moved_cell_budget = moved_cell_budget(budget);
     let moved = match options.mode {
         CertifiedMode::StretchedMother => Some(
             crate::stretched_certified_mother(
@@ -244,7 +256,7 @@ pub fn build_certified_construction<R>(
                 chosen_level,
                 raster_requirements,
                 options.angle_contract,
-                budget,
+                moved_cell_budget,
             )
             .map(|stretched| crate::AdaptedMother {
                 summary: format!(
@@ -267,7 +279,7 @@ pub fn build_certified_construction<R>(
             chosen_level,
             raster_requirements,
             options.angle_contract,
-            budget,
+            moved_cell_budget,
         )),
         _ => None,
     };
@@ -2418,5 +2430,42 @@ mod tests {
             crate::finalize_geometry_certified_mother((*geometry).clone(), bad).is_err(),
             "the finalize function must refuse the same evidence"
         );
+    }
+
+    #[test]
+    fn moved_mother_respects_options_maximum_cells_in_triangles() {
+        // 500 triangles corresponds to 252 Voronoi cells (n=5 has 252 cells / 500
+        // triangles; n=6 has 362 cells / 720 triangles).
+        assert_eq!(moved_cell_budget(500), 252);
+        let mut levels = vec![0; 32 * 16];
+        // A cluster around (0, 0) where n=5 (ratio 1.25) is slightly too coarse
+        // for the edge margin while n=6 (720 triangles > 500) would pass.
+        for j in 7..=9 {
+            for i in 15..=17 {
+                levels[j * 32 + i] = 1;
+            }
+        }
+        let raster = crate::RasterLevelField::new(32, 16, levels).unwrap();
+        let options = CertifiedRunOptions {
+            mode: CertifiedMode::StretchedMother,
+            maximum_cells: 500,
+            ..CertifiedRunOptions::default()
+        };
+        match build_certified_construction::<usize>(
+            4, 1, &options, &raster, 1280, None, true, None, None,
+        ) {
+            Ok(built) => assert!(
+                built.geometry.primal().triangle_count() <= 500,
+                "moved mother exceeded maximum_cells=500 with {} triangles",
+                built.geometry.primal().triangle_count()
+            ),
+            Err(err) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("budget is 500") || message.contains("budget"),
+                    "unexpected error when moved mother n=6 (720 tris) exceeds budget 500: {message}"
+                );
+            }
+        }
     }
 }

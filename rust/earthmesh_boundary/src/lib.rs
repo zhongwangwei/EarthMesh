@@ -537,7 +537,10 @@ fn spherical_winding_turn<T>(
         let b_unit = to_unit(b_lon, b_lat);
         let query_dot =
             |point: [f64; 3]| here[0] * point[0] + here[1] * point[1] + here[2] * point[2];
-        if query_dot(a_unit) > 1.0 - 1.0e-12 || query_dot(b_unit) > 1.0 - 1.0e-12 {
+        if query_dot(a_unit) > 1.0 - 1.0e-12
+            || query_dot(b_unit) > 1.0 - 1.0e-12
+            || point_on_minor_arc_unit(a_unit, b_unit, here)
+        {
             return None;
         }
         if query_dot(a_unit) < -1.0 + 1.0e-12 || query_dot(b_unit) < -1.0 + 1.0e-12 {
@@ -1450,7 +1453,10 @@ impl SphericalBoundaryModel {
             let b_unit = to_unit(b.lon_degrees, b.lat_degrees);
             let query_dot =
                 |point: [f64; 3]| here[0] * point[0] + here[1] * point[1] + here[2] * point[2];
-            if query_dot(a_unit) > 1.0 - 1.0e-12 || query_dot(b_unit) > 1.0 - 1.0e-12 {
+            if query_dot(a_unit) > 1.0 - 1.0e-12
+                || query_dot(b_unit) > 1.0 - 1.0e-12
+                || point_on_minor_arc_unit(a_unit, b_unit, here)
+            {
                 return true;
             }
             if query_dot(a_unit) < -1.0 + 1.0e-12 || query_dot(b_unit) < -1.0 + 1.0e-12 {
@@ -1507,3 +1513,27 @@ impl SphericalBoundaryModel {
 
 #[cfg(test)]
 mod tests;
+
+fn point_on_minor_arc_unit(a: [f64; 3], b: [f64; 3], here: [f64; 3]) -> bool {
+    let cross = |u: [f64; 3], v: [f64; 3]| {
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    };
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let n = cross(a, b);
+    let n_len = dot(n, n).sqrt();
+    if !n_len.is_finite() || n_len <= 1.0e-12 {
+        return false;
+    }
+    let n_hat = [n[0] / n_len, n[1] / n_len, n[2] / n_len];
+    let coplanar = dot(here, n_hat).abs() <= 1.0e-12;
+    if !coplanar {
+        return false;
+    }
+    dot(here, [a[0] + b[0], a[1] + b[1], a[2] + b[2]]) > 0.0
+        && dot(cross(a, here), n_hat) >= -1.0e-12
+        && dot(cross(here, b), n_hat) >= -1.0e-12
+}

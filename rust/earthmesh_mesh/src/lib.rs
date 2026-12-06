@@ -142,7 +142,7 @@ pub use mesh_edge_production::{
 mod mesh_area_primitives;
 pub use mesh_area_primitives::{
     arc_length_unit_sphere, spherical_cell_area_from_vertices_unit, spherical_kite_area_unit,
-    spherical_triangle_area_unit,
+    spherical_polygon_signed_area_unit, spherical_triangle_area_unit,
 };
 mod mesh_area;
 pub use mesh_area::{
@@ -188,6 +188,7 @@ pub use mask_postproc_opposite_domain::renew_mask_postproc_opposite_domain_trian
 mod mask_postproc_boundary;
 // Public for the `earthmesh_refine_redgreen` compatibility crate in `extends/`,
 // which ports the boundary walk this helper backs.
+pub(crate) use mask_postproc_boundary::collect_boundary_vertex_neighbors_one_based;
 pub use mask_postproc_boundary::push_boundary_neighbor;
 pub use mask_postproc_boundary::{boundary_closed_curves_one_based, BoundaryClosedCurves};
 mod mask_postproc_boundary_connection;

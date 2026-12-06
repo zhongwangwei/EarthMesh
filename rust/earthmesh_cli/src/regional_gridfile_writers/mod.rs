@@ -9,7 +9,10 @@ pub use landtype::{
     write_landtype_masked_gridfile, write_landtype_masked_gridfile_with_refine_levels,
 };
 pub(crate) use levels::final_refine_levels_from_gridfile_for_mask_postproc;
-pub use regional::{write_regional_gridfile, write_regional_gridfile_with_refine_levels};
+pub use regional::{
+    write_regional_gridfile, write_regional_gridfile_with_refine_levels,
+    write_regional_gridfile_with_refine_levels_and_demand,
+};
 
 pub use fvcom::write_fvcom_from_final_gridfile;
 

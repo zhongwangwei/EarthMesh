@@ -578,3 +578,15 @@ fn active_slot_iterators_skip_retired_rows() {
         vec![2, 3, 4]
     );
 }
+
+#[test]
+fn from_parts_accepts_empty_and_placeholder_only_slices_without_panicking() {
+    let empty = MeshState::from_parts(vec![], vec![]).expect("empty mesh");
+    assert_eq!(empty.vertex_count(), 0);
+    assert_eq!(empty.triangle_count(), 0);
+
+    let one = MeshState::from_parts(vec![CartesianPoint::new(0.0, 0.0, 0.0)], vec![[0, 0, 0]])
+        .expect("single-slot slice");
+    assert_eq!(one.vertex_count(), 0);
+    assert_eq!(one.triangle_count(), 0);
+}

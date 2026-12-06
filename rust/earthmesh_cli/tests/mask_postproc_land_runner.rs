@@ -105,6 +105,14 @@ fn land_runner_reads_inputs_and_writes_patchtype_and_final_gridfile() {
 
     let patch_file = netcdf::open(&report.patchtype.output).expect("open patchtype");
     assert_eq!(read_i32(&patch_file, "elmindex"), vec![3, 3, 4, 0]);
+    assert_eq!(
+        patch_file
+            .variable("latitude")
+            .expect("latitude")
+            .get_values::<f64, _>(..)
+            .expect("read latitude"),
+        vec![49.5, 48.5]
+    );
 
     let final_mesh = earthmesh_cli::unstructured_mesh_io::read_unstructured_mesh_netcdf(
         &report.final_gridfile.output,

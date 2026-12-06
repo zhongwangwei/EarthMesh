@@ -2231,11 +2231,7 @@ fn certify_changed_cells(
         })?;
     let certificate = remap.certify_spherical_overlap(source_levels.levels().len(), whole_cells);
     log_component_phase(timing_enabled, component, "remap", phase_started);
-    if certificate.negative_weights() + certificate.bad_row_sums() + certificate.bad_lineage_rows()
-        != 0
-        || certificate.constant_closure_error() > certificate.closure_tolerance()
-        || certificate.global_area_closure_error() > certificate.closure_tolerance()
-    {
+    if !certificate.is_certified() {
         return Err(invalid(format!(
             "Voronoi overlap remap failed certification: negative={}, bad_rows={}, bad_lineage={}, constant_error={}, area_error={}, tolerance={}",
             certificate.negative_weights(),

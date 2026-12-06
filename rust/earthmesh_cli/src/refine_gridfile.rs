@@ -6,7 +6,8 @@ use earthmesh_mesh::{
 };
 
 use crate::{
-    read_unstructured_mesh_netcdf, unstructured_dimc, write_regional_gridfile_with_refine_levels,
+    read_unstructured_mesh_netcdf, unstructured_dimc,
+    write_regional_gridfile_with_refine_levels_and_demand,
     write_unstructured_mesh_netcdf_with_metadata, GridRegion, GridfileMetadataSlices,
     UnstructuredMesh, UnstructuredMeshWriteReport,
 };
@@ -121,29 +122,32 @@ pub(crate) fn unstructured_mesh_write_report_from_file(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_mesh_with_optional_domain_and_metadata(
+pub(crate) fn write_mesh_with_optional_domain_and_demand(
     mesh: &UnstructuredMesh,
     raw_output_path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
     domain_region: Option<&GridRegion>,
     mode_grid: &str,
     metadata: GridfileMetadataSlices<'_>,
+    hard_center_demand: Option<&[bool]>,
 ) -> io::Result<(
     Option<UnstructuredMeshWriteReport>,
     UnstructuredMeshWriteReport,
+    Option<Vec<bool>>,
 )> {
     let output_path = output_path.as_ref();
     match domain_region {
         Some(region) => {
             let raw_output =
                 write_unstructured_mesh_netcdf_with_metadata(raw_output_path, mesh, metadata)?;
-            let kept = write_regional_gridfile_with_refine_levels(
+            let (kept, clipped_demand) = write_regional_gridfile_with_refine_levels_and_demand(
                 &raw_output.output,
                 output_path,
                 region,
                 mode_grid,
                 None,
                 None,
+                hard_center_demand,
             )?;
             if kept == 0 {
                 return Err(io::Error::new(
@@ -159,14 +163,38 @@ pub(crate) fn write_mesh_with_optional_domain_and_metadata(
                 lbx_points: output_mesh.w_points.len(),
                 dimc: unstructured_dimc(&output_mesh),
             };
-            Ok((Some(raw_output), output))
+            Ok((Some(raw_output), output, clipped_demand))
         }
         None => {
             crate::validate_published_cell_degrees(mesh, mode_grid)?;
             let output = write_unstructured_mesh_netcdf_with_metadata(output_path, mesh, metadata)?;
-            Ok((None, output))
+            Ok((None, output, None))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_mesh_with_optional_domain_and_metadata(
+    mesh: &UnstructuredMesh,
+    raw_output_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    domain_region: Option<&GridRegion>,
+    mode_grid: &str,
+    metadata: GridfileMetadataSlices<'_>,
+) -> io::Result<(
+    Option<UnstructuredMeshWriteReport>,
+    UnstructuredMeshWriteReport,
+)> {
+    let (raw_output, output, _) = write_mesh_with_optional_domain_and_demand(
+        mesh,
+        raw_output_path,
+        output_path,
+        domain_region,
+        mode_grid,
+        metadata,
+        None,
+    )?;
+    Ok((raw_output, output))
 }
 
 #[cfg(test)]

@@ -38,8 +38,12 @@ fn area_judge_source_window_one_based(
         ),
     };
 
+    let end_isize = (maxsource + 10).min((1 + n_source) as isize);
+    if end_isize < 1 {
+        return None;
+    }
     let start = (minsource - 10).max(1) as usize;
-    let end = (maxsource + 10).min((1 + n_source) as isize) as usize;
+    let end = end_isize as usize;
     if start > end {
         return None;
     }
@@ -133,4 +137,17 @@ pub fn area_judge_minmax_range_make_one_based(
         maxlat_source,
         minlat_source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{area_judge_source_window_one_based, AreaJudgeAxis};
+
+    #[test]
+    fn negative_source_window_end_returns_none_instead_of_wrapping() {
+        assert_eq!(
+            area_judge_source_window_one_based(-200.0, AreaJudgeAxis::Longitude, 1, 360, 361),
+            None
+        );
+    }
 }

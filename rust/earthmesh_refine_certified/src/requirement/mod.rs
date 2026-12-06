@@ -101,9 +101,10 @@ impl RasterLevelField {
         let radius = cap.radius_radians();
         let dlon = 360.0 / self.nlon as f64;
         let dlat = 180.0 / self.nlat as f64;
+        let lat_pad = dlat.max(0.5 * dlon);
         let (south, north) = (
-            lat - radius.to_degrees() - dlat,
-            lat + radius.to_degrees() + dlat,
+            lat - radius.to_degrees() - lat_pad,
+            lat + radius.to_degrees() + lat_pad,
         );
         let row = |lat: f64| (((lat + 90.0) / dlat).floor().max(0.0) as usize).min(self.nlat - 1);
         let rows = row(south)..=row(north);
@@ -351,13 +352,7 @@ pub fn certify_final_cell_requirements_from_raster(
     .map_err(FinalCellRequirementError::InvalidInput)?;
     let remap_certificate =
         remap.certify_spherical_overlap(source_levels.levels().len(), target_levels.levels().len());
-    if remap_certificate.negative_weights()
-        + remap_certificate.bad_row_sums()
-        + remap_certificate.bad_lineage_rows()
-        != 0
-        || remap_certificate.constant_closure_error() > remap_certificate.closure_tolerance()
-        || remap_certificate.global_area_closure_error() > remap_certificate.closure_tolerance()
-    {
+    if !remap_certificate.is_certified() {
         return Err(FinalCellRequirementError::InvalidInput(
             format!(
                 "raster-to-Voronoi overlap remap failed certification: negative={}, bad_rows={}, bad_lineage={}, constant_error={}, area_error={}, tolerance={}",
@@ -457,11 +452,7 @@ fn region_required_levels_with_sources(
         whole_cells,
     )?;
     let certificate = remap.certify_spherical_overlap(raster.levels().len(), cells);
-    if certificate.negative_weights() + certificate.bad_row_sums() + certificate.bad_lineage_rows()
-        != 0
-        || certificate.constant_closure_error() > certificate.closure_tolerance()
-        || certificate.global_area_closure_error() > certificate.closure_tolerance()
-    {
+    if !certificate.is_certified() {
         return Err(format!(
             "raster-to-Voronoi overlap remap failed certification: negative={}, bad_rows={}, bad_lineage={}, constant_error={}, area_error={}, tolerance={}",
             certificate.negative_weights(),
@@ -523,11 +514,7 @@ fn final_cell_requirement_report(
     let source_sites = source_levels.active_sites();
     let target_sites = target_levels.active_sites();
     let remap_cert = remap.certify_spherical_overlap(source_sites.len(), target_sites.len());
-    if remap_cert.negative_weights() + remap_cert.bad_row_sums() + remap_cert.bad_lineage_rows()
-        != 0
-        || remap_cert.constant_closure_error() > remap_cert.closure_tolerance()
-        || remap_cert.global_area_closure_error() > remap_cert.closure_tolerance()
-    {
+    if !remap_cert.is_certified() {
         return Err(format!(
             "Voronoi overlap remap failed certification: negative={}, bad_rows={}, bad_lineage={}, constant_error={}, area_error={}, tolerance={}",
             remap_cert.negative_weights(),
@@ -943,5 +930,21 @@ mod tests {
                 used.len()
             );
         }
+    }
+
+    #[test]
+    fn spherical_cells_near_pads_for_wide_longitude_cells_bulge() {
+        // Wide cells (dlon = 60 deg, dlat = 2 deg): a ring near lat=30 spans wide lon
+        // so its great-circle edges bulge northward beyond dlat.
+        let raster = RasterLevelField::new(6, 90, vec![0; 6 * 90]).unwrap();
+        let ring = vec![(0.0, 29.0), (50.0, 29.0), (50.0, 31.0), (0.0, 31.0)];
+        let (_, ids) = raster.spherical_cells_near(&[ring]).unwrap();
+        let min_row = ids.iter().map(|id| id / 6).min().unwrap();
+        let max_row = ids.iter().map(|id| id / 6).max().unwrap();
+        // Lat=29..31 sits near rows 59..60; wide dlon=60 deg guarantees padding > dlat.
+        assert!(
+            max_row - min_row > 10,
+            "expected wide lat padding, got {min_row}..={max_row}"
+        );
     }
 }

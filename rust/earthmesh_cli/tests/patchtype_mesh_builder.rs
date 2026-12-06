@@ -20,10 +20,10 @@ fn patchid_mesh_from_selected_domain_matches_canonical_patchid_save_coordinate_l
     assert_eq!(patch.elmindex, patchtypes_select);
     assert_eq!(patch.lon_w, vec![10.1, 11.1]);
     assert_eq!(patch.lon_e, vec![11.1, 12.1]);
+    assert_eq!(patch.lat_n, vec![20.2, 21.2, 22.2]);
+    assert_eq!(patch.lat_s, vec![21.2, 22.2, 23.2]);
     assert_eq!(patch.longitude, vec![10.5, 11.5]);
-    assert_eq!(patch.lat_n, vec![20.2, 19.2, 18.2]);
-    assert_eq!(patch.lat_s, vec![21.2, 20.2, 19.2]);
-    assert_eq!(patch.latitude, vec![20.6, 19.6, 18.6]);
+    assert_eq!(patch.latitude, vec![20.6, 21.6, 22.6]);
 }
 
 #[test]

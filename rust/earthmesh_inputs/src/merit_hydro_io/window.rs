@@ -2,7 +2,7 @@ use std::io;
 use std::path::Path;
 
 use super::types::MeritHydroWindowReport;
-use crate::area_judge_threshold_inputs::numeric_missing_values;
+use crate::area_judge_threshold_inputs::{numeric_missing_values, NetcdfPacking};
 use crate::{required_values_f64_any, MeritLonLatBbox};
 
 #[derive(Clone, Copy)]
@@ -174,10 +174,11 @@ fn read_f64_window(
         ));
     };
     let missing = numeric_missing_values(&variable)?;
+    let packing = NetcdfPacking::from_variable(&variable)?;
     normalize_window(
         values
             .into_iter()
-            .map(|value| clean_merit_fill(value, &missing))
+            .map(|value| clean_and_unpack_merit_value(value, &missing, packing))
             .collect(),
         order,
         lon.count,
@@ -349,10 +350,92 @@ fn normalize_window<T: Copy + Default>(
     Ok(transposed)
 }
 
-fn clean_merit_fill(value: f64, missing: &[f64]) -> f64 {
-    if !value.is_finite() || value <= -9990.0 || missing.contains(&value) {
+fn clean_and_unpack_merit_value(raw: f64, missing: &[f64], packing: NetcdfPacking) -> f64 {
+    if !raw.is_finite() || missing.contains(&raw) {
+        return f64::NAN;
+    }
+    let unpacked = packing.unpack(raw);
+    if !unpacked.is_finite() || unpacked <= -9990.0 {
         f64::NAN
     } else {
-        value
+        unpacked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_merit_values_are_unpacked_before_physical_fill_sentinel_check() {
+        let path = std::env::temp_dir().join(format!(
+            "earthmesh_merit_packed_fill_{}.nc",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut file = crate::create_netcdf(&path).unwrap();
+            file.add_dimension("longitude", 2).unwrap();
+            file.add_dimension("latitude", 2).unwrap();
+
+            let mut lon = file
+                .add_variable::<f64>("longitude", &["longitude"])
+                .unwrap();
+            lon.put_values(&[100.0, 101.0], ..).unwrap();
+
+            let mut lat = file.add_variable::<f64>("latitude", &["latitude"]).unwrap();
+            lat.put_values(&[20.0, 21.0], ..).unwrap();
+
+            for (name, raw_values) in [
+                ("dir", &[1_i32, 2, 4, 8][..]),
+                ("landtype_igbp", &[1_i32, 1, 17, 17][..]),
+            ] {
+                let mut v = file
+                    .add_variable::<i32>(name, &["longitude", "latitude"])
+                    .unwrap();
+                v.put_values(raw_values, (.., ..)).unwrap();
+            }
+
+            for name in ["upa", "wth"] {
+                let mut v = file
+                    .add_variable::<f64>(name, &["longitude", "latitude"])
+                    .unwrap();
+                v.put_values(&[1.0, 2.0, 3.0, 4.0], (.., ..)).unwrap();
+            }
+
+            // Raw -12000 * 0.01 + 200.0 = 80.0 m (must NOT trigger <= -9990 before unpack);
+            // Raw -32768 matches _FillValue (must become NaN);
+            // Raw 50000 -> 700.0 m;
+            // Unpacked physical -9995.0 would need raw < -1_019_500, test via unscaled/extreme raw:
+            // let's check both valid packed -12000 -> 80.0 and raw _FillValue -32768 -> NaN.
+            let mut elv = file
+                .add_variable::<i32>("elv", &["longitude", "latitude"])
+                .unwrap();
+            elv.put_attribute("scale_factor", 0.01_f64).unwrap();
+            elv.put_attribute("add_offset", 200.0_f64).unwrap();
+            elv.put_attribute("_FillValue", -32768_i32).unwrap();
+            elv.put_values(&[-12000_i32, -32768, 5000, -1_200_000], (.., ..))
+                .unwrap();
+        }
+
+        let report = read_merit_hydro_window(
+            &path,
+            MeritLonLatBbox {
+                west: 99.5,
+                east: 101.5,
+                south: 19.5,
+                north: 21.5,
+            },
+            1,
+        )
+        .expect("read packed MERIT window");
+        assert!((report.elv_m[0] - 80.0).abs() < 1e-9);
+        assert!(report.elv_m[1].is_nan(), "raw _FillValue must become NaN");
+        assert!((report.elv_m[2] - 250.0).abs() < 1e-9);
+        assert!(
+            report.elv_m[3].is_nan(),
+            "physical unpacked <= -9990.0 sentinel must become NaN"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

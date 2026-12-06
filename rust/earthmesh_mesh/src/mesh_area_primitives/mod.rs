@@ -47,9 +47,14 @@ pub fn spherical_triangle_area_unit(points: [CartesianPoint; 3]) -> f64 {
 
 fn spherical_triangle_signed_area_unit(points: [CartesianPoint; 3]) -> f64 {
     let [a, b, c] = points;
-    let orientation = a.x * (b.y * c.z - b.z * c.y)
-        + a.y * (b.z * c.x - b.x * c.z)
-        + a.z * (b.x * c.y - b.y * c.x);
+    let ux = b.x - a.x;
+    let uy = b.y - a.y;
+    let uz = b.z - a.z;
+    let vx = c.x - a.x;
+    let vy = c.y - a.y;
+    let vz = c.z - a.z;
+    let orientation =
+        a.x * (uy * vz - uz * vy) + a.y * (uz * vx - ux * vz) + a.z * (ux * vy - uy * vx);
     spherical_triangle_area_unit(points).copysign(orientation)
 }
 
@@ -67,6 +72,23 @@ pub fn spherical_kite_area_unit(
         + spherical_triangle_area_unit([vertex, edge2, cell]).abs()
 }
 
+/// Signed spherical excess (steradians) on the unit sphere for a polygon ring.
+///
+/// Positive for counter-clockwise order (right-hand rule around outward normal)
+/// and negative for clockwise order; pole- and dateline-safe.
+pub fn spherical_polygon_signed_area_unit(vertices: &[CartesianPoint]) -> Option<f64> {
+    if vertices.len() < 3 {
+        return None;
+    }
+
+    let anchor = vertices[0];
+    let mut area = 0.0;
+    for j in 0..(vertices.len() - 2) {
+        area += spherical_triangle_signed_area_unit([anchor, vertices[j + 1], vertices[j + 2]]);
+    }
+    area.is_finite().then_some(area)
+}
+
 /// Port of the `areaCell` fan triangulation inside `MOD_grid_preprocess:GetArea`.
 ///
 /// Pins `verticesOnCell(1, i)` and sums oriented triangles
@@ -80,10 +102,30 @@ pub fn spherical_cell_area_from_vertices_unit(
         return None;
     }
 
-    let anchor = vertices[0];
-    let mut area = 0.0;
-    for j in 0..(num_edges - 2) {
-        area += spherical_triangle_signed_area_unit([anchor, vertices[j + 1], vertices[j + 2]]);
+    spherical_polygon_signed_area_unit(&vertices[..num_edges]).map(f64::abs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lonlat_degrees_to_unit_xyz, LonLatDegrees};
+
+    #[test]
+    fn centimeter_scale_triangle_at_45n_keeps_correct_signed_area_sign() {
+        // ~1 cm legs at 45°N (~1.57e-9 rad ~ 9e-8 deg).
+        let lat0 = 45.0_f64;
+        let dlat = 1.0e-7_f64;
+        let dlon = dlat / lat0.to_radians().cos();
+        let a = lonlat_degrees_to_unit_xyz(LonLatDegrees::new(10.0, lat0));
+        let b = lonlat_degrees_to_unit_xyz(LonLatDegrees::new(10.0 + dlon, lat0));
+        let c = lonlat_degrees_to_unit_xyz(LonLatDegrees::new(10.0, lat0 + dlat));
+
+        let ccw = spherical_polygon_signed_area_unit(&[a, b, c]).unwrap();
+        let cw = spherical_polygon_signed_area_unit(&[a, c, b]).unwrap();
+        assert!(
+            ccw > 0.0,
+            "expected positive CCW area at 1cm scale, got {ccw}"
+        );
+        assert!(cw < 0.0, "expected negative CW area at 1cm scale, got {cw}");
     }
-    Some(area.abs())
 }

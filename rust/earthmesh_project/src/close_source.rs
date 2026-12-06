@@ -210,7 +210,11 @@ fn parse_utm_zone(upper: &str) -> Option<(u8, bool)> {
     if !(1..=60).contains(&zone) {
         return None;
     }
-    let hemisphere = tail[digits.len()..]
+    let name_tail = tail[digits.len()..]
+        .split(['"', ',', ']'])
+        .next()
+        .unwrap_or("");
+    let hemisphere = name_tail
         .chars()
         .find(|ch| matches!(ch, 'N' | 'S'))
         .unwrap_or('N');
@@ -681,6 +685,26 @@ mod tests {
             ShapefileCrs::Utm {
                 zone: 50,
                 north: true
+            }
+        );
+        assert_eq!(
+            detect_prj_crs(
+                r#"PROJCS["WGS_1984_UTM_Zone_18",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984"]]]"#
+            )
+            .unwrap(),
+            ShapefileCrs::Utm {
+                zone: 18,
+                north: true
+            }
+        );
+        assert_eq!(
+            detect_prj_crs(
+                r#"PROJCS["WGS_1984_UTM_Zone_18S",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984"]]]"#
+            )
+            .unwrap(),
+            ShapefileCrs::Utm {
+                zone: 18,
+                north: false
             }
         );
     }

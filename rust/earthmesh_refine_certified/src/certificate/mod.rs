@@ -131,6 +131,7 @@ impl Certificate {
     ) -> Result<GeometryCertificateReport, CertificateError> {
         let angle_contract_id = self.angle_contract_id()?;
         let angle_gate = MotherAngleGate::verify(grid.subdivision, &grid.mesh, self)?;
+        verify_face_orientations(&grid.mesh)?;
         let topology = topology(&grid.mesh);
         check_topology(&topology)?;
         let delaunay_violations = delaunay_violations(&grid.mesh)?;
@@ -174,6 +175,7 @@ impl Certificate {
                 max_angle: angles.max,
             });
         }
+        verify_face_orientations(mesh)?;
         let topology = topology(mesh);
         check_topology(&topology)?;
         let delaunay_violations = delaunay_violations(mesh)?;
@@ -227,6 +229,7 @@ impl Certificate {
                 max_angle: angles.max,
             });
         }
+        verify_face_orientations(mesh)?;
         let mut topology = topology(mesh);
         let mut inside_open_edges = 0;
         for triangle in mesh.active_triangle_slots() {
@@ -1439,6 +1442,22 @@ fn tangent(
     (m > 0.0).then(|| earthmesh_mesh::CartesianPoint::new(t.x / m, t.y / m, t.z / m))
 }
 
+fn verify_face_orientations(mesh: &MeshState) -> Result<(), CertificateError> {
+    let mut orientation_errors = 0usize;
+    for face in mesh.active_triangle_slots() {
+        let [a, b, c] = mesh.triangles()[face].map(|site| mesh.vertices()[site]);
+        match orientation_on_sphere(a, b, c) {
+            Ok(Sign::Positive) => {}
+            Ok(Sign::Negative | Sign::Zero) => orientation_errors += 1,
+            Err(e) => return Err(CertificateError::GeometricPredicate(e.to_string())),
+        }
+    }
+    if orientation_errors > 0 {
+        return Err(CertificateError::GeometryGateResiduals(orientation_errors));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1934,5 +1953,42 @@ mod tests {
                 assert_eq!(report.voronoi_invalid_cells, 0);
             }
         }
+    }
+
+    #[test]
+    fn whole_mesh_certificates_reject_inverted_triangles() {
+        let grid = MotherGrid::generate(2).unwrap();
+        let reversed_triangles = grid
+            .mesh
+            .triangles()
+            .iter()
+            .enumerate()
+            .map(
+                |(slot, &[a, b, c])| {
+                    if slot >= 2 {
+                        [a, c, b]
+                    } else {
+                        [a, b, c]
+                    }
+                },
+            )
+            .collect::<Vec<_>>();
+        let inverted_mesh =
+            MeshState::from_parts(grid.mesh.vertices().to_vec(), reversed_triangles).unwrap();
+        let mut inverted_mother = grid.clone();
+        inverted_mother.mesh = inverted_mesh.clone();
+        let cert = Certificate::final_delivery();
+        assert_eq!(
+            cert.verify_mother_grid(&inverted_mother),
+            Err(CertificateError::GeometryGateResiduals(80))
+        );
+        assert_eq!(
+            cert.verify_geometry(&inverted_mesh),
+            Err(CertificateError::GeometryGateResiduals(80))
+        );
+        assert_eq!(
+            cert.verify_geometry_within(&inverted_mesh, &BTreeSet::new(), 2),
+            Err(CertificateError::GeometryGateResiduals(80))
+        );
     }
 }

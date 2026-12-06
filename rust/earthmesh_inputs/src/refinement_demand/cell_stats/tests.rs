@@ -27,8 +27,8 @@ fn oracle(
         }
         let mut nlaa = vec![0usize; classes + 1];
         for j in 0..count {
-            let row = contain.ustr_ii[offset + j][0] as usize;
-            let col = contain.ustr_ii[offset + j][1] as usize;
+            let row = contain.ustr_ii[(offset - 1) + j][0] as usize;
+            let col = contain.ustr_ii[(offset - 1) + j][1] as usize;
             let Some(l) = classify(row, col) else {
                 continue;
             };
@@ -48,7 +48,7 @@ fn contain_from(cells: &[(&[(i32, i32)], i32)]) -> ContainMesh {
     let mut ustr_ii = Vec::new();
     let mut is_in_area_ustr = Vec::new();
     for (sources, in_area) in cells {
-        ustr_id.push(vec![sources.len() as i32, ustr_ii.len() as i32]);
+        ustr_id.push(vec![sources.len() as i32, (ustr_ii.len() + 1) as i32]);
         is_in_area_ustr.push(*in_area);
         for (row, col) in sources.iter() {
             ustr_ii.push(vec![*row, *col]);
@@ -119,4 +119,60 @@ fn ocean_counts_against_the_dominant_fraction() {
         "two land cells out of four contained is half, got {}",
         stats.dominant_fraction
     );
+}
+
+#[test]
+fn reads_real_getcontain_one_based_offsets_without_shifting_pixels() {
+    use crate::{getcontain_containment_matrix_flat_one_based, GetContainMeshKind, LonLatPoint};
+
+    // Two adjacent triangles so cell 1's 1-based offset into ustr_ii is 1 and cell 2's
+    // starts after cell 1's contained pixels (never off-by-one into the next row).
+    let vertices = vec![
+        LonLatPoint {
+            lon: f64::NAN,
+            lat: f64::NAN,
+        },
+        LonLatPoint {
+            lon: f64::NAN,
+            lat: f64::NAN,
+        },
+        LonLatPoint { lon: 0.0, lat: 0.0 },
+        LonLatPoint { lon: 2.0, lat: 0.0 },
+        LonLatPoint { lon: 1.0, lat: 2.0 },
+        LonLatPoint { lon: 3.0, lat: 2.0 },
+    ];
+    let cell_to_vertices = vec![vec![], vec![], vec![2, 3, 4], vec![3, 5, 4]];
+    let n_edges = vec![0, 0, 3, 3];
+    let is_in_area_ustr = vec![0, 0, 1, 1];
+    let lon_i = vec![f64::NAN, 0.8, 1.0, 1.2, 1.8, 2.0, 2.2];
+    let lat_i = vec![f64::NAN, 1.4, 0.8, 0.4];
+    let mut is_in_area_grid = vec![vec![0i32; lat_i.len()]; lon_i.len()];
+    let mut seaorland = vec![vec![1i32; lat_i.len()]; lon_i.len()];
+    for i in 1..lon_i.len() {
+        for j in 1..lat_i.len() {
+            is_in_area_grid[i][j] = 1;
+            seaorland[i][j] = 1;
+        }
+    }
+    let contain = getcontain_containment_matrix_flat_one_based(
+        GetContainMeshKind::Land,
+        &vertices,
+        &cell_to_vertices,
+        &n_edges,
+        &is_in_area_ustr,
+        &is_in_area_grid,
+        &seaorland,
+        &lon_i,
+        &lat_i,
+        1,
+    )
+    .unwrap()
+    .to_contain_mesh()
+    .unwrap();
+    let stats = cell_landcover_stats(&contain, 9, |row, col| {
+        Some(if row <= 3 { 1 } else { 2 + (col % 2) as i32 })
+    });
+    let first = stats[2].expect("first physical cell");
+    assert_eq!(first.class_count, 1);
+    assert!((first.dominant_fraction - 1.0).abs() < 1e-12);
 }

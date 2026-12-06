@@ -109,7 +109,11 @@ else
         cd "$ROOT"
         "$CARGO" build --release --bin earthmesh_cli "${feature_args[@]}"
     )
-    CLI="$ROOT/target/release/earthmesh_cli"
+    target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+    if [[ "$target_dir" != /* ]]; then
+        target_dir="$ROOT/$target_dir"
+    fi
+    CLI="$target_dir/release/earthmesh_cli"
 fi
 [[ -x "$CLI" ]] || {
     echo "boundary regression CLI is not executable: $CLI" >&2

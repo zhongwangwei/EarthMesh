@@ -91,7 +91,12 @@ fn grown_bbox(
     let north = (point.north + dlat).min(90.0);
     let poleward = south.abs().max(north.abs()).min(85.0);
     let dlon = dlat / poleward.to_radians().cos();
-    let span = (point.east - point.west).rem_euclid(360.0);
+    let raw_span = point.east - point.west;
+    let span = if raw_span.abs() >= 360.0 - 1.0e-12 {
+        360.0
+    } else {
+        raw_span.rem_euclid(360.0)
+    };
     let (west, east) = if span + 2.0 * dlon >= 360.0 {
         (-180.0, 180.0)
     } else {
@@ -185,6 +190,13 @@ mod tests {
         );
         // Grown past a full turn it is the whole circle.
         let (w, e, ..) = bounds(grown_bbox(&point(-179.0, 179.0, 0.0, 10.0), degree, 1));
+        assert_eq!((w, e), (-180.0, 180.0));
+        // An already full-360 band (either direction) must stay (-180, 180), not wrap to a 2*dlon strip.
+        let (w, e, ..) = bounds(grown_bbox(&point(-180.0, 180.0, -30.0, 30.0), degree, 1));
+        assert_eq!((w, e), (-180.0, 180.0));
+        let (w, e, ..) = bounds(grown_bbox(&point(180.0, -180.0, -30.0, 30.0), degree, 1));
+        assert_eq!((w, e), (-180.0, 180.0));
+        let (w, e, ..) = bounds(grown_bbox(&point(0.0, 360.0, -30.0, 30.0), degree, 1));
         assert_eq!((w, e), (-180.0, 180.0));
     }
 }

@@ -335,3 +335,20 @@ fn single_precision_polar_unprojection_preserves_sphere_radius_like_canonical_ps
     assert!((radius - EARTH_RADIUS_METERS as f32).abs() <= 1.0);
     assert!(unprojected.x < 0.0);
 }
+
+#[test]
+fn spherical_circumcenter_accepts_meter_scale_non_degenerate_triangle() {
+    let r = EARTH_RADIUS_METERS;
+    let d = 1.0 / r; // ~1 m triangle on unit sphere scaled to r
+    let v0 = CartesianPoint::new(r, 0.0, 0.0);
+    let v1 = CartesianPoint::new(r * d.cos(), r * d.sin(), 0.0);
+    let v2 = CartesianPoint::new(r * d.cos(), 0.0, r * d.sin());
+    let bary = CartesianPoint::new(
+        (v0.x + v1.x + v2.x) / 3.0,
+        (v0.y + v1.y + v2.y) / 3.0,
+        (v0.z + v1.z + v2.z) / 3.0,
+    );
+    let center = spherical_circumcenter_from_barycenter(bary, [v0, v1, v2])
+        .expect("1 m spherical triangle must have a valid circumcenter");
+    assert!(center.x.is_finite() && center.y.is_finite() && center.z.is_finite());
+}

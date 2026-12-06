@@ -40,8 +40,8 @@ fn getcontain_refine_file_runner_reads_grid_and_area_then_writes_compatibility_c
 
     let lon_i = vec![f64::NAN, 0.5, 1.5, 2.5];
     let lat_i = vec![f64::NAN, 1.5, 0.5];
-    let lon_vertex = vec![f64::NAN, 0.0, 2.0, 3.0];
-    let lat_vertex = vec![f64::NAN, 2.0, 0.0];
+    let lon_vertex = vec![f64::NAN, 0.0, 1.0, 2.0, 3.0];
+    let lat_vertex = vec![f64::NAN, 2.0, 1.0, 0.0];
     let mut refine_grid = vec![vec![0; lat_i.len()]; lon_i.len()];
     refine_grid[1][1] = 1;
     refine_grid[1][2] = 1;

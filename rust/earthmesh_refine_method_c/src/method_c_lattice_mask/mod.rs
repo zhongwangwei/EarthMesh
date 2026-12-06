@@ -65,7 +65,7 @@ impl MethodCMesh {
         }
         while let Some(im) = queue.pop_front() {
             let neighbors = m_neighbors[im];
-            for j in 0..neighbors.npoly.min(6) {
+            for j in 0..neighbors.npoly.min(neighbors.iu.len()) {
                 let Ok(next) = self.other_m_endpoint(neighbors.iu[j], im) else {
                     continue;
                 };

@@ -3871,3 +3871,73 @@ fn an_explicit_regional_mother_is_checked_against_the_route_and_level_budget() {
     six.expert.regional_mother_levels = Some(6);
     assert!(six.validate().is_err());
 }
+
+#[test]
+fn disabled_refinement_does_not_leak_threshold_or_specified_settings_into_regional_mother() {
+    let mut cfg = regional_at(200);
+    cfg.refinement.enabled = false;
+    cfg.refinement.max_passes = 0;
+    cfg.refinement.threshold_enabled = true;
+    cfg.refinement.specified_bbox = Some(SpecifiedBboxRefinement {
+        w: 112.5,
+        e: 114.0,
+        s: 22.0,
+        n: 23.0,
+    });
+    let lowered = cfg
+        .try_lower()
+        .expect("disabled refinement with leftover config lowers");
+    assert!(lowered.mkgrd.regional_mother_levels > 0);
+    assert!(!lowered.refine.refine_cal);
+    assert!(!lowered.refine.refine_spc);
+    let nml = lowered.to_namelist();
+    assert!(!nml.contains("refine_cal = .true."));
+    assert!(!nml.contains("refine_spc = .true."));
+}
+
+#[test]
+fn validates_adaptive_fields_and_rejects_multiline_metadata_name() {
+    let mut bad_name = regional_at(200);
+    bad_name.metadata.name = "bad\nNL%x = 1".to_string();
+    assert!(bad_name.validate().unwrap_err().contains("line breaks"));
+
+    for bad_base_m in [0.0, -10.0, f64::NAN] {
+        let mut cfg = regional_at(200);
+        cfg.refinement.adaptive = Some(crate::AdaptiveRefinementRecipe {
+            enabled: true,
+            max_level: 1,
+            base_m: Some(bad_base_m),
+            coastline: false,
+        });
+        assert!(cfg.validate().unwrap_err().contains("adaptive.base_m"));
+    }
+
+    let mut bad_level = regional_at(200);
+    bad_level.refinement.adaptive = Some(crate::AdaptiveRefinementRecipe {
+        enabled: true,
+        max_level: METHOD_C_MAX_AUTO_REFINE_LEVEL + 1,
+        base_m: Some(1000.0),
+        coastline: false,
+    });
+    assert!(bad_level
+        .validate()
+        .unwrap_err()
+        .contains("adaptive.max_level"));
+}
+
+#[test]
+fn single_sided_expert_spring_override_clears_opposing_type_and_paths_reject_newlines() {
+    let mut global = sample();
+    global.domain = DomainConfig::Global;
+    global.expert.spring_regional_type = Some(1);
+    global.expert.spring_global_type = None;
+    let lowered = global
+        .try_lower()
+        .expect("single-sided regional spring override lowers");
+    assert_eq!(lowered.refine.spring_regional_type, 1);
+    assert_eq!(lowered.refine.spring_global_type, 0);
+
+    let mut bad_layer = sample();
+    bad_layer.data_layers[0].path = "/tmp/a.nc\n&bad".to_string();
+    assert!(bad_layer.validate().unwrap_err().contains("line breaks"));
+}

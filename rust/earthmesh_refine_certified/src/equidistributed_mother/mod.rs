@@ -459,7 +459,7 @@ pub fn equidistributed_certified_mother(
         let cells = 10usize
             .saturating_mul(subdivision)
             .saturating_mul(subdivision)
-            + 2;
+            .saturating_add(2);
         if cells > max_cells {
             rejected.push(format!("n={subdivision}: {cells} cells exceed the budget"));
             break;

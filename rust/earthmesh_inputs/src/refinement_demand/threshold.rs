@@ -135,6 +135,15 @@ fn stddev_row_periodic(
     }
     let scan_lo = lon_from as isize - radius_cells as isize;
     let scan_hi = lon_to as isize + radius_cells as isize;
+    let anchor = (scan_lo..=scan_hi)
+        .find_map(|logical_lon| {
+            (lat_lo..=lat_hi).find_map(|lat| {
+                lookup
+                    .value_at_global(logical_lon, lat)
+                    .filter(|value| value.is_finite())
+            })
+        })
+        .unwrap_or(0.0);
     let scan_width = (scan_hi - scan_lo + 1) as usize;
     let mut column_count = vec![0usize; scan_width];
     let mut column_sum = vec![0.0f64; scan_width];
@@ -148,9 +157,10 @@ fn stddev_row_periodic(
             if !value.is_finite() {
                 continue;
             }
+            let shifted = value - anchor;
             column_count[slot] += 1;
-            column_sum[slot] += value;
-            column_squares[slot] += value * value;
+            column_sum[slot] += shifted;
+            column_squares[slot] += shifted * shifted;
         }
     }
 
@@ -222,6 +232,17 @@ impl ThresholdIntegralImage {
             .get(1)
             .map(|column| column.len().saturating_sub(1))
             .unwrap_or(0);
+        let anchor = (1..=width)
+            .find_map(|x| {
+                (1..=height).find_map(|y| {
+                    values
+                        .get(x)
+                        .and_then(|column| column.get(y))
+                        .copied()
+                        .filter(|value| value.is_finite())
+                })
+            })
+            .unwrap_or(0.0);
         let stride = height + 1;
         let len = (width + 1).saturating_mul(stride);
         let mut image = Self {
@@ -235,17 +256,18 @@ impl ThresholdIntegralImage {
             for y in 1..=height {
                 let value = values.get(x).and_then(|column| column.get(y)).copied();
                 let finite = value.filter(|value| value.is_finite());
+                let shifted = finite.map_or(0.0, |v| v - anchor);
                 let index = x * stride + y;
                 let left = index - stride;
                 let below = index - 1;
                 let diagonal = left - 1;
                 image.count[index] = image.count[left] + image.count[below] - image.count[diagonal]
                     + u64::from(finite.is_some());
-                image.sum[index] = image.sum[left] + image.sum[below] - image.sum[diagonal]
-                    + finite.unwrap_or(0.0);
+                image.sum[index] =
+                    image.sum[left] + image.sum[below] - image.sum[diagonal] + shifted;
                 image.sum_squares[index] = image.sum_squares[left] + image.sum_squares[below]
                     - image.sum_squares[diagonal]
-                    + finite.map_or(0.0, |value| value * value);
+                    + finite.map_or(0.0, |_| shifted * shifted);
             }
         }
         image
@@ -285,8 +307,8 @@ fn stddev_window_reference(
     y2: usize,
 ) -> Option<f64> {
     let mut count = 0usize;
-    let mut sum = 0.0;
-    let mut sum_squares = 0.0;
+    let mut mean = 0.0;
+    let mut m2 = 0.0;
     for x in x1..=x2 {
         for y in y1..=y2 {
             let Some(value) = values
@@ -298,14 +320,12 @@ fn stddev_window_reference(
                 continue;
             };
             count += 1;
-            sum += value;
-            sum_squares += value * value;
+            let delta = value - mean;
+            mean += delta / count as f64;
+            m2 += delta * (value - mean);
         }
     }
-    (count >= 2).then(|| {
-        let mean = sum / count as f64;
-        (sum_squares / count as f64 - mean * mean).max(0.0).sqrt()
-    })
+    (count >= 2).then(|| (m2 / count as f64).max(0.0).sqrt())
 }
 
 /// Which side of the threshold asks for refinement.
@@ -497,10 +517,33 @@ mod tests {
                             (sum_squares / count as f64 - mean * mean).max(0.0).sqrt()
                         });
                         let expected = stddev_window_reference(&values, x1, x2, y1, y2);
-                        assert_eq!(actual, expected, "window {x1}..={x2}, {y1}..={y2}");
+                        match (actual, expected) {
+                            (Some(a), Some(b)) => assert!(
+                                (a - b).abs() <= 1.0e-12,
+                                "window {x1}..={x2}, {y1}..={y2}: {a} vs {b}"
+                            ),
+                            _ => assert_eq!(actual, expected, "window {x1}..={x2}, {y1}..={y2}"),
+                        }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn integral_and_reference_stddev_avoid_catastrophic_cancellation_on_offset_data() {
+        let mut values = vec![vec![0.0; 3]; 3];
+        for (x, column) in values.iter_mut().enumerate().skip(1) {
+            for (y, cell) in column.iter_mut().enumerate().skip(1) {
+                *cell = 1.0e8 + if (x + y).is_multiple_of(2) { 0.5 } else { -0.5 };
+            }
+        }
+        let integral = ThresholdIntegralImage::new(&values);
+        let (count, sum, sum_squares) = integral.window(1, 2, 1, 2);
+        let mean = sum / count as f64;
+        let integral_std = (sum_squares / count as f64 - mean * mean).max(0.0).sqrt();
+        let ref_std = stddev_window_reference(&values, 1, 2, 1, 2).unwrap();
+        assert!((integral_std - 0.5).abs() < 1.0e-9, "{integral_std}");
+        assert!((ref_std - 0.5).abs() < 1.0e-9, "{ref_std}");
     }
 }

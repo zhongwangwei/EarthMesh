@@ -305,6 +305,13 @@ impl RefinementRegion {
                         radius,
                         2_000_000.0 * 1.2,
                     )
+                    || (points.len() >= 2
+                        && method_c_open_corridor_contains_cartesian(
+                            point,
+                            &[*points.last().unwrap(), points[0]],
+                            radius,
+                            2_000_000.0 * 1.2,
+                        ))
             }
         }
     }
@@ -663,5 +670,22 @@ mod tests {
             }
         }
         assert!(!index.contains_lonlat_great_circle(LonLatDegrees::new(f64::NAN, 0.0), 1));
+    }
+
+    #[test]
+    fn polygon_close_to_cartesian_includes_closing_edge() {
+        let polygon = RefinementRegion::Polygon {
+            points: vec![
+                LonLatDegrees::new(0.0, 0.0),
+                LonLatDegrees::new(60.0, 0.0),
+                LonLatDegrees::new(60.0, 60.0),
+                LonLatDegrees::new(0.0, 60.0),
+            ],
+            level: 1,
+        };
+        // Outside west of the closing edge (0,60)->(0,0), within 10 deg (~1111 km < 2400 km)
+        // and far (>30 deg) from the other three edges.
+        let near_closing = lonlat_degrees_to_unit_xyz(LonLatDegrees::new(-10.0, 30.0));
+        assert!(polygon.close_to_cartesian(near_closing, 6_371_220.0));
     }
 }

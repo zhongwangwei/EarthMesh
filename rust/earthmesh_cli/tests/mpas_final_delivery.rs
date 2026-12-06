@@ -360,6 +360,33 @@ fn final_mpas_delivery_uses_native_context_density_for_all_layouts_and_full_form
                     scalar_attr_f64(&mesh_out, "sphere_radius"),
                     MPAS_OCEAN_SPHERE_RADIUS_METERS,
                 );
+                let grid_spacing = read_f64(&mesh_out, "gridSpacing");
+                let dc_edge = read_f64(&mesh_out, "dcEdge");
+                let edges_on_cell = read_i32(&mesh_out, "edgesOnCell");
+                let n_edges_on_cell = read_i32(&mesh_out, "nEdgesOnCell");
+                let max_edges = edges_on_cell.len() / n_edges_on_cell.len();
+                assert_eq!(grid_spacing.len(), n_edges_on_cell.len());
+                for (cell, &count) in n_edges_on_cell.iter().enumerate() {
+                    let count = count as usize;
+                    let start = cell * max_edges;
+                    let expected_spacing = edges_on_cell[start..start + count]
+                        .iter()
+                        .map(|&edge_id| dc_edge[(edge_id - 1) as usize])
+                        .sum::<f64>()
+                        / count as f64;
+                    let rel_err =
+                        (grid_spacing[cell] - expected_spacing).abs() / expected_spacing.abs();
+                    assert!(
+                        rel_err < 1.0e-14,
+                        "gridSpacing[{cell}]={} vs expected_spacing={expected_spacing} (rel_err={rel_err})",
+                        grid_spacing[cell]
+                    );
+                    assert!(
+                        grid_spacing[cell] > 1000.0,
+                        "MPAS-Ocean gridSpacing must be in meters, got {}",
+                        grid_spacing[cell]
+                    );
+                }
             } else {
                 assert_close(scalar_attr_f64(&mesh_out, "sphere_radius"), 1.0);
             }

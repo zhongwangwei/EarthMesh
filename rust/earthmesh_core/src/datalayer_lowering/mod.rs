@@ -166,6 +166,12 @@ pub fn lower_datalayers_namelist(
     let mut threshold_fields = HashSet::new();
     for layer in &dl.layers {
         if layer.enabled {
+            if layer.path.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+                return Err(format!(
+                    "enabled data layer '{}' path must not contain newline or NUL characters",
+                    layer.id
+                ));
+            }
             if let DataLayerRole::ThresholdField(field) = layer.role {
                 if !threshold_fields.insert(field.file_stem()) {
                     return Err(format!(

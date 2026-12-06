@@ -212,9 +212,9 @@ impl MethodCMesh {
                 }
                 if old.mrlw != parent_mrlw {
                     let center = normalized_face_center(
-                        m_points[old.im[0]],
-                        m_points[old.im[1]],
-                        m_points[old.im[2]],
+                        self.m_points[old.im[0]],
+                        self.m_points[old.im[1]],
+                        self.m_points[old.im[2]],
                         radius,
                     )?;
                     let ll = xyz_to_lonlat_degrees(center);

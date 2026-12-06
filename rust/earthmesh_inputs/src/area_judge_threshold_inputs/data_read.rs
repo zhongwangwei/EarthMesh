@@ -92,7 +92,8 @@ pub(super) fn data_read_onelayer_values_one_based(
             ),
         ));
     }
-    let lon_len = dimensions[usize::from(lat_lon)].len();
+    let lon_position = usize::from(lat_lon);
+    let lon_len = dimensions[lon_position].len();
     let lat_position = usize::from(!lat_lon);
     let lat_len = dimensions[lat_position].len();
     if bounds.maxlon_source > lon_len || bounds.minlat_source > lat_len {
@@ -109,6 +110,8 @@ pub(super) fn data_read_onelayer_values_one_based(
     }
     let latitude_order =
         threshold_latitude_order(&file, &dimensions[lat_position].name(), lat_len)?;
+    let longitudes =
+        threshold_longitude_coordinates(&file, &dimensions[lon_position].name(), lon_len)?;
     let start_lat = match latitude_order {
         LatitudeOrder::NorthToSouth => bounds.maxlat_source.checked_sub(1).ok_or_else(|| {
             io::Error::new(
@@ -118,43 +121,107 @@ pub(super) fn data_read_onelayer_values_one_based(
         })?,
         LatitudeOrder::SouthToNorth => lat_len - bounds.minlat_source,
     };
-    let values = if lat_lon {
-        variable
-            .get_values::<f64, _>((
-                start_lat..start_lat + nlats_select,
-                start_lon..start_lon + nlons_select,
-            ))
-            .map_err(netcdf_to_io_error)?
-    } else {
-        variable
-            .get_values::<f64, _>((
-                start_lon..start_lon + nlons_select,
-                start_lat..start_lat + nlats_select,
-            ))
-            .map_err(netcdf_to_io_error)?
-    };
-    let expected = nlons_select
-        .checked_mul(nlats_select)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "threshold window overflows"))?;
-    require_len(var_name, values.len(), expected)?;
-    reject_invalid_threshold_values(&variable, var_name, &values)?;
+    let packing = NetcdfPacking::from_variable(&variable)?;
+    let file_lon_indices: Vec<usize> = (start_lon..start_lon + nlons_select)
+        .map(|canon_lon| canonical_to_file_lon_index(canon_lon, lon_len, longitudes.as_deref()))
+        .collect();
 
     let mut selected = vec![vec![0.0; nlats_select + 1]; nlons_select + 1];
-    for lon_offset in 0..nlons_select {
-        for lat_offset in 0..nlats_select {
-            let file_lat_offset = match latitude_order {
-                LatitudeOrder::NorthToSouth => lat_offset,
-                LatitudeOrder::SouthToNorth => nlats_select - 1 - lat_offset,
-            };
-            let index = if lat_lon {
-                file_lat_offset * nlons_select + lon_offset
-            } else {
-                lon_offset * nlats_select + file_lat_offset
-            };
-            selected[lon_offset + 1][lat_offset + 1] = values[index];
+    for (out_lon_offset, run_start, run_len) in contiguous_index_runs(&file_lon_indices) {
+        let values = if lat_lon {
+            variable
+                .get_values::<f64, _>((
+                    start_lat..start_lat + nlats_select,
+                    run_start..run_start + run_len,
+                ))
+                .map_err(netcdf_to_io_error)?
+        } else {
+            variable
+                .get_values::<f64, _>((
+                    run_start..run_start + run_len,
+                    start_lat..start_lat + nlats_select,
+                ))
+                .map_err(netcdf_to_io_error)?
+        };
+        let expected = run_len.checked_mul(nlats_select).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "threshold window overflows")
+        })?;
+        require_len(var_name, values.len(), expected)?;
+        reject_invalid_threshold_values(&variable, var_name, &values)?;
+        for local_lon in 0..run_len {
+            for lat_offset in 0..nlats_select {
+                let file_lat_offset = match latitude_order {
+                    LatitudeOrder::NorthToSouth => lat_offset,
+                    LatitudeOrder::SouthToNorth => nlats_select - 1 - lat_offset,
+                };
+                let index = if lat_lon {
+                    file_lat_offset * run_len + local_lon
+                } else {
+                    local_lon * nlats_select + file_lat_offset
+                };
+                selected[out_lon_offset + local_lon + 1][lat_offset + 1] =
+                    packing.unpack(values[index]);
+            }
         }
     }
     Ok(selected)
+}
+
+pub(crate) fn file_longitude_index_for_degrees(lon_degrees: f64, coordinates: &[f64]) -> usize {
+    let wrapped = (lon_degrees + 180.0).rem_euclid(360.0) - 180.0;
+    let ascending = coordinates.len() <= 1 || coordinates[0] < coordinates[coordinates.len() - 1];
+    let mut best = (f64::INFINITY, 0usize);
+    for shifted in [wrapped - 360.0, wrapped, wrapped + 360.0] {
+        let insertion = if ascending {
+            coordinates.partition_point(|coordinate| *coordinate < shifted)
+        } else {
+            coordinates.partition_point(|coordinate| *coordinate > shifted)
+        };
+        for index in [
+            insertion.saturating_sub(1),
+            insertion.min(coordinates.len() - 1),
+        ] {
+            let distance = (coordinates[index] - shifted).abs();
+            if distance < best.0 {
+                best = (distance, index);
+            }
+        }
+    }
+    best.1
+}
+
+pub(crate) fn canonical_to_file_lon_index(
+    canon_lon_index: usize,
+    lon_len: usize,
+    coordinates: Option<&[f64]>,
+) -> usize {
+    let Some(coordinates) = coordinates else {
+        return canon_lon_index;
+    };
+    let canon_lon = -180.0 + (canon_lon_index as f64 + 0.5) * 360.0 / lon_len as f64;
+    file_longitude_index_for_degrees(canon_lon, coordinates)
+}
+
+/// Group an output-ordered sequence of file axis indices into contiguous
+/// `(output_offset, file_start, run_len)` hyperslab slices.
+pub(crate) fn contiguous_index_runs(indices: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let Some(&first) = indices.first() else {
+        return runs;
+    };
+    let (mut out_start, mut file_start, mut prev) = (0usize, first, first);
+    for (idx, &file_index) in indices.iter().enumerate().skip(1) {
+        if file_index == prev + 1 {
+            prev = file_index;
+        } else {
+            runs.push((out_start, file_start, prev - file_start + 1));
+            out_start = idx;
+            file_start = file_index;
+            prev = file_index;
+        }
+    }
+    runs.push((out_start, file_start, prev - file_start + 1));
+    runs
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +331,81 @@ pub fn threshold_longitude_coordinates(
         ));
     }
     Ok(Some(values))
+}
+
+/// CF `scale_factor` / `add_offset` packing attributes on a NetCDF variable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetcdfPacking {
+    pub scale_factor: f64,
+    pub add_offset: f64,
+    pub packed: bool,
+}
+
+impl NetcdfPacking {
+    pub fn from_variable(variable: &netcdf::Variable<'_>) -> io::Result<Self> {
+        let scale_values = numeric_attribute_values(variable, "scale_factor")?;
+        let offset_values = numeric_attribute_values(variable, "add_offset")?;
+        let scale_factor = match scale_values.as_slice() {
+            [] => None,
+            [value] if value.is_finite() => Some(*value),
+            [value] => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "variable {} has non-finite scale_factor {value}",
+                        variable.name()
+                    ),
+                ))
+            }
+            many => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "variable {} scale_factor must be scalar, got {} values",
+                        variable.name(),
+                        many.len()
+                    ),
+                ))
+            }
+        };
+        let add_offset = match offset_values.as_slice() {
+            [] => None,
+            [value] if value.is_finite() => Some(*value),
+            [value] => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "variable {} has non-finite add_offset {value}",
+                        variable.name()
+                    ),
+                ))
+            }
+            many => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "variable {} add_offset must be scalar, got {} values",
+                        variable.name(),
+                        many.len()
+                    ),
+                ))
+            }
+        };
+        Ok(Self {
+            scale_factor: scale_factor.unwrap_or(1.0),
+            add_offset: add_offset.unwrap_or(0.0),
+            packed: scale_factor.is_some() || add_offset.is_some(),
+        })
+    }
+
+    #[inline]
+    pub fn unpack(self, raw: f64) -> f64 {
+        if self.packed {
+            raw * self.scale_factor + self.add_offset
+        } else {
+            raw
+        }
+    }
 }
 
 pub fn numeric_missing_values(variable: &netcdf::Variable<'_>) -> io::Result<Vec<f64>> {
@@ -398,6 +540,7 @@ fn is_axis_dim(name: &str, aliases: &[&str], short_axis: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_lat_dim, is_lon_dim};
+    use earthmesh_mesh::AreaJudgeSourceBounds;
 
     #[test]
     fn threshold_data_axis_names_are_exact_or_tokenized() {
@@ -418,5 +561,58 @@ mod tests {
         assert!(!is_lon_dim("x_index"));
         assert!(!is_lat_dim("quality"));
         assert!(!is_lat_dim("y_index"));
+    }
+
+    #[test]
+    fn data_read_onelayer_maps_zero_to_360_longitudes_to_canonical_order() {
+        let path = std::env::temp_dir().join(format!(
+            "earthmesh_data_read_0_360_{}.nc",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // 4 lon columns in 0..360 centers: [45, 135, 225 (-135), 315 (-45)]
+        // 2 lat rows descending: [45, -45]
+        {
+            let mut file = crate::create_netcdf(&path).unwrap();
+            file.add_dimension("lon", 4).unwrap();
+            file.add_dimension("lat", 2).unwrap();
+            file.add_variable::<f64>("lon", &["lon"])
+                .unwrap()
+                .put_values(&[45.0_f64, 135.0, 225.0, 315.0], ..)
+                .unwrap();
+            file.add_variable::<f64>("lat", &["lat"])
+                .unwrap()
+                .put_values(&[45.0_f64, -45.0], ..)
+                .unwrap();
+            // Store column values as [lon_deg_label]: row 0 (lat=45): [45, 135, 225, 315]
+            // row 1 (lat=-45): [1045, 1135, 1225, 1315]
+            file.add_variable::<f64>("lai", &["lat", "lon"])
+                .unwrap()
+                .put_values(
+                    &[
+                        45.0_f64, 135.0, 225.0, 315.0, 1045.0, 1135.0, 1225.0, 1315.0,
+                    ],
+                    (.., ..),
+                )
+                .unwrap();
+        }
+
+        // Canonical cols 2..=3 correspond to -45° (= 315°) and +45° (= 45°), crossing the 0°/360° seam.
+        let got = super::data_read_onelayer_values_one_based(
+            &path,
+            "lai",
+            AreaJudgeSourceBounds {
+                minlon_source: 2,
+                maxlon_source: 3,
+                maxlat_source: 1,
+                minlat_source: 2,
+            },
+        )
+        .expect("0..360 seam-crossing read");
+        assert_eq!(got[1][1], 315.0);
+        assert_eq!(got[1][2], 1315.0);
+        assert_eq!(got[2][1], 45.0);
+        assert_eq!(got[2][2], 1045.0);
+        let _ = std::fs::remove_file(path);
     }
 }

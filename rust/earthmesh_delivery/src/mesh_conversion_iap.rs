@@ -1,6 +1,8 @@
 use std::io;
 
-use earthmesh_mesh::LonLatDegrees;
+use earthmesh_mesh::{
+    lonlat_degrees_to_unit_xyz, spherical_polygon_signed_area_unit, LonLatDegrees,
+};
 
 use crate::usize_to_i32;
 
@@ -114,21 +116,25 @@ fn sort_iap_incident_triangles(
         ordered.push(ref_triangle);
     }
 
-    let area = robust_spherical_area_degrees(
-        &ordered
-            .iter()
-            .map(|&triangle_id| {
-                m_points_canonical.get(triangle_id).copied().ok_or_else(|| {
+    let polygon_xyz = ordered
+        .iter()
+        .map(|&triangle_id| {
+            m_points_canonical
+                .get(triangle_id)
+                .copied()
+                .map(lonlat_degrees_to_unit_xyz)
+                .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "IAP-Ocean sorted triangle id missing M point",
                     )
                 })
-            })
-            .collect::<io::Result<Vec<_>>>()?,
-    );
-    if area < 0.0 {
-        ordered.reverse();
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if let Some(area) = spherical_polygon_signed_area_unit(&polygon_xyz) {
+        if area < 0.0 {
+            ordered.reverse();
+        }
     }
     Ok(ordered)
 }
@@ -141,23 +147,66 @@ fn iap_triangles_are_neighbors(a: [usize; 3], b: [usize; 3]) -> bool {
     shared >= 2
 }
 
-fn robust_spherical_area_degrees(points: &[LonLatDegrees]) -> f64 {
-    if points.is_empty() {
-        return 0.0;
-    }
-    let mut area = 0.0;
-    for idx in 0..points.len() {
-        let next = (idx + 1) % points.len();
-        let mut delta_lon = (points[next].lon_degrees - points[idx].lon_degrees).to_radians();
-        if delta_lon > std::f64::consts::PI {
-            delta_lon -= 2.0 * std::f64::consts::PI;
-        } else if delta_lon < -std::f64::consts::PI {
-            delta_lon += 2.0 * std::f64::consts::PI;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_iap_w_to_m_keeps_uniform_ccw_winding_at_midlatitude_and_north_pole() {
+        // 5 triangles meeting around vertex 1 at the North Pole (indices 2..=6 in canonical space),
+        // ordered so the ring starts clockwise and must be reversed to CCW.
+        let canonical_vertices = 6;
+        let m_to_w_canonical = vec![
+            [1, 1, 1],
+            [1, 1, 1],
+            [1, 2, 3],
+            [1, 3, 4],
+            [1, 4, 5],
+            [1, 5, 6],
+            [1, 6, 2],
+        ];
+        // North-pole pentagon corners walking CW (lon decreasing: 0 -> -72 -> -144 -> 144 -> 72)
+        let mut m_points_canonical = vec![LonLatDegrees::new(0.0, 0.0); 7];
+        for (slot, lon) in [0.0, -72.0, -144.0, 144.0, 72.0].into_iter().enumerate() {
+            m_points_canonical[2 + slot] = LonLatDegrees::new(lon, 85.0);
         }
-        area += delta_lon
-            * (2.0
-                + points[idx].lat_degrees.to_radians().sin()
-                + points[next].lat_degrees.to_radians().sin());
+
+        let (w_to_m, n_w_to_m) =
+            derive_iap_w_to_m_one_based(canonical_vertices, &m_to_w_canonical, &m_points_canonical)
+                .expect("derive IAP North Pole ring");
+        assert_eq!(n_w_to_m[0], 5);
+        let ring = &w_to_m[0][..5];
+        let ring_xyz = ring
+            .iter()
+            .map(|&id| lonlat_degrees_to_unit_xyz(m_points_canonical[id as usize]))
+            .collect::<Vec<_>>();
+        let signed = spherical_polygon_signed_area_unit(&ring_xyz).unwrap();
+        assert!(
+            signed > 0.0,
+            "North Pole IAP-Ocean ring must be CCW (positive signed area), got {signed} for {ring:?}"
+        );
+
+        // Mid-latitude pentagon with same CW input order must also end CCW.
+        let mut mid_points = vec![LonLatDegrees::new(0.0, 0.0); 7];
+        for (slot, deg) in [0.0_f64, -72.0, -144.0, 144.0, 72.0]
+            .into_iter()
+            .enumerate()
+        {
+            let rad = deg.to_radians();
+            mid_points[2 + slot] =
+                LonLatDegrees::new(10.0 + 2.0 * rad.cos(), 20.0 + 2.0 * rad.sin());
+        }
+        let (mid_w_to_m, _) =
+            derive_iap_w_to_m_one_based(canonical_vertices, &m_to_w_canonical, &mid_points)
+                .expect("derive IAP mid-latitude ring");
+        let mid_xyz = mid_w_to_m[0][..5]
+            .iter()
+            .map(|&id| lonlat_degrees_to_unit_xyz(mid_points[id as usize]))
+            .collect::<Vec<_>>();
+        let mid_signed = spherical_polygon_signed_area_unit(&mid_xyz).unwrap();
+        assert!(
+            mid_signed > 0.0,
+            "mid-latitude IAP-Ocean ring must be CCW, got {mid_signed}"
+        );
     }
-    area / 2.0
 }

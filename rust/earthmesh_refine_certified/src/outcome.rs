@@ -213,18 +213,13 @@ impl FinalCertificationEvidence {
         remap: crate::remap::RemapCertificate,
         target_fingerprint: u64,
     ) -> Result<Self, String> {
-        if remap.negative_weights() + remap.bad_row_sums() + remap.bad_lineage_rows() != 0
-            || remap.global_area_closure_error() > remap.closure_tolerance()
-        {
+        if !remap.is_certified() {
             return Err("remap certificate has residuals".into());
         }
         Ok(Self {
             physical_residuals: physical.residuals(),
             balance_residuals: balance.residuals(),
-            remap_closure_errors: usize::from(
-                remap.constant_closure_error() > remap.closure_tolerance()
-                    || remap.global_area_closure_error() > remap.closure_tolerance(),
-            ),
+            remap_closure_errors: usize::from(!remap.closure_ok()),
             remap_rows: remap.rows(),
             target_fingerprint,
         })

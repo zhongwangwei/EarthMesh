@@ -705,6 +705,7 @@ fn refine_from_shared_source(
                                 / (5.0 * method_c_nxp as f64)
                         }),
                         coastline: adaptive.coastline,
+                        max_level: adaptive.max_level.unwrap_or(max_level).clamp(1, 5),
                     })
                 })
                 .transpose()?;
@@ -738,7 +739,14 @@ fn refine_from_shared_source(
                         levelled.max_level,
                     )
                 }
-                _ => (None, max_level),
+                _ => (
+                    None,
+                    effective_non_hfield_max_level(
+                        &regions,
+                        max_level,
+                        adaptive.as_ref().map(|criteria| criteria.max_level),
+                    ),
+                ),
             };
             if backend == RefinementBackend::Stretch {
                 refine_with_stretch(mesh, &regions, &refine, max_level, adaptive, hfield)?
@@ -2169,6 +2177,23 @@ struct PointRadiusCriteria<'a> {
     inputs: Vec<crate::refinement_demand::plan::DemandPlanInputs<'a>>,
     base_cell_meters: f64,
     coastline: bool,
+    max_level: usize,
+}
+
+fn effective_non_hfield_max_level(
+    regions: &[earthmesh_mesh::RefinementRegion],
+    fallback_max_level: usize,
+    adaptive_max_level: Option<usize>,
+) -> usize {
+    match adaptive_max_level {
+        Some(cap) => regions
+            .iter()
+            .map(earthmesh_mesh::RefinementRegion::level)
+            .max()
+            .unwrap_or(0)
+            .max(cap),
+        None => fallback_max_level,
+    }
 }
 
 /// Red-green's per-face depth as per-row levels of the mesh it wrote: M rows
@@ -2441,7 +2466,7 @@ fn plan_fixed_topology_demand(
 ) -> io::Result<FixedTopologyDemand> {
     let mut planned_circles = Vec::new();
     if let Some(adaptive) = adaptive {
-        for level in 1..=max_level {
+        for level in 1..=adaptive.max_level.min(max_level) {
             let cell_meters = adaptive.base_cell_meters / 2f64.powi((level - 1) as i32);
             planned_circles.push(
                 crate::refinement_demand::nest::adaptive_demand_circles_for_level_windows_at_radius(
@@ -2494,8 +2519,9 @@ fn fixed_topology_adaptive_run(
     // Stopped because a level asked for nothing, as red-green records it: the
     // reconciliation reads "requested level not reached" otherwise.
     let mut stopped_on_empty_demand = planned_circles.is_empty() && named_regions.is_empty();
-    for (index, demand) in planned_circles.iter().enumerate() {
-        let level = index + 1;
+    for level in 1..=max_level {
+        let index = level - 1;
+        let demand = planned_circles.get(index);
         // The named regions asked at least this deep, as red-green records
         // them: the quality step reads every region of a pass at the pass's
         // level.
@@ -2504,7 +2530,9 @@ fn fixed_topology_adaptive_run(
             .filter(|region| region.level() >= level)
             .cloned()
             .collect::<Vec<_>>();
-        pass_regions.extend(demand.circles.iter().cloned());
+        if let Some(demand) = demand {
+            pass_regions.extend(demand.circles.iter().cloned());
+        }
         if !pass_regions.iter().any(|region| region.level() >= level) {
             stopped_on_empty_demand = true;
             break;
@@ -2517,7 +2545,7 @@ fn fixed_topology_adaptive_run(
                 .unwrap_or(0.0),
             circle_count: pass_regions.len(),
             regions: pass_regions,
-            demanded_cells: demand.demanded_cells,
+            demanded_cells: demand.map_or(0, |d| d.demanded_cells),
             faces_before: faces,
             faces_after: faces,
         });
@@ -2633,24 +2661,8 @@ fn refine_with_stretch(
     };
     drop(targets);
     let (focus, factor, focus_factor) = (plan.focus, plan.factor, plan.focus_factor);
-    if plan.unreachable > 0 || plan.capped {
-        eprintln!(
-            "earthmesh_cli: warning: stretch refinement cannot serve all of its demand from one \
-             focus: {} demanded vertex(es) lie too far from it to reach their level at any \
-             factor (farthest {:.1} deg; the reach is asin(2^-level) -- 30 deg for level 1, \
-             14.5 for level 2){}. The quality reconciliation reports them as coarser than \
-             target. refinement.backend IconNest serves scattered demand with one nest per region",
-            plan.unreachable,
-            plan.farthest_unreachable_deg,
-            if plan.capped {
-                format!(
-                    ", and the rest would need more than the cap of {:.1}",
-                    4.0 * focus_factor
-                )
-            } else {
-                String::new()
-            }
-        );
+    if let Some(warning) = stretch_unmet_demand_warning(&plan) {
+        eprintln!("{warning}");
     }
     let demanded = plan.demanded;
     earthmesh_refine_stretch::apply_stretch(&mut points, &plan);
@@ -2856,7 +2868,10 @@ fn refine_with_redgreen(
     };
     let mut planned_circles = Vec::new();
     if let Some(adaptive) = &adaptive {
-        for level in 1..=max_level {
+        let criteria_limit = mother_levels
+            .saturating_add(adaptive.max_level)
+            .min(max_level);
+        for level in 1..=criteria_limit {
             // The mother's own levels ask nothing of the criteria; theirs
             // start at the requested resolution, where the cell they judge is
             // the same size it would be without a mother.
@@ -4383,6 +4398,42 @@ fn adaptive_landtype_file(config: &EarthmeshConfig) -> Option<&std::path::Path> 
     (!path.is_empty() && path != "none").then(|| std::path::Path::new(path))
 }
 
+fn stretch_unmet_demand_warning(plan: &earthmesh_refine_stretch::StretchPlan) -> Option<String> {
+    if plan.unreachable == 0 && plan.jointly_unmet == 0 && !plan.capped {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if plan.unreachable > 0 {
+        parts.push(format!(
+            "{} demanded vertex(es) lie too far from it to reach their level at any factor \
+             (reach is asin(2^-level) -- 30 deg for level 1, 14.5 for level 2)",
+            plan.unreachable
+        ));
+    }
+    if plan.jointly_unmet > 0 {
+        parts.push(format!(
+            "{} individually reachable demanded vertex(es) exceed the upper Schmidt bound c_max \
+             at factor {:.2} due to conflicting demand locations",
+            plan.jointly_unmet, plan.factor
+        ));
+    }
+    if plan.unreachable > 0 || plan.jointly_unmet > 0 {
+        parts.push(format!("farthest {:.1} deg", plan.farthest_unreachable_deg));
+    }
+    if plan.capped {
+        parts.push(format!(
+            "the requested factor exceeded the cap of {:.1}",
+            4.0 * plan.focus_factor
+        ));
+    }
+    Some(format!(
+        "earthmesh_cli: warning: stretch refinement cannot serve all of its demand from one \
+         focus: {}. The quality reconciliation reports unmet points as coarser than target. \
+         refinement.backend IconNest serves scattered demand with one nest per region",
+        parts.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::atomic_output::publish_artifacts;
@@ -5696,5 +5747,82 @@ mod tests {
         );
         crate::validate_published_cell_degrees(&oriented, "tri").unwrap();
         assert!(crate::validate_published_cell_degrees(&oriented, "hex").is_err());
+    }
+
+    #[test]
+    fn adaptive_max_level_does_not_cap_deeper_named_regions() {
+        let named = vec![earthmesh_mesh::RefinementRegion::Circle {
+            center: earthmesh_mesh::LonLatDegrees::new(0.0, 0.0),
+            radius_meters: 1_500_000.0,
+            level: 3,
+        }];
+        assert_eq!(effective_non_hfield_max_level(&named, 3, Some(1)), 3);
+        assert_eq!(effective_non_hfield_max_level(&[], 4, Some(1)), 1);
+        assert_eq!(effective_non_hfield_max_level(&named, 3, None), 3);
+
+        let base = earthmesh_mesh::TriangularMesh::from_icosahedron(8, 0, 1.0, 0.25).unwrap();
+        let refine = RefineConfig {
+            is_transition: true,
+            ..Default::default()
+        };
+        let adaptive_circle = earthmesh_mesh::RefinementRegion::Circle {
+            center: earthmesh_mesh::LonLatDegrees::new(60.0, 0.0),
+            radius_meters: 1_500_000.0,
+            level: 1,
+        };
+        let planned = vec![earthmesh_refine::nest::LevelCircles {
+            demanded: true,
+            demanded_cells: 1,
+            radius_meters: 100_000.0,
+            circles: vec![adaptive_circle],
+            criterion_ids: vec!["0".to_string()],
+            evidence: Default::default(),
+        }];
+        let effective_max = effective_non_hfield_max_level(&named, 3, Some(1));
+        let levels =
+            earthmesh_refine_redgreen::refine_levels(&earthmesh_refine_redgreen::RedGreenRequest {
+                mesh: &base,
+                named_regions: &named,
+                refine: &refine,
+                max_level: effective_max,
+                mother_levels: 0,
+                criteria: Some(earthmesh_refine_redgreen::RedGreenCriteria {
+                    planned: &planned,
+                    base_cell_meters: 200_000.0,
+                }),
+                hfield: None,
+                base_cell_meters: 200_000.0,
+                preserve_locality: true,
+            })
+            .expect("deeper named region must run past adaptive max_level");
+        assert_eq!(levels.deepest_level, 3);
+    }
+
+    #[test]
+    fn stretch_warning_reports_jointly_unmet_demands_even_when_all_points_are_individually_reachable(
+    ) {
+        let plan = earthmesh_refine_stretch::StretchPlan {
+            focus: [1.0, 0.0, 0.0],
+            factor: 4.5,
+            focus_factor: 2.0,
+            demanded: 10,
+            unreachable: 0,
+            jointly_unmet: 3,
+            farthest_unreachable_deg: 24.0,
+            capped: false,
+        };
+        let warning = stretch_unmet_demand_warning(&plan)
+            .expect("jointly_unmet > 0 must emit stretch warning");
+        assert!(
+            warning.contains("3 individually reachable demanded vertex(es)"),
+            "{warning}"
+        );
+        assert!(warning.contains("24.0 deg"), "{warning}");
+
+        let clean = earthmesh_refine_stretch::StretchPlan {
+            jointly_unmet: 0,
+            ..plan
+        };
+        assert!(stretch_unmet_demand_warning(&clean).is_none());
     }
 }

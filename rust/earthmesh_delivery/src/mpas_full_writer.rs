@@ -265,7 +265,7 @@ fn write_mpas_mesh_netcdf_with_radius(
     )?;
     write_f64_1d(&mut file, "meshDensity", "nCells", &mesh.mesh_density[1..])?;
     if write_ocean_diagnostics {
-        write_mpas_ocean_quality_fields(&mut file, mesh)?;
+        write_mpas_ocean_quality_fields(&mut file, mesh, sphere_radius)?;
     }
     {
         let mut var = file
@@ -310,7 +310,11 @@ fn write_mpas_mesh_netcdf_with_radius(
     })
 }
 
-fn write_mpas_ocean_quality_fields(file: &mut netcdf::FileMut, mesh: &MpasMesh) -> io::Result<()> {
+fn write_mpas_ocean_quality_fields(
+    file: &mut netcdf::FileMut,
+    mesh: &MpasMesh,
+    sphere_radius: f64,
+) -> io::Result<()> {
     let mut cell_quality = Vec::with_capacity(mesh.edges_on_cell.len() - 1);
     let mut grid_spacing = Vec::with_capacity(mesh.edges_on_cell.len() - 1);
     for cell in 1..mesh.edges_on_cell.len() {
@@ -337,7 +341,7 @@ fn write_mpas_ocean_quality_fields(file: &mut netcdf::FileMut, mesh: &MpasMesh) 
         }
         cell_quality.push(if max_dv > 0.0 { min_dv / max_dv } else { 0.0 });
         grid_spacing.push(if count > 0 {
-            dc_sum / count as f64
+            (dc_sum / count as f64) * sphere_radius
         } else {
             0.0
         });

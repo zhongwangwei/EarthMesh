@@ -694,6 +694,7 @@ fn an_unbuildable_block_is_dropped_and_the_rest_of_the_pass_builds() {
             both,
             2,
             7,
+            true,
             crate::method_c_spawn_hfield::MethodCHfieldDemandCoverage::from_anchors(Vec::new()),
             &mut diagnostics,
         )
