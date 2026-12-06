@@ -1156,9 +1156,9 @@ impl SphericalCapIndex {
             };
             if (last_row - first_row) as usize >= upper - lower {
                 // More rows than occupied tiles in the band: walk the tiles.
-                for index in lower..upper {
-                    if wanted(self.tiles[index].2) {
-                        members(index);
+                for (offset, &tile) in self.tiles[lower..upper].iter().enumerate() {
+                    if wanted(tile.2) {
+                        members(lower + offset);
                     }
                 }
                 continue;

@@ -37,10 +37,13 @@ thread_local! {
 /// Whether the repairs must score every candidate on the whole mesh.
 pub(crate) fn whole_mesh_only() -> bool {
     #[cfg(test)]
-    if WHOLE_MESH_ONLY.with(std::cell::Cell::get) {
-        return true;
+    {
+        WHOLE_MESH_ONLY.with(std::cell::Cell::get)
     }
-    false
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// What a candidate does to the selection, as the repairs score it.
