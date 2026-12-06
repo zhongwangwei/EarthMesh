@@ -54,6 +54,7 @@ pub fn run_hydro_refinement_adapter(
         source_gridnum_perdegree,
         None,
         None,
+        false,
     )
 }
 
@@ -83,6 +84,7 @@ pub fn run_quality_refinement_adapter(
         source_gridnum_perdegree,
         None,
         Some(MIN_QUALITY_REPAIR_SPRING_ITERATIONS),
+        true,
     )
 }
 
@@ -112,6 +114,7 @@ pub(crate) fn run_hydro_refinement_adapter_with_gradation_cap(
         source_gridnum_perdegree,
         hfield_g_cap,
         None,
+        false,
     )
 }
 
@@ -127,6 +130,7 @@ fn run_refinement_adapter_with_controls(
     source_gridnum_perdegree: Option<usize>,
     hfield_g_cap: Option<f64>,
     min_spring_iterations: Option<i32>,
+    require_configured_method_c: bool,
 ) -> io::Result<HydroRefinementAdapterReport> {
     let source = fs::read_to_string(source_namelist.as_ref())?;
     let initial_gridfile = fs::canonicalize(initial_gridfile.as_ref())?;
@@ -162,7 +166,15 @@ fn run_refinement_adapter_with_controls(
     config.mode_file = initial_gridfile.display().to_string();
     config.mode_file_description = "EarthMesh".to_string();
     let configured_backend = config.refine_backend.trim().to_ascii_lowercase();
-    if !configured_backend.is_empty() && configured_backend != "method_c" {
+    let backend_conflict = !configured_backend.is_empty()
+        && configured_backend != "method_c"
+        && (require_configured_method_c
+            || config.refine
+            || matches!(
+                configured_backend.as_str(),
+                "stretch" | "icon_nest" | "certified"
+            ));
+    if backend_conflict {
         return Err(invalid(format!(
             "local quality/hydro refinement adapter requires method_c backend; refusing to switch configured backend '{configured_backend}'"
         )));
