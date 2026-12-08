@@ -20,7 +20,7 @@
    - **4-Phase schedule**:
      - *Phase 1*: Gauss-Seidel coordinate sweeps with batch-first certification and per-move fallback.
      - *Phase 2*: Warning-targeted `(1 -> 2 -> 3)`-ring L-BFGS (`Normal` then `Polish`) focusing movable neighbors around remaining warnings (including coarser neighbors adjacent to frozen core seams).
-     - *Phase 3*: Whole-transition coupled `Minimax` L-BFGS (with halving damping fallback) to compress tail extremes.
+     - *Phase 3*: Partitioned `Minimax` L-BFGS (`partition_movable_components` splits movable transition sites into 3-hop-decoupled connected components; single-component meshes run directly while multi-component meshes solve independent regions in parallel via `solve_dual_lbfgs_patch` + `rayon::par_iter()` with batch-first certification and per-component halving damping fallback) to compress tail extremes without cross-region coupling or rollback.
      - *Phase 4*: Targeted `(1 -> 2 -> 3)`-ring unfreeze around stubborn boundary seams to resolve remaining warnings while respecting primal angle bounds, dual-angle soft regularization, and adjacent-resolution-ratio walls.
 3. **Incremental Local Certification** (`scheduler.rs`):
    - Per-patch and batch checks validate only `changed_faces` and touching cells via `Certificate::verify_geometry_region_within`, `VoronoiRemapSource::remap_sites_to`, and `row_required_level`.
@@ -72,4 +72,16 @@ Run `codex-70a109a4880e4b7ea7036b0c98359773` with `EARTHMESH_CMRC_DUAL_REPAIR=1`
 | `global_atmos_n6` (856 coarse) | WARN (`4.169 / 0.4549`) | **PASS (`3.2215 / 0.3423`)** | `1.9748` (`0`) | `3.76 s` / `5.88 s` |
 | `global_land_n12` (8,469 global land) | WARN (`4.996 / 0.4910`) | Shape/topology **PASS (`3.4864 / 0.3499`)** (only inherent 3-level `cell_area_cv=1.5605` warn) | `1.9774` (`0`) | `5.12 s` / `26.51 s` |
 
-With `EARTHMESH_CMRC_DUAL_*` unset on `pearl_nxp96`, both `gridfile_NXP0096_hex_earthmesh_regional_parent.nc4` and `gridfile_NXP0096_hex_earthmesh.nc4` are SHA-256 identical to the unmodified `8dd7bb88` baseline.
+With `EARTHMESH_CMRC_DUAL_REPAIR=0` (`optout_off`) on `pearl_nxp96`, both `gridfile_NXP0096_hex_earthmesh_regional_parent.nc4` and `gridfile_NXP0096_hex_earthmesh.nc4` are SHA-256 identical to the unmodified `8dd7bb88` baseline.
+
+---
+
+## 4. Production Default-ON & Scale-Up Validation (`v15` on `7920ts`)
+
+Run `codex-8f0e21ae21d842c18d1367049fd0c419` (16 CPUs, 64 GB RAM) verified default-ON `Coupled` behavior with **zero** `EARTHMESH_CMRC_DUAL_*` environment variables set (`v15_default`), explicit `EARTHMESH_CMRC_DUAL_REPAIR=0` opt-out (`optout_off`), Phase 3 multi-component partitioning, and scale-up stress runs (all 9 runs reported `0` physical/balance/remap/Delaunay/Voronoi-invalid residuals):
+
+- **Default-ON & Certificate Audit**: All 8 `v15_default` runs recorded `"dual_repair": {"mode": "coupled", "topology_lookahead": true}`, and all 6 existing cases reproduced `v14` `aspect_ratio_max`, `cell_edge_length_cv_max`, and `max_adjacent_resolution_ratio` identically.
+- **Bit-exact Opt-out**: `pearl_nxp96 [optout_off]` recorded `"dual_repair": {"mode": "off", "topology_lookahead": false}` and matched both `8dd7bb88` baseline `.nc4` files byte-for-byte (`407db1f4...`, `41fdfb9b...`).
+- **Multi-component & Scale-Up Highlights**:
+  - `global_land_n24` (21,512 cells, global land): **PASS** (`aspect 5.1873->3.4423`, `cv 0.5090->0.3498`, `adj=1.9669`, `tw=0`), Phase 3 split into 5 independent components (`proposed=4, accepted=4`), repair `14.54 s` / wall `28.87 s`, peak RSS `418,816 KB`.
+  - `a3_n128_5ring` (235,906 cells, `NXP=128` MPAS): **PASS** (`aspect 5.1301->3.7358`, `cv 0.4950->0.3496`, `adj=1.8757`, `tw=0`), repair `19.39 s` / wall `112.04 s`, peak RSS `6,859,592 KB` (`6.54 GiB`); exported MPAS `mesh.nc4` (`707,712` edges) has zero non-positive `dcEdge`/`dvEdge`/`areaCell` and `(dv/dc)_min = 0.192909`.
