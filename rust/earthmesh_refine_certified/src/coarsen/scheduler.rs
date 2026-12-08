@@ -927,46 +927,87 @@ fn run_elastic_component_epochs_impl(
             }
         }
         let mut working_mesh = state.mesh().mesh.clone();
+        let pre_repair_positions = working_mesh.vertices().to_vec();
+        let n_verts = working_mesh.vertices().len();
+        let mut site_cell_id: Vec<Option<usize>> = vec![None; n_verts];
+        let mut site_delivered_level: Vec<Option<usize>> = vec![None; n_verts];
+        let mut site_certifies: Vec<bool> = vec![false; n_verts];
+        {
+            let source_slots = &state.mesh().source_vertex_slots;
+            let delivered = state.source_delivered_levels();
+            for (id, site) in working_mesh.active_vertex_slots().enumerate() {
+                site_cell_id[site] = Some(id);
+                site_delivered_level[site] = source_slots
+                    .get(site)
+                    .copied()
+                    .flatten()
+                    .and_then(|source| delivered.get(source).copied().flatten());
+                site_certifies[site] =
+                    region.is_none_or(|region| region.scope.certifies(state.mesh(), site));
+            }
+        }
+        let whole_cells = region.map_or_else(
+            || working_mesh.active_vertex_slots().count(),
+            |region| region.scope.whole_cells(),
+        );
         let adj_limit =
             super::dual_repair::max_adjacent_resolution_ratio(&working_mesh, &edge_sites)
                 .unwrap_or(1.0)
                 .max(1.990);
-        let mut last_certified_positions = working_mesh.vertices().to_vec();
-        let mut certify_whole = |candidate: &MeshState| -> Result<(), String> {
-            let adj_ratio =
-                super::dual_repair::max_adjacent_resolution_ratio(candidate, &edge_sites)
-                    .ok_or_else(|| "invalid Voronoi area during dual repair".to_string())?;
-            if adj_ratio > adj_limit {
-                return Err(format!(
-                    "adjacent resolution ratio {adj_ratio:.4} exceeds limit {adj_limit:.4}"
-                ));
+        let internal_cert = Certificate::internal_for(config.angle_contract);
+        let final_cert = Certificate::final_delivery_for(config.angle_contract);
+        let mut certify_local = |candidate: &MeshState,
+                                 changed_faces: &[usize]|
+         -> Result<(), String> {
+            if changed_faces.is_empty() {
+                return Ok(());
             }
-            state.sync_mesh_positions(candidate.vertices())?;
-            let result = certify_stage_geometry(
-                grid,
-                &state,
-                config.angle_contract,
-                region.map(|region| &region.scope),
-            )
-            .and_then(|()| {
-                certify_stage_cells(
-                    grid,
-                    &source_remap,
-                    source_levels,
-                    &state,
-                    config.max_adjacent_level_delta,
-                    region.map(|region| &region.scope),
-                )
-                .map(|_| ())
-            });
-            if result.is_ok() {
-                last_certified_positions.clear();
-                last_certified_positions.extend_from_slice(candidate.vertices());
-                Ok(())
-            } else {
-                let _ = state.sync_mesh_positions(&last_certified_positions);
-                result
+            let face_set: BTreeSet<usize> = changed_faces.iter().copied().collect();
+            internal_cert
+                .verify_geometry_region_within(candidate, &face_set, &edge_sites)
+                .map_err(|error| format!("internal geometry: {error:?}"))?;
+            final_cert
+                .verify_geometry_region_within(candidate, &face_set, &edge_sites)
+                .map_err(|error| format!("final geometry: {error:?}"))?;
+            let sites = candidate.sites_touching(&face_set);
+            let mut cells = Vec::new();
+            let mut ids = Vec::new();
+            for (site, seed_face) in sites {
+                if site_certifies.get(site).copied().unwrap_or(false) {
+                    if let Some(id) = site_cell_id.get(site).copied().flatten() {
+                        cells.push((site, seed_face));
+                        ids.push(id);
+                    }
+                }
             }
+            if !cells.is_empty() {
+                let remap = source_remap.remap_sites_to(candidate, &cells, ids, whole_cells)?;
+                let cert =
+                    remap.certify_spherical_overlap(source_levels.levels().len(), whole_cells);
+                if !cert.is_certified() {
+                    return Err(format!(
+                        "Voronoi overlap remap failed certification: negative={}, bad_rows={}, bad_lineage={}, constant_error={}, area_error={}, tolerance={}",
+                        cert.negative_weights(),
+                        cert.bad_row_sums(),
+                        cert.bad_lineage_rows(),
+                        cert.constant_closure_error(),
+                        cert.global_area_closure_error(),
+                        cert.closure_tolerance(),
+                    ));
+                }
+                for (row, &(site, _)) in remap.rows().iter().zip(&cells) {
+                    let (required, _) =
+                        crate::requirement::row_required_level(row, source_levels.levels())
+                            .map_err(|reason| reason.to_string())?;
+                    if site_delivered_level[site].is_none_or(|delivered| delivered < required) {
+                        return Err(format!(
+                            "site {site} delivered level {:?} < required {required}",
+                            site_delivered_level[site]
+                        ));
+                    }
+                }
+            }
+            Ok(())
         };
         let accepted = super::dual_repair::repair_dual_edges_whole_mesh(
             &mut working_mesh,
@@ -974,11 +1015,47 @@ fn run_elastic_component_epochs_impl(
             &fixed_sites,
             config.angle_contract,
             timing_enabled,
-            &mut certify_whole,
+            &mut certify_local,
         );
         if accepted > 0 {
-            if let Err(reason) = state.sync_mesh_positions(&last_certified_positions) {
+            if let Err(reason) = state.sync_mesh_positions(working_mesh.vertices()) {
                 return ElasticCmrcOutcome::InvalidInput { reason };
+            }
+            let adj_ok =
+                super::dual_repair::max_adjacent_resolution_ratio(&working_mesh, &edge_sites)
+                    .is_some_and(|adj_ratio| adj_ratio <= adj_limit);
+            let global_result = if adj_ok {
+                certify_stage_geometry(
+                    grid,
+                    &state,
+                    config.angle_contract,
+                    region.map(|region| &region.scope),
+                )
+                .and_then(|()| {
+                    certify_stage_cells(
+                        grid,
+                        &source_remap,
+                        source_levels,
+                        &state,
+                        config.max_adjacent_level_delta,
+                        region.map(|region| &region.scope),
+                    )
+                    .map(|_| ())
+                })
+            } else {
+                Err(format!(
+                    "adjacent resolution ratio exceeds limit {adj_limit:.4}"
+                ))
+            };
+            if let Err(reason) = global_result {
+                if timing_enabled {
+                    eprintln!(
+                        "earthmesh_cli: cmrc_detail phase=post_epoch_dual_repair_global_rejected reason={reason}"
+                    );
+                }
+                if let Err(sync_err) = state.sync_mesh_positions(&pre_repair_positions) {
+                    return ElasticCmrcOutcome::InvalidInput { reason: sync_err };
+                }
             }
         }
     }
