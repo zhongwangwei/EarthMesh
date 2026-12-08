@@ -1,6 +1,6 @@
 //! Deterministic coordinate-only repair of a closed transition topology.
 
-use super::dual_repair::{dual_edge_metrics, DualRepairScore};
+use super::dual_repair::{dual_edge_metrics, DualRepairMode, DualRepairOptions, DualRepairScore};
 use super::{
     build_stratified_annulus, build_stratified_annulus_from_face_bands,
     full_polygon::minor_arc_crossing_strength, relocation_step_window, FaceBandPlan,
@@ -1365,6 +1365,7 @@ pub struct GeometryScope {
 /// certified on those faces and every face round a movable vertex, and
 /// carries no whole-mesh certificate; without, on the whole mesh. Faces
 /// that reach a region's open edge are certified whole, as there.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn solve_elastic_patch_scoped(
     source: &HierarchyLeafMesh,
     patch: ElasticPatch,
@@ -1372,6 +1373,8 @@ pub(super) fn solve_elastic_patch_scoped(
     angle_contract: AngleContractId,
     scope: Option<&GeometryScope>,
     changed: Option<&BTreeSet<usize>>,
+    per_component_dual_repair: bool,
+    thresholds: &QualityThresholds,
 ) -> ElasticBlockOutcome<Option<GeometryCertificateReport>> {
     let faces = changed
         .map(|changed| {
@@ -1397,6 +1400,8 @@ pub(super) fn solve_elastic_patch_scoped(
         1.0,
         angle_contract,
         scope,
+        per_component_dual_repair,
+        thresholds,
         &|certificate, mesh| match &faces {
             None => verify_scoped(certificate, mesh, scope).map(Some),
             Some(faces) => certificate
@@ -1520,6 +1525,9 @@ fn solve_elastic_patch_impl(
     angle_contract: AngleContractId,
     scope: Option<&GeometryScope>,
 ) -> ElasticBlockOutcome {
+    let per_component_dual_repair =
+        DualRepairOptions::off().resolve_with_env().mode == DualRepairMode::PerComponentRatioOnly;
+    let thresholds = QualityThresholds::default();
     solve_elastic_patch_certifying(
         source,
         patch,
@@ -1529,6 +1537,8 @@ fn solve_elastic_patch_impl(
         trust_fraction,
         angle_contract,
         scope,
+        per_component_dual_repair,
+        &thresholds,
         &|certificate, mesh| verify_scoped(certificate, mesh, scope),
     )
 }
@@ -1547,6 +1557,8 @@ fn solve_elastic_patch_certifying<G>(
     trust_fraction: f64,
     angle_contract: AngleContractId,
     scope: Option<&GeometryScope>,
+    per_component_dual_repair: bool,
+    thresholds: &QualityThresholds,
     certify: &dyn Fn(&Certificate, &MeshState) -> Result<G, CertificateError>,
 ) -> ElasticBlockOutcome<G> {
     let profile = elastic_profile_enabled();
@@ -1570,15 +1582,14 @@ fn solve_elastic_patch_certifying<G>(
         return ElasticBlockOutcome::InvalidPatch { reason };
     }
     let input_positions = source.mesh.vertices().to_vec();
-    let improve_dual_edges = std::env::var("EARTHMESH_CMRC_DUAL_EDGE_REPAIR").as_deref() == Ok("1")
-        && std::env::var("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR").as_deref() != Ok("1");
     if let Ok(mut geometry) = certify(&certificate, &current.mesh) {
-        if improve_dual_edges {
+        if per_component_dual_repair {
             geometry = repair_dual_edges(
                 &mut current.mesh,
                 &patch,
                 angle_contract,
                 scope,
+                thresholds,
                 geometry,
                 &|mesh| certify(&certificate, mesh),
             );
@@ -1953,12 +1964,13 @@ fn solve_elastic_patch_certifying<G>(
             None
         };
         if let Some(mut geometry) = certified_geometry {
-            if improve_dual_edges {
+            if per_component_dual_repair {
                 geometry = repair_dual_edges(
                     &mut current.mesh,
                     &patch,
                     angle_contract,
                     scope,
+                    thresholds,
                     geometry,
                     &|mesh| certify(&certificate, mesh),
                 );
@@ -1995,14 +2007,14 @@ fn repair_dual_edges<G>(
     patch: &ElasticPatch,
     contract: AngleContractId,
     scope: Option<&GeometryScope>,
+    thresholds: &QualityThresholds,
     mut geometry: G,
     certify: &dyn Fn(&MeshState) -> Result<G, CertificateError>,
 ) -> G {
     let Ok(context) = EnergyContext::new_scoped(mesh, patch, contract, scope) else {
         return geometry;
     };
-    let joint = std::env::var("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR").as_deref() == Ok("1");
-    let thresholds = QualityThresholds::default();
+    let joint = false;
     let ratio_limit = thresholds.aspect_ratio_warn;
     let cv_limit = thresholds.cell_edge_cv_warn;
     let score = |mesh: &MeshState, seeds: &[(usize, usize)]| -> Option<DualRepairScore> {
@@ -5648,6 +5660,8 @@ mod tests {
             AngleContractId::DomainQuality38To82V1,
             Some(&scope),
             Some(&guard),
+            false,
+            &QualityThresholds::default(),
         );
         let ElasticBlockOutcome::Certified(trial) = outcome else {
             panic!("an open region must repair its interior: {outcome:?}");
@@ -5675,6 +5689,8 @@ mod tests {
                 AngleContractId::DomainQuality38To82V1,
                 Some(&incomplete_scope),
                 Some(&guard),
+                false,
+                &QualityThresholds::default(),
             ),
             ElasticBlockOutcome::InvalidPatch { .. }
         ));

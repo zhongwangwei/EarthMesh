@@ -12,6 +12,7 @@ use coordinate_types::{GridRegion, LonLatPoint, PreparedGridRegion};
 pub use earthmesh_geometry::coordinate_types;
 pub(crate) use mask_source_discovery::{source_extension, unsupported_mask_source};
 mod certified_options;
+pub use certified_options::quality_thresholds_from_namelist;
 use earthmesh_delivery::fs_support;
 use earthmesh_delivery::json_support;
 pub use earthmesh_delivery::unstructured_mesh_support;

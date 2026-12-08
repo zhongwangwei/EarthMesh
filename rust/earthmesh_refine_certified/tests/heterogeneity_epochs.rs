@@ -11,10 +11,11 @@
 
 use std::collections::BTreeSet;
 
+use earthmesh_quality::QualityThresholds;
 use earthmesh_refine_certified::{
     coarsen::{
-        run_region_component_epochs, ElasticCmrcConfig, ElasticCmrcOutcome, RegionEpochs,
-        RegionScope, SettledRegion,
+        run_region_component_epochs, DualRepairOptions, ElasticCmrcConfig, ElasticCmrcOutcome,
+        RegionEpochs, RegionScope, SettledRegion,
     },
     mother_grid::{lattice, region::descendant_faces},
     on_demand::{materialization_extent_from_seeds, ExtentMargins},
@@ -171,6 +172,8 @@ fn a_heterogeneity_field_drives_the_region_epochs() {
             total_transition_states: 100_000,
             allow_safe_fallback: false,
             retry_at_failure: true,
+            dual_repair: DualRepairOptions::off(),
+            quality_thresholds: QualityThresholds::default(),
         },
         &RegionEpochs {
             built_bases: built,

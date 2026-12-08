@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use earthmesh_quality::QualityThresholds;
 use earthmesh_refine_certified::{
     coarsen::{
-        run_elastic_component_epochs, ComponentOutcomeKind, ElasticCmrcConfig, ElasticCmrcOutcome,
+        run_elastic_component_epochs, ComponentOutcomeKind, DualRepairOptions, ElasticCmrcConfig,
+        ElasticCmrcOutcome,
     },
     AngleContractId, MotherGrid, SourceLevelField, TriangleAddress,
 };
@@ -31,6 +33,8 @@ fn full_config(max_level: usize) -> ElasticCmrcConfig {
         total_transition_states: 100_000,
         allow_safe_fallback: false,
         retry_at_failure: true,
+        dual_repair: DualRepairOptions::off(),
+        quality_thresholds: QualityThresholds::default(),
     }
 }
 
@@ -178,4 +182,92 @@ fn global_topology_budget_is_shared_across_same_level_components() {
         .components
         .iter()
         .all(|component| { component.outcome == ComponentOutcomeKind::SearchBudgetExhausted }));
+}
+
+#[test]
+fn coupled_dual_repair_config_certifies_mixed_coarsening_with_thresholds() {
+    let source = MotherGrid::generate(8).unwrap();
+    let coarse = MotherGrid::generate(4).unwrap();
+    let center = coarse
+        .triangle_addresses
+        .iter()
+        .flatten()
+        .copied()
+        .find(|address| address.base_face == 0 && address.i == 1 && address.j == 1)
+        .unwrap();
+    let patch = parent_ball(&source, center, 1);
+
+    let mut required = vec![0; source.mesh.vertices().len()];
+    for face in source.mesh.active_triangle_slots() {
+        if source.triangle_addresses[face]
+            .and_then(TriangleAddress::parent_2_to_1)
+            .is_some_and(|parent| patch.contains(&parent))
+        {
+            for site in source.mesh.triangles()[face] {
+                required[site] = 3;
+            }
+        }
+    }
+    let levels = source_levels(&source, &required);
+
+    let mut off_cfg = full_config(3);
+    off_cfg.angle_contract = AngleContractId::DomainQuality38To82V1;
+    let ElasticCmrcOutcome::Completed(off_result) =
+        run_elastic_component_epochs(source.clone(), &source.mesh, &levels, &required, &off_cfg)
+    else {
+        panic!("off config must complete");
+    };
+
+    let custom_thresholds = QualityThresholds {
+        aspect_ratio_warn: 3.5,
+        cell_edge_cv_warn: 0.30,
+        max_adjacent_resolution_ratio_warn: 1.98,
+        angle_deviation_warn_deg: 30.0,
+        ..QualityThresholds::default()
+    };
+    let mut coupled_cfg = off_cfg;
+    coupled_cfg.dual_repair = DualRepairOptions::coupled();
+    coupled_cfg.quality_thresholds = custom_thresholds;
+    let ElasticCmrcOutcome::Completed(coupled_result) = run_elastic_component_epochs(
+        source.clone(),
+        &source.mesh,
+        &levels,
+        &required,
+        &coupled_cfg,
+    ) else {
+        panic!("coupled config must complete");
+    };
+
+    assert_eq!(
+        coupled_result.report.delivered_histogram,
+        off_result.report.delivered_histogram
+    );
+    assert!(coupled_result.final_remap.is_some());
+
+    let mesh = &coupled_result.state.mesh().mesh;
+    let (mut max_ratio, mut max_cv) = (0.0_f64, 0.0_f64);
+    for site in mesh.active_vertex_slots() {
+        let cell = mesh.voronoi_cell(site).unwrap();
+        let mut shortest = f64::INFINITY;
+        let mut longest = 0.0_f64;
+        let mut sum = 0.0;
+        let mut sq = 0.0;
+        for (&a, &b) in cell.corners.iter().zip(cell.corners.iter().cycle().skip(1)) {
+            let len = earthmesh_mesh::arc_length_unit_sphere(a, b);
+            shortest = shortest.min(len);
+            longest = longest.max(len);
+            sum += len;
+            sq += len * len;
+        }
+        let n = cell.corners.len() as f64;
+        let mean = sum / n;
+        let cv = (sq / n - mean * mean).max(0.0).sqrt() / mean;
+        max_ratio = max_ratio.max(longest / shortest);
+        max_cv = max_cv.max(cv);
+    }
+    assert!(
+        max_ratio <= custom_thresholds.aspect_ratio_warn
+            && max_cv <= custom_thresholds.cell_edge_cv_warn,
+        "coupled repair with custom thresholds left warning: max_ratio={max_ratio}, max_cv={max_cv}"
+    );
 }

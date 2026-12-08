@@ -148,14 +148,19 @@ pub(super) fn run_refine_pipeline_in_workspace(
     let (refined, inputs) = match backend {
         // CMRC builds its own certified mother grid rather than refining the
         // shared source mesh, so it skips that preparation.
-        RefinementBackend::Certified => refine_with_certified_as_grid(
-            &contents,
-            &config,
-            read_certified_options(&contents)?,
-            workdir,
-            max_tris,
-            output_dir,
-        )?,
+        RefinementBackend::Certified => {
+            let mut certified_options = read_certified_options(&contents)?;
+            certified_options.quality_thresholds =
+                crate::quality_thresholds_from_namelist(&quality);
+            refine_with_certified_as_grid(
+                &contents,
+                &config,
+                certified_options,
+                workdir,
+                max_tris,
+                output_dir,
+            )?
+        }
         RefinementBackend::MethodC
         | RefinementBackend::RedGreen
         | RefinementBackend::Stretch

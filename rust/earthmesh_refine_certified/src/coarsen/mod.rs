@@ -173,6 +173,7 @@ pub use dqx_output::{
     QualityOptimizationStatus, SpatialQualityFulfillmentReport, DQX_NETCDF_CELL_VARIABLES,
     DQX_NETCDF_GLOBAL_ATTRIBUTES, DQX_OUTPUT_SCHEMA_VERSION,
 };
+pub use dual_repair::{DualRepairMode, DualRepairOptions};
 pub use effective_band::{
     build_effective_band_report, effective_band_report_json, EffectiveBandReport,
 };

@@ -386,7 +386,7 @@ impl WorstCell {
 pub const TRIANGLE_ANGLE_WINDOW_DEG: (f64, f64) = (35.0, 85.0);
 
 /// Conservative default thresholds; future config can override fields.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityThresholds {
     pub min_angle_warn_deg: f64,
     pub min_angle_fail_deg: f64,

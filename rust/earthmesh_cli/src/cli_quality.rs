@@ -66,7 +66,10 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
     let (thresholds, on_violation) = match &quality_cfg_text {
         Some(p) => {
             let q = earthmesh_core::QualityNamelist::from_quality_namelist(p)?;
-            (quality_thresholds_from_namelist(&q), q.on_violation)
+            (
+                earthmesh_cli::quality_thresholds_from_namelist(&q),
+                q.on_violation,
+            )
         }
         None => (
             earthmesh_quality::QualityThresholds::default(),
@@ -166,27 +169,5 @@ fn parse_quality_kind(kind: &str) -> Result<&'static str, String> {
         other => Err(usage(&format!(
             "--kind must be `tri` or `hex`, got `{other}`"
         ))),
-    }
-}
-
-/// Map a parsed `&quality` namelist block to `earthmesh_quality::QualityThresholds`
-/// (field-for-field; the namelist's i32 worst-cell limit becomes usize).
-fn quality_thresholds_from_namelist(
-    q: &earthmesh_core::QualityNamelist,
-) -> earthmesh_quality::QualityThresholds {
-    earthmesh_quality::QualityThresholds {
-        min_angle_warn_deg: q.min_angle_warn_deg,
-        min_angle_fail_deg: q.min_angle_fail_deg,
-        // Enforced, not a namelist setting.
-        triangle_angle_window_deg: earthmesh_quality::TRIANGLE_ANGLE_WINDOW_DEG,
-        angle_deviation_warn_deg: q.angle_deviation_warn_deg,
-        aspect_ratio_warn: q.aspect_ratio_warn,
-        aspect_ratio_fail: q.aspect_ratio_fail,
-        cell_edge_cv_warn: q.cell_edge_cv_warn,
-        area_cv_warn: q.area_cv_warn,
-        max_adjacent_resolution_ratio_warn: q.max_adjacent_resolution_ratio_warn,
-        worst_cells_limit: q.worst_cells_limit.max(0) as usize,
-        repair_batch_limit: q.repair_batch_limit.max(0) as usize,
-        repair_level_cap: None,
     }
 }

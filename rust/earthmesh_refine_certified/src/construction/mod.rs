@@ -14,7 +14,9 @@ use earthmesh_mesh::MeshState;
 use crate::AngleContractId;
 
 mod options;
-pub use options::{CertifiedDelivery, CertifiedMode, CertifiedRunOptions};
+pub use options::{
+    CertifiedDelivery, CertifiedMode, CertifiedRunOptions, DualRepairMode, DualRepairOptions,
+};
 
 /// What became of an experimental local update: kept as the candidate, with
 /// the caller's report, or refused -- the fully certified control kept --
@@ -1172,6 +1174,8 @@ fn build_region_certified_construction<R>(
                 total_transition_states: options.search_budget,
                 allow_safe_fallback: false,
                 retry_at_failure: true,
+                dual_repair: options.dual_repair,
+                quality_thresholds: options.quality_thresholds,
             },
             &coarsen::RegionEpochs {
                 built_bases: built,
@@ -1811,6 +1815,8 @@ fn build_mixed_certified_construction_impl<R>(
             total_transition_states: options.search_budget,
             allow_safe_fallback: false,
             retry_at_failure: true,
+            dual_repair: options.dual_repair,
+            quality_thresholds: options.quality_thresholds,
         },
     );
     log_cmrc_phase(

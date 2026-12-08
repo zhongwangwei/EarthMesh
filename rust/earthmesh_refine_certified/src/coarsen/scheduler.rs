@@ -1,6 +1,7 @@
 use super::{
     angle_atlas::validate_spatial_context,
     component_transaction::{solve_component_transaction_at_level, CommitCertification},
+    dual_repair::{DualRepairMode, DualRepairOptions},
     plan_hierarchy_components_from_parent_requirements, ComponentRollbackReport,
     ComponentTransactionLimits, ComponentTransactionOutcome, ComponentTransactionState,
     DomainQualityRejectReason, ExplicitParentRequirement, HierarchyComponent, RegionComponent,
@@ -15,7 +16,7 @@ use crate::{
     requirement::{certify_final_cell_requirements_with_remap, SourceLevelField},
 };
 use earthmesh_mesh::MeshState;
-use earthmesh_quality::domain::QualityZone;
+use earthmesh_quality::{domain::QualityZone, QualityThresholds};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -76,7 +77,7 @@ impl CoarseningScheduleStats {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ElasticCmrcConfig {
     pub angle_contract: AngleContractId,
     pub max_level: usize,
@@ -93,6 +94,8 @@ pub struct ElasticCmrcConfig {
     /// order, which does not depend on where a candidate failed -- what the
     /// scale-invariance test compares across scales.
     pub retry_at_failure: bool,
+    pub dual_repair: DualRepairOptions,
+    pub quality_thresholds: QualityThresholds,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +472,7 @@ fn run_elastic_component_epochs_impl(
         Ok(state) => state,
         Err(reason) => return ElasticCmrcOutcome::InvalidInput { reason },
     };
+    let dual_repair = config.dual_repair.resolve_with_env();
     let source_remap = match &grid.region {
         Some(built) if region.is_some() => {
             VoronoiRemapSource::new_region(&grid.mesh, built.outer_boundary())
@@ -690,6 +694,8 @@ fn run_elastic_component_epochs_impl(
                 // Each commit certifies what it changed; the level is
                 // certified whole below (guide 11.143).
                 CommitCertification::Changed,
+                dual_repair,
+                &config.quality_thresholds,
             );
             let mut component_record = match outcome {
                 ComponentTransactionOutcome::Certified(commit) => {
@@ -900,10 +906,7 @@ fn run_elastic_component_epochs_impl(
         report.delivered_histogram = delivered_histogram;
     }
 
-    if committed_any
-        && std::env::var("EARTHMESH_CMRC_DUAL_EDGE_REPAIR").as_deref() == Ok("1")
-        && std::env::var("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR").as_deref() == Ok("1")
-    {
+    if committed_any && dual_repair.mode == DualRepairMode::WholeMeshCoupled {
         let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
         let edge_sites = region
             .map(|region| region.scope.geometry_scope(grid, state.mesh()).edge_sites)
@@ -950,10 +953,10 @@ fn run_elastic_component_epochs_impl(
             || working_mesh.active_vertex_slots().count(),
             |region| region.scope.whole_cells(),
         );
-        let adj_limit =
-            super::dual_repair::max_adjacent_resolution_ratio(&working_mesh, &edge_sites)
-                .unwrap_or(1.0)
-                .max(1.990);
+        let adj_limit = super::dual_repair::effective_adj_ratio_limit(
+            super::dual_repair::max_adjacent_resolution_ratio(&working_mesh, &edge_sites),
+            &config.quality_thresholds,
+        );
         let internal_cert = Certificate::internal_for(config.angle_contract);
         let final_cert = Certificate::final_delivery_for(config.angle_contract);
         let mut certify_local = |candidate: &MeshState,
@@ -1014,6 +1017,7 @@ fn run_elastic_component_epochs_impl(
             &edge_sites,
             &fixed_sites,
             config.angle_contract,
+            &config.quality_thresholds,
             timing_enabled,
             &mut certify_local,
         );
@@ -1691,6 +1695,8 @@ mod tests {
             total_transition_states: 2,
             allow_safe_fallback: false,
             retry_at_failure: true,
+            dual_repair: DualRepairOptions::off(),
+            quality_thresholds: QualityThresholds::default(),
         };
 
         let state = ComponentTransactionState::new(&source, config.max_level).unwrap();
@@ -1774,6 +1780,8 @@ mod tests {
             total_transition_states: 1,
             allow_safe_fallback: false,
             retry_at_failure: true,
+            dual_repair: DualRepairOptions::off(),
+            quality_thresholds: QualityThresholds::default(),
         };
 
         let outcome = run_elastic_component_epochs_with_quality_context(

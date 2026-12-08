@@ -7,11 +7,39 @@ use earthmesh_refine_certified::requirement::heterogeneity::Statistic;
 use earthmesh_refine_certified::AngleContractId;
 
 pub use earthmesh_refine_certified::construction::{
-    CertifiedDelivery, CertifiedMode, CertifiedRunOptions,
+    CertifiedDelivery, CertifiedMode, CertifiedRunOptions, DualRepairMode, DualRepairOptions,
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn parse_bool(field: &str, value: &str) -> io::Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        ".true." | "true" | "t" => Ok(true),
+        ".false." | "false" | "f" => Ok(false),
+        other => Err(invalid(format!("{field} must be a boolean, got {other}"))),
+    }
+}
+
+/// Map a parsed `&quality` namelist block to `earthmesh_quality::QualityThresholds`.
+pub fn quality_thresholds_from_namelist(
+    q: &earthmesh_core::QualityNamelist,
+) -> earthmesh_quality::QualityThresholds {
+    earthmesh_quality::QualityThresholds {
+        min_angle_warn_deg: q.min_angle_warn_deg,
+        min_angle_fail_deg: q.min_angle_fail_deg,
+        triangle_angle_window_deg: earthmesh_quality::TRIANGLE_ANGLE_WINDOW_DEG,
+        angle_deviation_warn_deg: q.angle_deviation_warn_deg,
+        aspect_ratio_warn: q.aspect_ratio_warn,
+        aspect_ratio_fail: q.aspect_ratio_fail,
+        cell_edge_cv_warn: q.cell_edge_cv_warn,
+        area_cv_warn: q.area_cv_warn,
+        max_adjacent_resolution_ratio_warn: q.max_adjacent_resolution_ratio_warn,
+        worst_cells_limit: q.worst_cells_limit.max(0) as usize,
+        repair_batch_limit: q.repair_batch_limit.max(0) as usize,
+        repair_level_cap: None,
+    }
 }
 
 fn parse_usize(field: &str, value: &str) -> io::Result<usize> {
@@ -27,6 +55,7 @@ pub fn read_certified_options(contents: &str) -> io::Result<CertifiedRunOptions>
         return Ok(CertifiedRunOptions::default());
     }
     let mut options = CertifiedRunOptions::default();
+    let mut dual_topology_lookahead_override: Option<bool> = None;
     for assignment in namelist_assignments(contents, "certified")? {
         match assignment.field.as_str() {
             "mode" => {
@@ -78,6 +107,27 @@ pub fn read_certified_options(contents: &str) -> io::Result<CertifiedRunOptions>
             "search_budget" => {
                 options.search_budget = parse_usize(&assignment.field, &assignment.value)?
             }
+            "dual_repair" => {
+                options.dual_repair = match assignment.value.trim().to_ascii_lowercase().as_str() {
+                    "off" | "none" | ".false." | "false" | "f" => DualRepairOptions::off(),
+                    "per_component" | "ratio_only" => DualRepairOptions {
+                        mode: DualRepairMode::PerComponentRatioOnly,
+                        topology_lookahead: false,
+                    },
+                    "coupled" | "whole_mesh" | ".true." | "true" | "t" => {
+                        DualRepairOptions::coupled()
+                    }
+                    other => {
+                        return Err(invalid(format!(
+                            "certified dual_repair must be off, per_component, or coupled, got {other}"
+                        )))
+                    }
+                }
+            }
+            "dual_topology_lookahead" => {
+                dual_topology_lookahead_override =
+                    Some(parse_bool(&assignment.field, &assignment.value)?);
+            }
             // Retired (guide 11.116): a regional run is built and published
             // as its region, a global run whole. Older namelists still name it.
             "materialization" => eprintln!(
@@ -87,6 +137,9 @@ pub fn read_certified_options(contents: &str) -> io::Result<CertifiedRunOptions>
             ),
             other => return Err(invalid(format!("unknown &certified field '{other}'"))),
         }
+    }
+    if let Some(lookahead) = dual_topology_lookahead_override {
+        options.dual_repair.topology_lookahead = lookahead;
     }
     if options.maximum_cells == 0
         || options.gradation_rings_per_level == 0
@@ -391,6 +444,58 @@ mod tests {
         assert_eq!(options.maximum_cells, 9000);
         assert_eq!(options.gradation_rings_per_level, 4);
         assert_eq!(options.search_budget, 700);
+        assert_eq!(options.dual_repair, DualRepairOptions::off());
+
+        let coupled = read_certified_options("&certified\n NL%dual_repair='coupled'\n/").unwrap();
+        assert_eq!(coupled.dual_repair, DualRepairOptions::coupled());
+        assert_eq!(
+            read_certified_options("&certified\n NL%dual_repair=.true.\n/")
+                .unwrap()
+                .dual_repair,
+            DualRepairOptions::coupled()
+        );
+        assert_eq!(
+            read_certified_options("&certified\n NL%dual_repair=.false.\n/")
+                .unwrap()
+                .dual_repair,
+            DualRepairOptions::off()
+        );
+        assert_eq!(
+            read_certified_options("&certified\n NL%dual_repair='per_component'\n/")
+                .unwrap()
+                .dual_repair,
+            DualRepairOptions {
+                mode: DualRepairMode::PerComponentRatioOnly,
+                topology_lookahead: false,
+            }
+        );
+        // `dual_topology_lookahead` overrides regardless of field order in `&certified`.
+        assert_eq!(
+            read_certified_options(
+                "&certified\n NL%dual_topology_lookahead=.false.\n NL%dual_repair='coupled'\n/"
+            )
+            .unwrap()
+            .dual_repair,
+            DualRepairOptions {
+                mode: DualRepairMode::WholeMeshCoupled,
+                topology_lookahead: false,
+            }
+        );
+        assert_eq!(
+            read_certified_options(
+                "&certified\n NL%dual_repair='coupled'\n NL%dual_topology_lookahead=.false.\n/"
+            )
+            .unwrap()
+            .dual_repair,
+            DualRepairOptions {
+                mode: DualRepairMode::WholeMeshCoupled,
+                topology_lookahead: false,
+            }
+        );
+        assert!(read_certified_options("&certified\n NL%dual_repair='typo'\n/").is_err());
+        assert!(
+            read_certified_options("&certified\n NL%dual_topology_lookahead='maybe'\n/").is_err()
+        );
 
         // Retired: older namelists still name it, and it changes nothing.
         for value in ["whole", "on_demand", "regional"] {

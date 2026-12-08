@@ -3223,6 +3223,74 @@ fn reverse_mode_publishes_a_dqx_mixed_level_mesh() {
 }
 
 #[test]
+fn mixed_reverse_coarsening_with_namelist_dual_repair_coupled_certifies() {
+    let root = temp_root("mixed_reverse_dual_coupled");
+    let sources = root.join("sources");
+    fs::create_dir_all(&sources).unwrap();
+    let prefix = sources.join("hotspot");
+    earthmesh_cli::circle_close_mask_io::write_circle_mask_netcdf(
+        sources.join("hotspot_001.nc4"),
+        &earthmesh_cli::circle_close_mask_io::CircleMask {
+            refine_degree: 1,
+            points: vec![earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 }],
+            radius_km: vec![800.0],
+        },
+    )
+    .unwrap();
+    let path = root.join("cmrc.nml");
+    let custom_quality = "\n&quality\n  NL%aspect_ratio_warn = 3.5\n  NL%cell_edge_cv_warn = 0.32\n  NL%max_adjacent_resolution_ratio_warn = 1.98\n  NL%angle_deviation_warn_deg = 30.0\n/\n";
+    let namelist = format!(
+        "{}{}",
+        specified_circle_namelist(&root, "mixed_reverse_dual_coupled", &prefix)
+            .replace("safe_mother_only", "reverse_coarsening")
+            .replace(
+                "NL%delivery='coupled'",
+                "NL%delivery='coupled'\n  NL%angle_contract='domain_quality_38_to_82_v1'\n  NL%dual_repair='coupled'",
+            )
+            .replace("NL%search_budget=100", "NL%search_budget=4000"),
+        custom_quality
+    );
+    fs::write(&path, namelist).unwrap();
+
+    let run = earthmesh_cli::run_refine_pipeline_namelist(&path, &root, 1_000, None).unwrap();
+    let certified = run.certified_run.unwrap();
+    assert!(certified.fulfillment.mixed_levels_delivered);
+    assert!(certified.fulfillment.components_committed > 0);
+    assert_eq!(certified.topology_errors, 0);
+    assert_eq!(certified.dual_errors, 0);
+    assert_eq!(certified.physical_residuals, 0);
+    assert_eq!(certified.balance_residuals, 0);
+    assert_eq!(certified.remap_closure_errors, 0);
+
+    let gridfile =
+        earthmesh_cli::grid_quality_pipeline::read_gridfile_mesh_points(&run.output.output)
+            .unwrap();
+    let hex_input =
+        earthmesh_cli::grid_quality_pipeline::quality_input_from_gridfile_hex_native(&gridfile)
+            .unwrap();
+    let thresholds = earthmesh_quality::QualityThresholds {
+        aspect_ratio_warn: 3.5,
+        cell_edge_cv_warn: 0.32,
+        max_adjacent_resolution_ratio_warn: 1.98,
+        angle_deviation_warn_deg: 30.0,
+        ..earthmesh_quality::QualityThresholds::default()
+    };
+    let report = earthmesh_quality::compute(&hex_input, &thresholds);
+    assert!(
+        report.geometry.aspect_ratio.max <= thresholds.aspect_ratio_warn,
+        "aspect_ratio_max={} exceeds {}",
+        report.geometry.aspect_ratio.max,
+        thresholds.aspect_ratio_warn
+    );
+    assert!(
+        report.geometry.cell_edge_length_cv.max <= thresholds.cell_edge_cv_warn,
+        "cell_edge_length_cv_max={} exceeds {}",
+        report.geometry.cell_edge_length_cv.max,
+        thresholds.cell_edge_cv_warn
+    );
+}
+
+#[test]
 fn close_requirement_sources_are_order_invariant_and_artifact_deterministic() {
     let root = temp_root("close_sources");
     let sources = root.join("sources");

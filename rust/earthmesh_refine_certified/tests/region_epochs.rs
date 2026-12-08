@@ -6,11 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use earthmesh_quality::QualityThresholds;
 use earthmesh_refine_certified::{
     coarsen::{
         assemble_region_sphere, run_elastic_component_epochs, run_region_component_epochs,
-        ElasticCmrcConfig, ElasticCmrcOutcome, ElasticCmrcResult, RegionEpochs, RegionScope,
-        SettledRegion,
+        DualRepairOptions, ElasticCmrcConfig, ElasticCmrcOutcome, ElasticCmrcResult, RegionEpochs,
+        RegionScope, SettledRegion,
     },
     mother_grid::region::descendant_faces,
     requirement::{graded_envelope, one_ring_adjacency},
@@ -30,6 +31,8 @@ fn config(max_level: usize) -> ElasticCmrcConfig {
         total_transition_states: 100_000,
         allow_safe_fallback: false,
         retry_at_failure: true,
+        dual_repair: DualRepairOptions::off(),
+        quality_thresholds: QualityThresholds::default(),
     }
 }
 

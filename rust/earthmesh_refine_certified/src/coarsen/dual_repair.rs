@@ -13,6 +13,103 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+/// Dual Voronoi transition-zone repair mode for CMRC reverse coarsening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DualRepairMode {
+    /// Disabled: exact legacy reverse coarsening behavior.
+    #[default]
+    Off,
+    /// Legacy lightweight per-component edge-ratio-only smoothing inside elastic solves.
+    PerComponentRatioOnly,
+    /// Post-epoch whole-mesh coupled dual repair (edge ratio, edge CV, dual corner
+    /// angle deviation, adjacent resolution ratio, with finest-level core freeze).
+    WholeMeshCoupled,
+}
+
+/// Consolidated dual-quality repair controls for CMRC reverse coarsening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DualRepairOptions {
+    pub mode: DualRepairMode,
+    pub topology_lookahead: bool,
+}
+
+impl DualRepairOptions {
+    pub const fn off() -> Self {
+        Self {
+            mode: DualRepairMode::Off,
+            topology_lookahead: false,
+        }
+    }
+
+    pub const fn coupled() -> Self {
+        Self {
+            mode: DualRepairMode::WholeMeshCoupled,
+            topology_lookahead: true,
+        }
+    }
+
+    /// Resolve configured options with optional environment-variable overrides.
+    ///
+    /// Precedence:
+    /// 1. `EARTHMESH_CMRC_DUAL_REPAIR` (`off|none|0|false`, `per_component|ratio_only`,
+    ///    `coupled|whole_mesh|1|true|on`) sets the preset and takes precedence over
+    ///    the legacy trio.
+    /// 2. Otherwise, the three legacy experimental flags
+    ///    (`EARTHMESH_CMRC_DUAL_EDGE_REPAIR`, `EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR`,
+    ///    `EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD`) override `self` field-by-field
+    ///    when present.
+    pub fn resolve_with_env(self) -> Self {
+        self.resolve_with_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn resolve_with_env_lookup<F>(self, lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(raw) = lookup("EARTHMESH_CMRC_DUAL_REPAIR") {
+            let normalized = raw.trim().to_ascii_lowercase();
+            match normalized.as_str() {
+                "1" | "true" | "on" | "coupled" | "whole_mesh" => return Self::coupled(),
+                "0" | "false" | "off" | "none" => return Self::off(),
+                "per_component" | "ratio_only" => {
+                    return Self {
+                        mode: DualRepairMode::PerComponentRatioOnly,
+                        topology_lookahead: false,
+                    };
+                }
+                _ => return self,
+            }
+        }
+        let mut out = self;
+        let edge = lookup("EARTHMESH_CMRC_DUAL_EDGE_REPAIR").map(|v| v == "1");
+        let cv = lookup("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR").map(|v| v == "1");
+        let look = lookup("EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD").map(|v| v == "1");
+        if edge.is_some() || cv.is_some() {
+            let edge_on = edge.unwrap_or(out.mode != DualRepairMode::Off);
+            let cv_on = cv.unwrap_or(out.mode == DualRepairMode::WholeMeshCoupled);
+            out.mode = if !edge_on {
+                DualRepairMode::Off
+            } else if cv_on {
+                DualRepairMode::WholeMeshCoupled
+            } else {
+                DualRepairMode::PerComponentRatioOnly
+            };
+        }
+        if let Some(look_on) = look {
+            out.topology_lookahead = look_on;
+        }
+        out
+    }
+}
+
+pub(super) fn effective_adj_ratio_limit(
+    initial_max_adj: Option<f64>,
+    thresholds: &QualityThresholds,
+) -> f64 {
+    let target = (thresholds.max_adjacent_resolution_ratio_warn * 0.995).max(1.0);
+    initial_max_adj.unwrap_or(1.0).max(target)
+}
+
 pub(super) fn dual_edge_metrics(cell: &VoronoiCell) -> Option<(f64, f64)> {
     let mut shortest = f64::INFINITY;
     let mut longest: f64 = 0.0;
@@ -127,16 +224,21 @@ fn triangle_circumcenter(verts: &[CartesianPoint], tri: [usize; 3]) -> Option<Ca
     spherical_circumcenter_from_barycenter(barycentre, points)
 }
 
-fn dual_cell_angle_dev_loss(corners: &[CartesianPoint], mode: DualLossMode) -> Option<f64> {
+fn dual_cell_angle_dev_loss(
+    corners: &[CartesianPoint],
+    mode: DualLossMode,
+    angle_dev_warn_deg: f64,
+) -> Option<f64> {
     let n = corners.len();
     if n < 3 {
         return None;
     }
     let reg_deg = 180.0 * (n as f64 - 2.0) / n as f64;
+    let scale = (angle_dev_warn_deg / 35.0).max(0.1);
     let (soft_deg, weight) = match mode {
-        DualLossMode::Minimax => (24.0, 0.25),
-        DualLossMode::Normal => (26.0, 0.05),
-        DualLossMode::Polish => (28.0, 0.02),
+        DualLossMode::Minimax => (24.0 * scale, 0.25),
+        DualLossMode::Normal => (26.0 * scale, 0.05),
+        DualLossMode::Polish => (28.0 * scale, 0.02),
     };
     let mut pen = 0.0;
     for i in 0..n {
@@ -161,7 +263,7 @@ fn dual_cell_angle_dev_loss(corners: &[CartesianPoint], mode: DualLossMode) -> O
 fn voronoi_metrics_and_area_from_corners(
     site_pt: CartesianPoint,
     corners: &[CartesianPoint],
-    angle_mode: Option<DualLossMode>,
+    angle_penalty: Option<(DualLossMode, f64)>,
 ) -> Option<(f64, f64, f64, f64)> {
     let p0 = normalized_point(site_pt)?;
     let n_corners = corners.len();
@@ -191,8 +293,10 @@ fn voronoi_metrics_and_area_from_corners(
     {
         return None;
     }
-    let dual_angle_pen = match angle_mode {
-        Some(mode) => dual_cell_angle_dev_loss(corners, mode)?,
+    let dual_angle_pen = match angle_penalty {
+        Some((mode, angle_dev_warn_deg)) => {
+            dual_cell_angle_dev_loss(corners, mode, angle_dev_warn_deg)?
+        }
         None => 0.0,
     };
     let n = n_corners as f64;
@@ -204,7 +308,7 @@ fn voronoi_metrics_and_area_from_corners(
 fn eval_cell_from_faces<F>(
     site_pt: CartesianPoint,
     faces: &[usize],
-    angle_mode: Option<DualLossMode>,
+    angle_penalty: Option<(DualLossMode, f64)>,
     mut get_cc: F,
 ) -> Option<(f64, f64, f64, f64)>
 where
@@ -219,13 +323,13 @@ where
         for (dst, &f) in buf[..n].iter_mut().zip(faces) {
             *dst = get_cc(f)?;
         }
-        voronoi_metrics_and_area_from_corners(site_pt, &buf[..n], angle_mode)
+        voronoi_metrics_and_area_from_corners(site_pt, &buf[..n], angle_penalty)
     } else {
         let mut vec = Vec::with_capacity(n);
         for &f in faces {
             vec.push(get_cc(f)?);
         }
-        voronoi_metrics_and_area_from_corners(site_pt, &vec, angle_mode)
+        voronoi_metrics_and_area_from_corners(site_pt, &vec, angle_penalty)
     }
 }
 
@@ -580,7 +684,8 @@ fn eval_dual_and_adj_loss(
         let cell = mesh.voronoi_cell_from(site, seed).ok()?;
         let (ratio, cv) = dual_edge_metrics(&cell)?;
         shape_loss += dual_cell_shape_loss(ratio, cv, ratio_limit, cv_limit, mode);
-        shape_loss += dual_cell_angle_dev_loss(&cell.corners, mode)?;
+        shape_loss +=
+            dual_cell_angle_dev_loss(&cell.corners, mode, thresholds.angle_deviation_warn_deg)?;
         let p0 = normalized_point(mesh.vertices()[site])?;
         areas.insert(site, voronoi_cell_area(p0, &cell)?);
     }
@@ -809,6 +914,7 @@ struct DualPatchEvaluator<'a> {
     max_deg: f64,
     ratio_limit: f64,
     cv_limit: f64,
+    angle_dev_warn_deg: f64,
     adj_limit: f64,
     mode: DualLossMode,
 }
@@ -882,6 +988,7 @@ impl<'a> DualPatchEvaluator<'a> {
             max_deg: window.maximum_degrees,
             ratio_limit: thresholds.aspect_ratio_warn,
             cv_limit: thresholds.cell_edge_cv_warn,
+            angle_dev_warn_deg: thresholds.angle_deviation_warn_deg,
             adj_limit,
             mode,
         })
@@ -916,7 +1023,7 @@ impl<'a> DualPatchEvaluator<'a> {
             let (ratio, cv, area, ang_dev_pen) = eval_cell_from_faces(
                 verts[site],
                 &self.cache.cell_faces[site],
-                Some(self.mode),
+                Some((self.mode, self.angle_dev_warn_deg)),
                 |f| Some(face_cc[f]),
             )?;
             cell_areas[site] = area;
@@ -1006,7 +1113,7 @@ impl<'a> DualPatchEvaluator<'a> {
                     let (ratio, cv, area, dual_angle_pen) = eval_cell_from_faces(
                         s_pt,
                         &self.cache.cell_faces[cell_site],
-                        Some(self.mode),
+                        Some((self.mode, self.angle_dev_warn_deg)),
                         |f| {
                             if let Some((_, cc_pt)) = local_cc.iter().find(|&&(lf, _)| lf == f) {
                                 Some(*cc_pt)
@@ -1630,16 +1737,17 @@ fn run_dual_lbfgs_round(
     fallback_accepted
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn repair_dual_edges_whole_mesh(
     mesh: &mut MeshState,
     edge_sites: &BTreeSet<usize>,
     fixed_sites: &BTreeSet<usize>,
     contract: AngleContractId,
+    thresholds: &QualityThresholds,
     timing_enabled: bool,
     certify: &mut DualCertifyFn<'_>,
 ) -> usize {
     let started = Instant::now();
-    let thresholds = QualityThresholds::default();
     let ratio_limit = thresholds.aspect_ratio_warn;
     let cv_limit = thresholds.cell_edge_cv_warn;
     let n_verts = mesh.vertices().len();
@@ -1746,9 +1854,8 @@ pub(super) fn repair_dual_edges_whole_mesh(
         (max_r, rw, max_cv, cvw)
     };
     let before_stats = summarize(mesh);
-    let adj_limit = max_adjacent_resolution_ratio(mesh, edge_sites)
-        .unwrap_or(1.0)
-        .max(1.990);
+    let adj_limit =
+        effective_adj_ratio_limit(max_adjacent_resolution_ratio(mesh, edge_sites), thresholds);
     let Some(cache) = DualMeshCache::build(
         mesh,
         &vertex_faces,
@@ -1779,7 +1886,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
                 &initial_scales,
                 max_disp_frac,
                 contract,
-                &thresholds,
+                thresholds,
                 None,
             );
             if moves == 0 {
@@ -1804,7 +1911,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
                     &initial_scales,
                     max_disp_frac,
                     contract,
-                    &thresholds,
+                    thresholds,
                     Some(&mut |cand: &MeshState, faces: &[usize]| certify(cand, faces).is_ok()),
                 );
                 total_accepted += fallback_moves;
@@ -1826,7 +1933,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
         initial_positions: &initial_positions,
         initial_scales: &initial_scales,
         contract,
-        thresholds: &thresholds,
+        thresholds,
         timing_enabled,
     };
 
@@ -1883,7 +1990,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
         if let Some(phase3_before) = score_dual_cells(
             mesh,
             &all_aff_seeds,
-            &thresholds,
+            thresholds,
             true,
             DualLossMode::Minimax,
         ) {
@@ -1903,7 +2010,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
                 &initial_scales,
                 0.65,
                 contract,
-                &thresholds,
+                thresholds,
                 160,
                 DualLossMode::Minimax,
             ) {
@@ -1947,7 +2054,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
                             ) && score_dual_cells(
                                 mesh,
                                 &all_aff_seeds,
-                                &thresholds,
+                                thresholds,
                                 true,
                                 DualLossMode::Minimax,
                             )
@@ -2776,6 +2883,7 @@ mod tests {
             &edge_sites,
             &fixed_sites,
             contract,
+            &thresholds,
             false,
             &mut certify,
         );
@@ -2808,7 +2916,7 @@ mod tests {
             DualLossMode::Normal,
             DualLossMode::Polish,
         ] {
-            assert_eq!(dual_cell_angle_dev_loss(&regular, mode).unwrap(), 0.0);
+            assert_eq!(dual_cell_angle_dev_loss(&regular, mode, 35.0).unwrap(), 0.0);
         }
 
         let skewed_angles = [0.0_f64, 0.25, 0.50, 2.0, 3.5, 5.0];
@@ -2820,10 +2928,12 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let p_minimax = dual_cell_angle_dev_loss(&skewed, DualLossMode::Minimax).unwrap();
-        let p_normal = dual_cell_angle_dev_loss(&skewed, DualLossMode::Normal).unwrap();
-        let p_polish = dual_cell_angle_dev_loss(&skewed, DualLossMode::Polish).unwrap();
+        let p_minimax = dual_cell_angle_dev_loss(&skewed, DualLossMode::Minimax, 35.0).unwrap();
+        let p_normal = dual_cell_angle_dev_loss(&skewed, DualLossMode::Normal, 35.0).unwrap();
+        let p_polish = dual_cell_angle_dev_loss(&skewed, DualLossMode::Polish, 35.0).unwrap();
         assert!(p_minimax > p_normal && p_normal > p_polish && p_polish > 0.0);
+        let p_tight = dual_cell_angle_dev_loss(&skewed, DualLossMode::Normal, 17.5).unwrap();
+        assert!(p_tight > p_normal);
     }
 
     #[test]
@@ -2993,6 +3103,7 @@ mod tests {
             &edge_sites,
             &fixed_sites,
             contract,
+            &thresholds,
             false,
             &mut certify,
         );
@@ -3008,6 +3119,229 @@ mod tests {
             assert!(
                 ratio <= thresholds.aspect_ratio_warn && cv <= thresholds.cell_edge_cv_warn,
                 "site {site} still has warning: ratio={ratio}, cv={cv}"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_repair_options_resolve_consolidated_and_legacy_env_vars() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        assert_eq!(
+            DualRepairOptions::off().resolve_with_env_lookup(lookup(&[])),
+            DualRepairOptions::off()
+        );
+        assert_eq!(
+            DualRepairOptions::coupled().resolve_with_env_lookup(lookup(&[])),
+            DualRepairOptions::coupled()
+        );
+
+        assert_eq!(
+            DualRepairOptions::off()
+                .resolve_with_env_lookup(lookup(&[("EARTHMESH_CMRC_DUAL_REPAIR", "coupled")])),
+            DualRepairOptions::coupled()
+        );
+        assert_eq!(
+            DualRepairOptions::off()
+                .resolve_with_env_lookup(lookup(&[("EARTHMESH_CMRC_DUAL_REPAIR", "1")])),
+            DualRepairOptions::coupled()
+        );
+        assert_eq!(
+            DualRepairOptions::coupled()
+                .resolve_with_env_lookup(lookup(&[("EARTHMESH_CMRC_DUAL_REPAIR", "off")])),
+            DualRepairOptions::off()
+        );
+        assert_eq!(
+            DualRepairOptions::off().resolve_with_env_lookup(lookup(&[(
+                "EARTHMESH_CMRC_DUAL_REPAIR",
+                "per_component"
+            )])),
+            DualRepairOptions {
+                mode: DualRepairMode::PerComponentRatioOnly,
+                topology_lookahead: false,
+            }
+        );
+
+        // Consolidated var takes precedence over the legacy trio.
+        assert_eq!(
+            DualRepairOptions::off().resolve_with_env_lookup(lookup(&[
+                ("EARTHMESH_CMRC_DUAL_REPAIR", "0"),
+                ("EARTHMESH_CMRC_DUAL_EDGE_REPAIR", "1"),
+                ("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR", "1"),
+                ("EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD", "1"),
+            ])),
+            DualRepairOptions::off()
+        );
+
+        // Legacy trio maps field-by-field when the consolidated var is unset.
+        assert_eq!(
+            DualRepairOptions::off().resolve_with_env_lookup(lookup(&[
+                ("EARTHMESH_CMRC_DUAL_EDGE_REPAIR", "1"),
+                ("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR", "1"),
+                ("EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD", "1"),
+            ])),
+            DualRepairOptions::coupled()
+        );
+        assert_eq!(
+            DualRepairOptions::off()
+                .resolve_with_env_lookup(lookup(&[("EARTHMESH_CMRC_DUAL_EDGE_REPAIR", "1")])),
+            DualRepairOptions {
+                mode: DualRepairMode::PerComponentRatioOnly,
+                topology_lookahead: false,
+            }
+        );
+        assert_eq!(
+            DualRepairOptions::coupled()
+                .resolve_with_env_lookup(lookup(&[("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR", "0")])),
+            DualRepairOptions {
+                mode: DualRepairMode::PerComponentRatioOnly,
+                topology_lookahead: true,
+            }
+        );
+        assert_eq!(
+            DualRepairOptions::coupled().resolve_with_env_lookup(lookup(&[(
+                "EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD",
+                "0"
+            )])),
+            DualRepairOptions {
+                mode: DualRepairMode::WholeMeshCoupled,
+                topology_lookahead: false,
+            }
+        );
+    }
+
+    #[test]
+    fn repair_dual_edges_whole_mesh_honors_custom_quality_thresholds() {
+        let grid = MotherGrid::generate(6).unwrap();
+        let mut mesh = grid.mesh;
+        let TestTopology {
+            site_seed,
+            vertex_faces,
+            vertex_neighbors,
+        } = build_test_topology(&mesh);
+        let contract = AngleContractId::DomainQuality38To82V1;
+        let target = mesh
+            .active_vertex_slots()
+            .find(|&u| {
+                vertex_faces[u].len() == 6
+                    && vertex_neighbors[u]
+                        .iter()
+                        .all(|&nb| vertex_faces[nb].len() == 6)
+            })
+            .unwrap();
+        let orig_t = mesh.vertices()[target];
+        let p_nb0 = mesh.vertices()[vertex_neighbors[target][0]];
+        let v0 = add_points(p_nb0, scale_point(orig_t, -dot(orig_t, p_nb0)));
+        let e1 = normalized_point(v0).unwrap();
+        let e2 = normalized_point(cross(orig_t, e1)).unwrap();
+        let ring1: BTreeSet<usize> = vertex_neighbors[target].iter().copied().collect();
+        let mut ring2 = BTreeSet::new();
+        for &u in &ring1 {
+            for &nb in &vertex_neighbors[u] {
+                if nb != target && !ring1.contains(&nb) {
+                    ring2.insert(nb);
+                }
+            }
+        }
+        let stretch_ring = |mesh: &mut MeshState, ring: &BTreeSet<usize>, kx: f64, ky: f64| {
+            for &u in ring {
+                let p = mesh.vertices()[u];
+                let d = add_points(p, scale_point(orig_t, -dot(orig_t, p)));
+                let r = arc_length_unit_sphere(orig_t, p);
+                let t_hat = normalized_point(d).unwrap();
+                let step = add_points(
+                    scale_point(e1, kx * r * dot(t_hat, e1)),
+                    scale_point(e2, ky * r * dot(t_hat, e2)),
+                );
+                mesh.move_vertex(u, exponential_map(orig_t, step).unwrap());
+            }
+        };
+        stretch_ring(&mut mesh, &ring1, 1.12, 0.90);
+        stretch_ring(&mut mesh, &ring2, 1.05, 0.95);
+
+        let edge_sites = BTreeSet::new();
+        let fixed_sites = BTreeSet::new();
+        let window = AngleContract::for_id(contract).internal;
+        let default_thresholds = QualityThresholds::default();
+        let tight_thresholds = QualityThresholds {
+            aspect_ratio_warn: 2.5,
+            cell_edge_cv_warn: 0.22,
+            max_adjacent_resolution_ratio_warn: 1.9,
+            angle_deviation_warn_deg: 25.0,
+            ..default_thresholds
+        };
+
+        let (_, cv_before) = dual_edge_metrics(
+            &mesh
+                .voronoi_cell_from(target, site_seed[target].unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(cv_before > tight_thresholds.cell_edge_cv_warn);
+        assert!(cv_before < default_thresholds.cell_edge_cv_warn);
+
+        // Under default thresholds the moderate distortion is already well within limits.
+        let mut default_mesh = mesh.clone();
+        let mut certify_noop = |_cand: &MeshState, _faces: &[usize]| Ok(());
+        let accepted_default = repair_dual_edges_whole_mesh(
+            &mut default_mesh,
+            &edge_sites,
+            &fixed_sites,
+            contract,
+            &default_thresholds,
+            false,
+            &mut certify_noop,
+        );
+        assert_eq!(accepted_default, 0);
+
+        // Under tighter custom thresholds, repair activates and clears warnings against those thresholds.
+        let adj_limit = effective_adj_ratio_limit(
+            max_adjacent_resolution_ratio(&mesh, &edge_sites),
+            &tight_thresholds,
+        );
+        let mut certify_tight = |candidate: &MeshState,
+                                 changed_faces: &[usize]|
+         -> Result<(), String> {
+            let Some((min_deg, max_deg)) = angle_range(candidate, changed_faces.iter().copied())
+            else {
+                return Err("invalid triangle".into());
+            };
+            if min_deg < window.minimum_degrees || max_deg > window.maximum_degrees {
+                return Err(format!("angle out of window: [{min_deg}, {max_deg}]"));
+            }
+            let adj_ratio = max_adjacent_resolution_ratio(candidate, &edge_sites)
+                .ok_or_else(|| "invalid voronoi area".to_string())?;
+            if adj_ratio > adj_limit {
+                return Err(format!("adj ratio {adj_ratio} > {adj_limit}"));
+            }
+            Ok(())
+        };
+        let accepted_tight = repair_dual_edges_whole_mesh(
+            &mut mesh,
+            &edge_sites,
+            &fixed_sites,
+            contract,
+            &tight_thresholds,
+            false,
+            &mut certify_tight,
+        );
+        assert!(accepted_tight > 0);
+        for (site, seed) in site_seed.iter().enumerate() {
+            let Some(seed) = *seed else {
+                continue;
+            };
+            let (ratio, cv) =
+                dual_edge_metrics(&mesh.voronoi_cell_from(site, seed).unwrap()).unwrap();
+            assert!(
+                ratio <= tight_thresholds.aspect_ratio_warn
+                    && cv <= tight_thresholds.cell_edge_cv_warn,
+                "site {site} still exceeds custom thresholds: ratio={ratio}, cv={cv}"
             );
         }
     }

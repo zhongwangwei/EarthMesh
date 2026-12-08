@@ -3,7 +3,9 @@
 //! (`earthmesh_cli::certified_options`); the construction takes them as they
 //! are.
 
+pub use crate::coarsen::{DualRepairMode, DualRepairOptions};
 use crate::AngleContractId;
+use earthmesh_quality::QualityThresholds;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CertifiedMode {
@@ -27,7 +29,7 @@ pub enum CertifiedDelivery {
     Coupled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CertifiedRunOptions {
     pub mode: CertifiedMode,
     pub delivery: CertifiedDelivery,
@@ -36,6 +38,8 @@ pub struct CertifiedRunOptions {
     pub maximum_cells: usize,
     pub gradation_rings_per_level: usize,
     pub search_budget: usize,
+    pub dual_repair: DualRepairOptions,
+    pub quality_thresholds: QualityThresholds,
 }
 
 impl Default for CertifiedRunOptions {
@@ -52,6 +56,8 @@ impl Default for CertifiedRunOptions {
             maximum_cells: 10_000_000,
             gradation_rings_per_level: 3,
             search_budget: 100_000,
+            dual_repair: DualRepairOptions::off(),
+            quality_thresholds: QualityThresholds::default(),
         }
     }
 }

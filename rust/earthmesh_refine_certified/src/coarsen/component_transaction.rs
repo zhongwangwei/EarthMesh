@@ -4,7 +4,7 @@
 //! only transition coordinates, then the normal geometry/final-cell/remap gates
 //! decide whether the cloned state is committed.
 
-use super::dual_repair::dual_edge_metrics;
+use super::dual_repair::{dual_edge_metrics, DualRepairMode, DualRepairOptions};
 use super::elastic_block::{solve_elastic_patch_scoped, GeometryFailureWitness, GeometryScope};
 use super::transition_topology::{
     angle_between, hierarchy_parent_neighbours, parent_edge_angle, RetryFocus, RetryRequest,
@@ -723,6 +723,8 @@ pub fn solve_component_transaction_with_contract(
         .map(|(site, _)| source.mesh.is_vertex_live(site).then_some(site))
         .collect::<Vec<_>>();
     let source_remap = VoronoiRemapSource::new(&source.mesh);
+    let dual_repair = DualRepairOptions::off().resolve_with_env();
+    let quality_thresholds = QualityThresholds::default();
     solve_component_transaction_at_level(
         source,
         &source_remap,
@@ -738,6 +740,8 @@ pub fn solve_component_transaction_with_contract(
         angle_contract,
         None,
         CommitCertification::Whole,
+        dual_repair,
+        &quality_thresholds,
     )
 }
 
@@ -757,6 +761,8 @@ pub(super) fn solve_component_transaction_at_level(
     angle_contract: AngleContractId,
     scope: Option<&RegionScope>,
     certification: CommitCertification,
+    dual_repair: DualRepairOptions,
+    quality_thresholds: &QualityThresholds,
 ) -> ComponentTransactionOutcome {
     let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
     // A transaction certified whole reads, and fingerprints, the whole mesh;
@@ -1140,6 +1146,8 @@ pub(super) fn solve_component_transaction_at_level(
                     angle_contract,
                     scope,
                     certification,
+                    dual_repair.mode == DualRepairMode::PerComponentRatioOnly,
+                    quality_thresholds,
                     &mut phase_started,
                 )
             };
@@ -1178,16 +1186,15 @@ pub(super) fn solve_component_transaction_at_level(
                 // Spend a bounded lookahead on a different topology at the
                 // worst cell. The already certified work is the fallback.
                 let alternative = (|| {
-                    if std::env::var("EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD").as_deref() != Ok("1")
-                        || exact_core_candidate
-                    {
+                    if !dual_repair.topology_lookahead || exact_core_candidate {
                         return None;
                     }
                     // A regional search may already span the whole built level.
                     let parents = window_parents.filter(|_| work.within.is_some());
-                    let thresholds = QualityThresholds::default();
-                    let baseline = dual_window_score(&work.mesh.mesh, &thresholds)?;
-                    if baseline.peak <= thresholds.aspect_ratio_warn && baseline.cv_warnings == 0 {
+                    let baseline = dual_window_score(&work.mesh.mesh, quality_thresholds)?;
+                    if baseline.peak <= quality_thresholds.aspect_ratio_warn
+                        && baseline.cv_warnings == 0
+                    {
                         return None;
                     }
                     let mut focus = RetryFocus {
@@ -1313,6 +1320,8 @@ pub(super) fn solve_component_transaction_at_level(
                             angle_contract,
                             scope,
                             certification,
+                            dual_repair.mode == DualRepairMode::PerComponentRatioOnly,
+                            quality_thresholds,
                             &mut phase_started,
                         ) {
                             Ok(result) => result,
@@ -1327,7 +1336,8 @@ pub(super) fn solve_component_transaction_at_level(
                         };
                         counters.elastic_iterations += candidate_report.elastic_iterations;
                         counters.interval_boxes += candidate_report.interval_boxes;
-                        let Some(score) = dual_window_score(&candidate_work.mesh.mesh, &thresholds)
+                        let Some(score) =
+                            dual_window_score(&candidate_work.mesh.mesh, quality_thresholds)
                         else {
                             continue;
                         };
@@ -1781,6 +1791,8 @@ fn certify_candidate(
     angle_contract: AngleContractId,
     scope: Option<&RegionScope>,
     certification: CommitCertification,
+    per_component_dual_repair: bool,
+    quality_thresholds: &QualityThresholds,
     phase_started: &mut Instant,
 ) -> Result<(ComponentCommitReport, (usize, usize)), CandidateAttemptFailure> {
     let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
@@ -1923,6 +1935,8 @@ fn certify_candidate(
             angle_contract,
             geometry_scope.as_ref(),
             (certification == CommitCertification::Changed).then_some(&guard_faces),
+            per_component_dual_repair,
+            quality_thresholds,
         );
         // Include rejected candidates in solve timing, not in a generic failure tail.
         log_component_phase(timing_enabled, component.id, "elastic_solve", phase_started);
@@ -4083,6 +4097,8 @@ mod tests {
             AngleContractId::DomainQuality38To82V1,
             scope,
             certification,
+            DualRepairOptions::off(),
+            &QualityThresholds::default(),
         )
     }
 
@@ -4131,6 +4147,8 @@ mod tests {
                 AngleContractId::DomainQuality38To82V1,
                 None,
                 mode,
+                false,
+                &QualityThresholds::default(),
                 &mut Instant::now(),
             )
         };
