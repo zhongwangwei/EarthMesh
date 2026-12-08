@@ -1,0 +1,75 @@
+# CMRC Dual Voronoi Transition-Zone Repair (`dual_repair`)
+
+`dual_repair` eliminates dual Voronoi edge-ratio (`aspect_ratio > 4.0`) and edge-length CV (`cell_edge_cv > 0.35`) warnings across CMRC reverse-coarsening transition zones while preserving:
+
+- **Zero core distortion**: finest-level (`max_level`) interior vertices are frozen during primary optimization (`Phases 1–3`) so finest core cells remain bit-identical to baseline when untouched.
+- **Full certification**: zero physical, conservation-balance, remap-closure, Delaunay, or Voronoi-validity errors, plus strict primal triangle angle bounds and adjacent-resolution-ratio guardrails.
+- **Zero-regression default (`Off`)**: bit-exact identical output when disabled.
+
+---
+
+## 1. Architecture & Algorithm
+
+1. **Dual-Aware Topology Lookahead** (`rust/earthmesh_refine_certified/src/coarsen/component_transaction.rs`):
+   - Evaluates candidate transition topologies via `dual_window_score` using `dual_cell_metrics_and_area`, tracking `aspect_ratio`, `cell_edge_cv`, and adjacent cell resolution ratio `sqrt(max(A_u, A_v) / min(A_u, A_v))`.
+   - Triggers bounded alternate topology lookahead when any dual warning exists or `max_adj_ratio > max_adjacent_resolution_ratio_warn * 0.975` (`1.95` under default `2.0`).
+   - Rejects alternates that increase warning counts or breach thresholds / adjacent-ratio safety margin.
+2. **Post-Epoch Whole-Mesh Coupled Repair** (`rust/earthmesh_refine_certified/src/coarsen/dual_repair.rs`, orchestrated by `scheduler.rs`):
+   - **Core freeze**: fixes open-region boundary sites plus all non-edge vertices at `max_level` during Phases 1–3.
+   - **Cached evaluator (`DualMeshCache` + `DualPatchEvaluator` + `DualPatchScratch`)**: precomputes vertex/cell fans once per mesh and updates only patch-affected circumcenters and cell areas in tangent coordinates via exact exponential map.
+   - **4-Phase schedule**:
+     - *Phase 1*: Gauss-Seidel coordinate sweeps with batch-first certification and per-move fallback.
+     - *Phase 2*: Warning-targeted `(1 -> 2 -> 3)`-ring L-BFGS (`Normal` then `Polish`) focusing movable neighbors around remaining warnings (including coarser neighbors adjacent to frozen core seams).
+     - *Phase 3*: Whole-transition coupled `Minimax` L-BFGS (with halving damping fallback) to compress tail extremes.
+     - *Phase 4*: Targeted `(1 -> 2 -> 3)`-ring unfreeze around stubborn boundary seams to resolve remaining warnings while respecting primal angle bounds, dual-angle soft regularization, and adjacent-resolution-ratio walls.
+3. **Incremental Local Certification** (`scheduler.rs`):
+   - Per-patch and batch checks validate only `changed_faces` and touching cells via `Certificate::verify_geometry_region_within`, `VoronoiRemapSource::remap_sites_to`, and `row_required_level`.
+   - Followed by a single whole-mesh `max_adjacent_resolution_ratio`, `certify_stage_geometry`, and `certify_stage_cells` gate with full rollback to pre-repair coordinates on rejection.
+
+---
+
+## 2. Configuration & Precedence
+
+All controls are represented by `DualRepairMode` / `DualRepairOptions` (in `rust/earthmesh_refine_certified/src/coarsen/dual_repair.rs`) and threshold-parameterized via `earthmesh_quality::QualityThresholds`.
+
+### `project.yaml` (`earthmesh_project`)
+Under `refinement.certified`:
+- `dual_repair`: `off` (default, omitted in YAML/Namelist) | `per_component` | `coupled`
+- `dual_topology_lookahead`: `true` | `false` (optional override; defaults to `true` when `dual_repair: coupled`, otherwise `false`)
+
+### Engine Namelist (`&certified` and `&quality`)
+- `&certified`:
+  - `NL%dual_repair = 'off' | 'per_component' | 'coupled'` (also accepts `.true.` / `.false.`)
+  - `NL%dual_topology_lookahead = .true. | .false.` (field-order independent)
+- `&quality`: `aspect_ratio_warn`, `cell_edge_cv_warn`, `max_adjacent_resolution_ratio_warn`, and `angle_deviation_warn_deg` are threaded directly into lookahead, patch objectives, and post-repair checks.
+
+### Environment Variable Overrides
+`DualRepairOptions::resolve_with_env` resolves environment overrides in precedence order:
+1. `EARTHMESH_CMRC_DUAL_REPAIR` (`off|none|0|false`, `per_component|ratio_only`, `coupled|whole_mesh|1|true|on`) sets the preset and takes precedence over the legacy variables.
+2. Otherwise, the three legacy experimental flags (`EARTHMESH_CMRC_DUAL_EDGE_REPAIR`, `EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR`, `EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD`, each `"1"`/`"0"`) override `DualRepairOptions` field-by-field.
+
+### Certificate Provenance
+`certified_certificate.json` records the resolved effective execution state under `"dual_repair"`:
+```json
+"dual_repair": {
+  "mode": "off | per_component | coupled",
+  "topology_lookahead": false
+}
+```
+
+---
+
+## 3. Multi-Case Benchmark Summary (`v14` on `7920ts`)
+
+Run `codex-70a109a4880e4b7ea7036b0c98359773` with `EARTHMESH_CMRC_DUAL_REPAIR=1` (16 CPUs, comparing against `v13` `codex-77b5b4770f894920a1afbb91ab2f0d10` and `8dd7bb88` baseline). All 7 runs reported `0` physical/balance/remap/Delaunay/Voronoi-invalid residuals:
+
+| Case | Baseline (`aspect / cv`) | `v14` (`aspect / cv`) | `adj_ratio` (`tw`) | Repair / Wall Time |
+| --- | --- | --- | --- | --- |
+| `pearl_nxp96` (2,525 parent / 108 core) | WARN (`5.5503 / 0.5027`) | Parent **PASS (`3.0938 / 0.3393`)**, Core **PASS (`1.2114 / 0.0799`)** (`dev=3.61°`) | `1.9778` (`0`) | `2.17 s` / `107.35 s` |
+| `chinasea_n32` (4,745 parent / 1,786 core) | WARN (`5.0337 / 0.4867`) | Parent **PASS (`2.9877 / 0.3298`)**, Core **PASS (`2.8680 / 0.3211`)** | `1.9331` (`0`) | `2.29 s` / `10.92 s` |
+| `a3_5ring` (63,810 global atmos) | WARN (`5.0227 / 0.4879`) | **PASS (`3.2582 / 0.3419`)** | `1.8492` (`0`) | `10.50 s` / `33.32 s` (`7.1×` repair speedup over `v12`) |
+| `a3_3ring` (62,752 global atmos) | WARN (`5.1786 / 0.4921`) | **PASS (`3.4087 / 0.3474`)** | `1.8836` (`0`) | `10.20 s` / `33.00 s` (`7.7×` repair speedup over `v12`) |
+| `global_atmos_n6` (856 coarse) | WARN (`4.169 / 0.4549`) | **PASS (`3.2215 / 0.3423`)** | `1.9748` (`0`) | `3.76 s` / `5.88 s` |
+| `global_land_n12` (8,469 global land) | WARN (`4.996 / 0.4910`) | Shape/topology **PASS (`3.4864 / 0.3499`)** (only inherent 3-level `cell_area_cv=1.5605` warn) | `1.9774` (`0`) | `5.12 s` / `26.51 s` |
+
+With `EARTHMESH_CMRC_DUAL_*` unset on `pearl_nxp96`, both `gridfile_NXP0096_hex_earthmesh_regional_parent.nc4` and `gridfile_NXP0096_hex_earthmesh.nc4` are SHA-256 identical to the unmodified `8dd7bb88` baseline.
