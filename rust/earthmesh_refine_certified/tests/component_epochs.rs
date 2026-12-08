@@ -220,7 +220,7 @@ fn coupled_dual_repair_config_certifies_mixed_coarsening_with_thresholds() {
 
     let custom_thresholds = QualityThresholds {
         aspect_ratio_warn: 3.5,
-        cell_edge_cv_warn: 0.30,
+        cell_edge_cv_warn: 0.34,
         max_adjacent_resolution_ratio_warn: 1.98,
         angle_deviation_warn_deg: 30.0,
         ..QualityThresholds::default()

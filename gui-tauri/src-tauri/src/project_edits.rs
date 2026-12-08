@@ -797,8 +797,10 @@ pub(crate) fn set_certified_options(
     search_budget: usize,
 ) -> Result<String, String> {
     let mut cfg = ProjectConfig::from_yaml(&yaml)?;
-    // The merge criteria are kept: they are set by `set_certified_merge`.
+    // The merge criteria and dual-repair options are kept when editing the core certified recipe.
     let merge = cfg.refinement.certified.merge.take();
+    let dual_repair = cfg.refinement.certified.dual_repair;
+    let dual_topology_lookahead = cfg.refinement.certified.dual_topology_lookahead;
     cfg.refinement.certified = earthmesh_project::CertifiedRefinementRecipe {
         mode: match mode.as_str() {
             "safe_mother_only" => earthmesh_project::CertifiedMode::SafeMotherOnly,
@@ -838,6 +840,8 @@ pub(crate) fn set_certified_options(
         maximum_cells,
         gradation_rings_per_level,
         search_budget,
+        dual_repair,
+        dual_topology_lookahead,
         merge,
     };
     validated_yaml(cfg)
