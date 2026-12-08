@@ -131,6 +131,14 @@ pub(super) fn dual_edge_metrics(cell: &VoronoiCell) -> Option<(f64, f64)> {
     Some((longest / shortest, cv))
 }
 
+pub(super) fn dual_cell_metrics_and_area(
+    site_pt: CartesianPoint,
+    cell: &VoronoiCell,
+) -> Option<(f64, f64, f64)> {
+    let (ratio, cv, area, _) = voronoi_metrics_and_area_from_corners(site_pt, &cell.corners, None)?;
+    Some((ratio, cv, area))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct DualRepairScore {
     pub(super) peak: f64,

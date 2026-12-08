@@ -4,8 +4,10 @@
 //! only transition coordinates, then the normal geometry/final-cell/remap gates
 //! decide whether the cloned state is committed.
 
-use super::dual_repair::{dual_edge_metrics, DualRepairMode, DualRepairOptions};
-use super::elastic_block::{solve_elastic_patch_scoped, GeometryFailureWitness, GeometryScope};
+use super::dual_repair::{dual_cell_metrics_and_area, DualRepairMode, DualRepairOptions};
+use super::elastic_block::{
+    add_points, normalized_point, solve_elastic_patch_scoped, GeometryFailureWitness, GeometryScope,
+};
 use super::transition_topology::{
     angle_between, hierarchy_parent_neighbours, parent_edge_angle, RetryFocus, RetryRequest,
 };
@@ -1192,9 +1194,7 @@ pub(super) fn solve_component_transaction_at_level(
                     // A regional search may already span the whole built level.
                     let parents = window_parents.filter(|_| work.within.is_some());
                     let baseline = dual_window_score(&work.mesh.mesh, quality_thresholds)?;
-                    if baseline.peak <= quality_thresholds.aspect_ratio_warn
-                        && baseline.cv_warnings == 0
-                    {
+                    if !baseline.needs_lookahead(quality_thresholds) {
                         return None;
                     }
                     let mut focus = RetryFocus {
@@ -1341,9 +1341,22 @@ pub(super) fn solve_component_transaction_at_level(
                         else {
                             continue;
                         };
-                        let better = score.improves(best_score);
+                        let better = score.improves(best_score, quality_thresholds);
                         if timing_enabled {
-                            eprintln!("earthmesh_cli: cmrc_detail phase=dual_topology_comparison component={} peak={:.5} alternate={:.5} warnings={} alternate_warnings={} cv_warnings={} alternate_cv_warnings={} selected={better}", component.id, best_score.peak, score.peak, best_score.ratio_warnings, score.ratio_warnings, best_score.cv_warnings, score.cv_warnings);
+                            eprintln!(
+                                "earthmesh_cli: cmrc_detail phase=dual_topology_comparison component={} peak={:.5} alternate={:.5} warnings={} alternate_warnings={} cv_warnings={} alternate_cv_warnings={} adj={:.5} alternate_adj={:.5} adj_warnings={} alternate_adj_warnings={} selected={better}",
+                                component.id,
+                                best_score.peak,
+                                score.peak,
+                                best_score.ratio_warnings,
+                                score.ratio_warnings,
+                                best_score.cv_warnings,
+                                score.cv_warnings,
+                                best_score.max_adj_ratio,
+                                score.max_adj_ratio,
+                                best_score.adj_warnings,
+                                score.adj_warnings
+                            );
                         }
                         if better {
                             best_score = score;
@@ -1548,52 +1561,133 @@ pub(super) fn solve_component_transaction_at_level(
     }
 }
 
-#[derive(Clone, Copy)]
+fn adj_margin_limit(thresholds: &QualityThresholds) -> f64 {
+    (thresholds.max_adjacent_resolution_ratio_warn * 0.975).max(1.0)
+}
+
+#[derive(Clone, Copy, Debug)]
 struct DualWindowScore {
     peak: f64,
+    max_cv: f64,
+    max_adj_ratio: f64,
     ratio_warnings: usize,
     cv_warnings: usize,
+    adj_warnings: usize,
     point: CartesianPoint,
 }
 
 impl DualWindowScore {
-    fn improves(self, previous: Self) -> bool {
-        self.ratio_warnings <= previous.ratio_warnings
-            && self.cv_warnings <= previous.cv_warnings
-            && self
-                .peak
-                .total_cmp(&previous.peak)
-                .then(self.ratio_warnings.cmp(&previous.ratio_warnings))
-                .then(self.cv_warnings.cmp(&previous.cv_warnings))
-                .is_lt()
+    fn needs_lookahead(self, thresholds: &QualityThresholds) -> bool {
+        self.ratio_warnings > 0
+            || self.cv_warnings > 0
+            || self.adj_warnings > 0
+            || self.max_adj_ratio > adj_margin_limit(thresholds)
+    }
+
+    fn improves(self, previous: Self, thresholds: &QualityThresholds) -> bool {
+        let adj_margin = adj_margin_limit(thresholds);
+        if self.adj_warnings > previous.adj_warnings
+            || self.ratio_warnings > previous.ratio_warnings
+            || self.cv_warnings > previous.cv_warnings
+            || self.peak > previous.peak.max(thresholds.aspect_ratio_warn)
+            || self.max_cv > previous.max_cv.max(thresholds.cell_edge_cv_warn)
+            || self.max_adj_ratio > previous.max_adj_ratio.max(adj_margin)
+        {
+            return false;
+        }
+        let self_adj_excess = (self.max_adj_ratio - adj_margin).max(0.0);
+        let prev_adj_excess = (previous.max_adj_ratio - adj_margin).max(0.0);
+        self.adj_warnings
+            .cmp(&previous.adj_warnings)
+            .then(self.ratio_warnings.cmp(&previous.ratio_warnings))
+            .then(self.cv_warnings.cmp(&previous.cv_warnings))
+            .then(self_adj_excess.total_cmp(&prev_adj_excess))
+            .then(self.peak.total_cmp(&previous.peak))
+            .then(self.max_cv.total_cmp(&previous.max_cv))
+            .then(self.max_adj_ratio.total_cmp(&previous.max_adj_ratio))
+            .is_lt()
     }
 }
 
 fn dual_window_score(mesh: &MeshState, thresholds: &QualityThresholds) -> Option<DualWindowScore> {
-    let mut seeds = vec![None; mesh.vertices().len()];
+    let n_verts = mesh.vertices().len();
+    let mut seeds = vec![None; n_verts];
     for face in mesh.active_triangle_slots() {
         for site in mesh.triangles()[face] {
             seeds[site].get_or_insert(face);
         }
     }
-    let mut worst: Option<(f64, CartesianPoint)> = None;
+    let mut areas = vec![None; n_verts];
+    let mut worst_ratio: Option<(f64, CartesianPoint)> = None;
+    let mut worst_excess: Option<(f64, CartesianPoint)> = None;
+    let mut max_cv = 0.0_f64;
     let mut ratio_warnings = 0;
     let mut cv_warnings = 0;
     for (site, face) in seeds.into_iter().enumerate() {
         let Some(cell) = face.and_then(|face| mesh.voronoi_cell_from(site, face).ok()) else {
             continue;
         };
-        let (ratio, cv) = dual_edge_metrics(&cell)?;
+        let (ratio, cv, area) = dual_cell_metrics_and_area(mesh.vertices()[site], &cell)?;
+        areas[site] = Some(area);
+        max_cv = max_cv.max(cv);
         ratio_warnings += usize::from(ratio > thresholds.aspect_ratio_warn);
         cv_warnings += usize::from(cv > thresholds.cell_edge_cv_warn);
-        if worst.is_none_or(|(peak, _)| ratio > peak) {
-            worst = Some((ratio, mesh.vertices()[site]));
+        if worst_ratio.is_none_or(|(peak, _)| ratio > peak) {
+            worst_ratio = Some((ratio, mesh.vertices()[site]));
+        }
+        let excess = (ratio / thresholds.aspect_ratio_warn - 1.0)
+            .max(cv / thresholds.cell_edge_cv_warn - 1.0);
+        if excess > 0.0 && worst_excess.is_none_or(|(best, _)| excess > best) {
+            worst_excess = Some((excess, mesh.vertices()[site]));
         }
     }
-    worst.map(|(peak, point)| DualWindowScore {
+    let (peak, worst_ratio_point) = worst_ratio?;
+
+    let mut seen_edges = BTreeSet::new();
+    let mut max_adj_ratio = 1.0_f64;
+    let mut adj_warnings = 0usize;
+    let mut worst_adj_pair: Option<(f64, CartesianPoint)> = None;
+    for face in mesh.active_triangle_slots() {
+        let tri = mesh.triangles()[face];
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let key = (a.min(b), a.max(b));
+            if !seen_edges.insert(key) {
+                continue;
+            }
+            let (Some(au), Some(av)) = (areas[key.0], areas[key.1]) else {
+                continue;
+            };
+            let adj = (au.max(av) / au.min(av)).sqrt();
+            max_adj_ratio = max_adj_ratio.max(adj);
+            adj_warnings += usize::from(adj > thresholds.max_adjacent_resolution_ratio_warn);
+            let mid = normalized_point(add_points(mesh.vertices()[key.0], mesh.vertices()[key.1]))
+                .unwrap_or(mesh.vertices()[key.0]);
+            if worst_adj_pair.is_none_or(|(best, _)| adj > best) {
+                worst_adj_pair = Some((adj, mid));
+            }
+            let excess = adj / thresholds.max_adjacent_resolution_ratio_warn - 1.0;
+            if excess > 0.0 && worst_excess.is_none_or(|(best, _)| excess > best) {
+                worst_excess = Some((excess, mid));
+            }
+        }
+    }
+
+    let point = worst_excess
+        .map(|(_, pt)| pt)
+        .or_else(|| {
+            (max_adj_ratio > adj_margin_limit(thresholds))
+                .then(|| worst_adj_pair.map(|(_, pt)| pt))
+                .flatten()
+        })
+        .unwrap_or(worst_ratio_point);
+
+    Some(DualWindowScore {
         peak,
+        max_cv,
+        max_adj_ratio,
         ratio_warnings,
         cv_warnings,
+        adj_warnings,
         point,
     })
 }
@@ -3659,19 +3753,27 @@ fn target_levels_for(
 mod tests {
     #[test]
     fn dual_window_score_counts_only_cells_over_the_edge_ratio_warning() {
+        let thresholds = QualityThresholds::default();
         let grid = crate::mother_grid::MotherGrid::generate(4).unwrap();
-        let score = super::dual_window_score(&grid.mesh, &QualityThresholds::default()).unwrap();
+        let score = super::dual_window_score(&grid.mesh, &thresholds).unwrap();
         assert!((1.0..4.0).contains(&score.peak));
+        assert!((1.0..1.95).contains(&score.max_adj_ratio));
         assert_eq!(score.ratio_warnings, 0);
         assert_eq!(score.cv_warnings, 0);
+        assert_eq!(score.adj_warnings, 0);
+        assert!(!score.needs_lookahead(&thresholds));
     }
 
     #[test]
     fn reduced_short_edges_cannot_trade_for_more_cv_warnings() {
+        let thresholds = QualityThresholds::default();
         let initial = DualWindowScore {
             peak: 5.0,
+            max_cv: 0.42,
+            max_adj_ratio: 1.85,
             ratio_warnings: 3,
             cv_warnings: 6,
+            adj_warnings: 0,
             point: CartesianPoint::new(1.0, 0.0, 0.0),
         };
         assert!(DualWindowScore {
@@ -3679,13 +3781,56 @@ mod tests {
             ratio_warnings: 2,
             ..initial
         }
-        .improves(initial));
+        .improves(initial, &thresholds));
         assert!(!DualWindowScore {
             peak: 4.0,
             cv_warnings: 7,
             ..initial
         }
-        .improves(initial));
+        .improves(initial, &thresholds));
+        // Lowering peak cannot trade for blowing past adj_margin_limit (1.95).
+        assert!(!DualWindowScore {
+            peak: 3.5,
+            ratio_warnings: 0,
+            max_adj_ratio: 1.98,
+            ..initial
+        }
+        .improves(initial, &thresholds));
+    }
+
+    #[test]
+    fn tight_adj_ratio_triggers_lookahead_and_is_improved_only_without_new_warnings() {
+        let thresholds = QualityThresholds::default();
+        let tight_adj = DualWindowScore {
+            peak: 3.2,
+            max_cv: 0.30,
+            max_adj_ratio: 1.98,
+            ratio_warnings: 0,
+            cv_warnings: 0,
+            adj_warnings: 0,
+            point: CartesianPoint::new(1.0, 0.0, 0.0),
+        };
+        assert!(tight_adj.needs_lookahead(&thresholds));
+        assert!(DualWindowScore {
+            peak: 3.5,
+            max_adj_ratio: 1.92,
+            ..tight_adj
+        }
+        .improves(tight_adj, &thresholds));
+        assert!(!DualWindowScore {
+            max_adj_ratio: 1.92,
+            cv_warnings: 1,
+            max_cv: 0.36,
+            ..tight_adj
+        }
+        .improves(tight_adj, &thresholds));
+        assert!(!DualWindowScore {
+            max_adj_ratio: 1.92,
+            ratio_warnings: 1,
+            peak: 4.1,
+            ..tight_adj
+        }
+        .improves(tight_adj, &thresholds));
     }
 
     use super::*;
