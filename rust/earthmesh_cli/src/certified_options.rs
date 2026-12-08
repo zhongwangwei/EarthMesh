@@ -444,8 +444,10 @@ mod tests {
         assert_eq!(options.maximum_cells, 9000);
         assert_eq!(options.gradation_rings_per_level, 4);
         assert_eq!(options.search_budget, 700);
-        assert_eq!(options.dual_repair, DualRepairOptions::off());
+        assert_eq!(options.dual_repair, DualRepairOptions::coupled());
 
+        let disabled = read_certified_options("&certified\n NL%dual_repair='off'\n/").unwrap();
+        assert_eq!(disabled.dual_repair, DualRepairOptions::off());
         let coupled = read_certified_options("&certified\n NL%dual_repair='coupled'\n/").unwrap();
         assert_eq!(coupled.dual_repair, DualRepairOptions::coupled());
         assert_eq!(

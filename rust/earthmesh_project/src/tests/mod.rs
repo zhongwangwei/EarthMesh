@@ -3363,7 +3363,7 @@ fn certified_algorithm_is_a_parallel_backend_and_lowers_its_strict_bounds() {
         maximum_cells: 900_000,
         gradation_rings_per_level: 5,
         search_budget: 12_000,
-        dual_repair: crate::CertifiedDualRepairMode::Off,
+        dual_repair: crate::CertifiedDualRepairMode::Coupled,
         dual_topology_lookahead: None,
         merge: None,
     };
@@ -3401,20 +3401,43 @@ fn certified_algorithm_is_a_parallel_backend_and_lowers_its_strict_bounds() {
 
 #[test]
 fn certified_dual_repair_roundtrips_yaml_and_lowers_to_namelist() {
-    let mut project = sample();
-    project.domain = DomainConfig::Global;
-    project.refinement.backend = crate::RefinementBackend::Certified;
-    project.refinement.certified.dual_repair = crate::CertifiedDualRepairMode::Coupled;
-    project.refinement.certified.dual_topology_lookahead = Some(false);
+    let mut off_project = sample();
+    off_project.domain = DomainConfig::Global;
+    off_project.refinement.backend = crate::RefinementBackend::Certified;
+    off_project.refinement.certified.dual_repair = crate::CertifiedDualRepairMode::Off;
 
-    let yaml = project.to_yaml().expect("certified dual_repair yaml");
-    assert!(yaml.contains("dual_repair: coupled"), "{yaml}");
+    let off_yaml = off_project
+        .to_yaml()
+        .expect("certified dual_repair off yaml");
+    assert!(off_yaml.contains("dual_repair: off"), "{off_yaml}");
+    let off_reparsed = ProjectConfig::from_yaml(&off_yaml).expect("certified off round trip");
+    assert_eq!(
+        off_reparsed.refinement.certified.dual_repair,
+        crate::CertifiedDualRepairMode::Off
+    );
+    let off_namelist = off_reparsed
+        .try_lower()
+        .expect("CMRC project")
+        .to_namelist();
+    assert!(
+        off_namelist.contains("NL%dual_repair = 'off'"),
+        "{off_namelist}"
+    );
+
+    let mut per_comp = sample();
+    per_comp.domain = DomainConfig::Global;
+    per_comp.refinement.backend = crate::RefinementBackend::Certified;
+    per_comp.refinement.certified.dual_repair = crate::CertifiedDualRepairMode::PerComponent;
+    per_comp.refinement.certified.dual_topology_lookahead = Some(false);
+
+    let yaml = per_comp.to_yaml().expect("certified per_component yaml");
+    assert!(yaml.contains("dual_repair: per_component"), "{yaml}");
     assert!(yaml.contains("dual_topology_lookahead: false"), "{yaml}");
 
-    let reparsed = ProjectConfig::from_yaml(&yaml).expect("certified dual_repair round trip");
+    let reparsed = ProjectConfig::from_yaml(&yaml).expect("certified per_component round trip");
     assert_eq!(
         reparsed.refinement.certified.dual_repair,
-        crate::CertifiedDualRepairMode::Coupled
+        crate::CertifiedDualRepairMode::PerComponent
     );
     assert_eq!(
         reparsed.refinement.certified.dual_topology_lookahead,
@@ -3423,7 +3446,7 @@ fn certified_dual_repair_roundtrips_yaml_and_lowers_to_namelist() {
 
     let namelist = reparsed.try_lower().expect("CMRC project").to_namelist();
     assert!(
-        namelist.contains("NL%dual_repair = 'coupled'"),
+        namelist.contains("NL%dual_repair = 'per_component'"),
         "{namelist}"
     );
     assert!(

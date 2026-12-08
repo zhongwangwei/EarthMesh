@@ -431,14 +431,14 @@ pub enum CertifiedAngleContract {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertifiedDualRepairMode {
-    #[default]
     Off,
     PerComponent,
+    #[default]
     Coupled,
 }
 
 fn is_default_certified_dual_repair(mode: &CertifiedDualRepairMode) -> bool {
-    *mode == CertifiedDualRepairMode::Off
+    *mode == CertifiedDualRepairMode::Coupled
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -480,7 +480,7 @@ impl Default for CertifiedRefinementRecipe {
             maximum_cells: default_certified_maximum_cells(),
             gradation_rings_per_level: default_certified_gradation_rings_per_level(),
             search_budget: default_certified_search_budget(),
-            dual_repair: CertifiedDualRepairMode::Off,
+            dual_repair: CertifiedDualRepairMode::Coupled,
             dual_topology_lookahead: None,
             merge: None,
         }

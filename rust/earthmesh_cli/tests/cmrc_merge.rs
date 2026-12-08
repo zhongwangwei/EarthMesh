@@ -327,18 +327,18 @@ fn a_project_previews_and_runs_its_merge_criteria() {
         "lattice_requirement_remains_hard"
     );
     assert_eq!(certificate["product_outcome"], "certified_adaptive");
-    assert_eq!(certificate["dual_repair"]["mode"], "off");
-    assert_eq!(certificate["dual_repair"]["topology_lookahead"], false);
+    assert_eq!(certificate["dual_repair"]["mode"], "coupled");
+    assert_eq!(certificate["dual_repair"]["topology_lookahead"], true);
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(elsewhere).unwrap();
 }
 
 #[test]
-fn project_dual_repair_coupled_lowers_runs_and_records_certificate() {
-    let root = temp_root("merge_project_dual_coupled");
+fn project_dual_repair_off_lowers_runs_and_records_certificate() {
+    let root = temp_root("merge_project_dual_off");
     write_layers(&root);
     let mut project = ProjectConfig::scaffold(
-        "merge_dual_coupled",
+        "merge_dual_off",
         MeshIntentPreset::Custom,
         DomainConfig::Regional {
             shape: RegionShape::Bbox {
@@ -360,7 +360,7 @@ fn project_dual_repair_coupled_lowers_runs_and_records_certificate() {
     project.refinement.backend = RefinementBackend::Certified;
     project.refinement.certified.mode = CertifiedMode::ReverseCoarsening;
     project.refinement.certified.maximum_cells = 200_000;
-    project.refinement.certified.dual_repair = CertifiedDualRepairMode::Coupled;
+    project.refinement.certified.dual_repair = CertifiedDualRepairMode::Off;
     project.refinement.certified.merge = Some(CertifiedMergeRecipe {
         finest_m: 33_000.0,
         minimum_samples: 4,
@@ -382,7 +382,7 @@ fn project_dual_repair_coupled_lowers_runs_and_records_certificate() {
     let project_path = root.join("project.yaml");
     fs::write(&project_path, project.to_yaml().unwrap()).unwrap();
 
-    let elsewhere = temp_root("merge_project_dual_coupled_cwd");
+    let elsewhere = temp_root("merge_project_dual_off_cwd");
     let output = support::output(
         Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
             .current_dir(&elsewhere)
@@ -418,8 +418,8 @@ fn project_dual_repair_coupled_lowers_runs_and_records_certificate() {
     assert_eq!(certificate["physical_residuals"], 0);
     assert_eq!(certificate["balance_residuals"], 0);
     assert_eq!(certificate["remap_closure_errors"], 0);
-    assert_eq!(certificate["dual_repair"]["mode"], "coupled");
-    assert_eq!(certificate["dual_repair"]["topology_lookahead"], true);
+    assert_eq!(certificate["dual_repair"]["mode"], "off");
+    assert_eq!(certificate["dual_repair"]["topology_lookahead"], false);
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(elsewhere).unwrap();
 }

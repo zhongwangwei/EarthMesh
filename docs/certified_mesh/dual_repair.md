@@ -4,7 +4,7 @@
 
 - **Zero core distortion**: finest-level (`max_level`) interior vertices are frozen during primary optimization (`Phases 1–3`) so finest core cells remain bit-identical to baseline when untouched.
 - **Full certification**: zero physical, conservation-balance, remap-closure, Delaunay, or Voronoi-validity errors, plus strict primal triangle angle bounds and adjacent-resolution-ratio guardrails.
-- **Zero-regression default (`Off`)**: bit-exact identical output when disabled.
+- **Explicit opt-out (`Off` / `EARTHMESH_CMRC_DUAL_REPAIR=0`)**: high-level `CertifiedRefinementRecipe` and `CertifiedRunOptions` enable `coupled` by default, while low-level `DualRepairOptions::default()` stays `Off` and setting `off` produces bit-exact baseline output.
 
 ---
 
@@ -34,12 +34,12 @@ All controls are represented by `DualRepairMode` / `DualRepairOptions` (in `rust
 
 ### `project.yaml` (`earthmesh_project`)
 Under `refinement.certified`:
-- `dual_repair`: `off` (default, omitted in YAML/Namelist) | `per_component` | `coupled`
+- `dual_repair`: `coupled` (default, omitted in YAML/Namelist) | `off` | `per_component`
 - `dual_topology_lookahead`: `true` | `false` (optional override; defaults to `true` when `dual_repair: coupled`, otherwise `false`)
 
 ### Engine Namelist (`&certified` and `&quality`)
-- `&certified`:
-  - `NL%dual_repair = 'off' | 'per_component' | 'coupled'` (also accepts `.true.` / `.false.`)
+- `&certified` (via `CertifiedRunOptions::default()`, default `coupled`):
+  - `NL%dual_repair = 'coupled' | 'per_component' | 'off'` (also accepts `.true.` / `.false.`)
   - `NL%dual_topology_lookahead = .true. | .false.` (field-order independent)
 - `&quality`: `aspect_ratio_warn`, `cell_edge_cv_warn`, `max_adjacent_resolution_ratio_warn`, and `angle_deviation_warn_deg` are threaded directly into lookahead, patch objectives, and post-repair checks.
 

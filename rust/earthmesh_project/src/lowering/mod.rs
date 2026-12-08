@@ -126,12 +126,12 @@ impl LoweredProject {
                 .unwrap_or_default();
             let mut dual_options = String::new();
             match self.certified.dual_repair {
-                crate::CertifiedDualRepairMode::Off => {}
+                crate::CertifiedDualRepairMode::Coupled => {}
+                crate::CertifiedDualRepairMode::Off => {
+                    dual_options.push_str("   NL%dual_repair = 'off'\n");
+                }
                 crate::CertifiedDualRepairMode::PerComponent => {
                     dual_options.push_str("   NL%dual_repair = 'per_component'\n");
-                }
-                crate::CertifiedDualRepairMode::Coupled => {
-                    dual_options.push_str("   NL%dual_repair = 'coupled'\n");
                 }
             }
             if let Some(lookahead) = self.certified.dual_topology_lookahead {

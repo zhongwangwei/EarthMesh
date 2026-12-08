@@ -56,7 +56,7 @@ impl Default for CertifiedRunOptions {
             maximum_cells: 10_000_000,
             gradation_rings_per_level: 3,
             search_budget: 100_000,
-            dual_repair: DualRepairOptions::off(),
+            dual_repair: DualRepairOptions::coupled(),
             quality_thresholds: QualityThresholds::default(),
         }
     }
