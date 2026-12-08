@@ -428,6 +428,19 @@ pub enum CertifiedAngleContract {
     DomainQuality38To82V1,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertifiedDualRepairMode {
+    #[default]
+    Off,
+    PerComponent,
+    Coupled,
+}
+
+fn is_default_certified_dual_repair(mode: &CertifiedDualRepairMode) -> bool {
+    *mode == CertifiedDualRepairMode::Off
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CertifiedRefinementRecipe {
@@ -445,6 +458,10 @@ pub struct CertifiedRefinementRecipe {
     pub gradation_rings_per_level: u8,
     #[serde(default = "default_certified_search_budget")]
     pub search_budget: usize,
+    #[serde(default, skip_serializing_if = "is_default_certified_dual_repair")]
+    pub dual_repair: CertifiedDualRepairMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_topology_lookahead: Option<bool>,
     /// The merge-if-homogeneous requirement (guide 11.111): reverse
     /// coarsening from `finest_m` down to the base, a parent formed only where
     /// every criterion passes on the data it covers. It replaces the
@@ -463,6 +480,8 @@ impl Default for CertifiedRefinementRecipe {
             maximum_cells: default_certified_maximum_cells(),
             gradation_rings_per_level: default_certified_gradation_rings_per_level(),
             search_budget: default_certified_search_budget(),
+            dual_repair: CertifiedDualRepairMode::Off,
+            dual_topology_lookahead: None,
             merge: None,
         }
     }

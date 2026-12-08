@@ -12,9 +12,10 @@ use std::{
 };
 
 use earthmesh_project::{
-    CertifiedMergeCriterion, CertifiedMergeRecipe, CertifiedMergeStatistic, CertifiedMode,
-    DomainConfig, MeshCellKind, MeshDomainKind, MeshIntentPreset, ModelFormat, ProjectConfig,
-    RefinementBackend, RegionShape, ResolutionSpec, ViolationPolicy,
+    CertifiedDualRepairMode, CertifiedMergeCriterion, CertifiedMergeRecipe,
+    CertifiedMergeStatistic, CertifiedMode, DomainConfig, MeshCellKind, MeshDomainKind,
+    MeshIntentPreset, ModelFormat, ProjectConfig, RefinementBackend, RegionShape, ResolutionSpec,
+    ViolationPolicy,
 };
 
 fn temp_root(name: &str) -> PathBuf {
@@ -326,6 +327,99 @@ fn a_project_previews_and_runs_its_merge_criteria() {
         "lattice_requirement_remains_hard"
     );
     assert_eq!(certificate["product_outcome"], "certified_adaptive");
+    assert_eq!(certificate["dual_repair"]["mode"], "off");
+    assert_eq!(certificate["dual_repair"]["topology_lookahead"], false);
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(elsewhere).unwrap();
+}
+
+#[test]
+fn project_dual_repair_coupled_lowers_runs_and_records_certificate() {
+    let root = temp_root("merge_project_dual_coupled");
+    write_layers(&root);
+    let mut project = ProjectConfig::scaffold(
+        "merge_dual_coupled",
+        MeshIntentPreset::Custom,
+        DomainConfig::Regional {
+            shape: RegionShape::Bbox {
+                w: 101.5,
+                e: 104.0,
+                s: 23.5,
+                n: 26.5,
+            },
+            sea_ratio: None,
+        },
+        ResolutionSpec::Nxp(120),
+    );
+    project.target.kind = MeshDomainKind::Earth;
+    project.target.cell = MeshCellKind::Hex;
+    project.target.model_format = ModelFormat::CoLM;
+    project.data_layers.clear();
+    project.quality.on_violation = ViolationPolicy::Warn;
+    project.refinement.enabled = true;
+    project.refinement.backend = RefinementBackend::Certified;
+    project.refinement.certified.mode = CertifiedMode::ReverseCoarsening;
+    project.refinement.certified.maximum_cells = 200_000;
+    project.refinement.certified.dual_repair = CertifiedDualRepairMode::Coupled;
+    project.refinement.certified.merge = Some(CertifiedMergeRecipe {
+        finest_m: 33_000.0,
+        minimum_samples: 4,
+        criteria: vec![
+            CertifiedMergeCriterion {
+                path: "merit".into(),
+                variable: "elv".into(),
+                statistic: CertifiedMergeStatistic::Std,
+                threshold: 5.0,
+            },
+            CertifiedMergeCriterion {
+                path: "landcover.nc".into(),
+                variable: "landtype".into(),
+                statistic: CertifiedMergeStatistic::Purity,
+                threshold: 0.9,
+            },
+        ],
+    });
+    let project_path = root.join("project.yaml");
+    fs::write(&project_path, project.to_yaml().unwrap()).unwrap();
+
+    let elsewhere = temp_root("merge_project_dual_coupled_cwd");
+    let output = support::output(
+        Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
+            .current_dir(&elsewhere)
+            .arg("--project")
+            .arg(&project_path)
+            .args(["--max-tris", "200000", "--quiet"]),
+    )
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut pending = vec![root.clone()];
+    let mut certificates = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "certified_certificate.json")
+            {
+                certificates.push(path);
+            }
+        }
+    }
+    assert_eq!(certificates.len(), 1, "{certificates:?}");
+    let certificate: serde_json::Value =
+        serde_json::from_slice(&fs::read(&certificates[0]).unwrap()).unwrap();
+    assert_eq!(certificate["product_outcome"], "certified_adaptive");
+    assert_eq!(certificate["physical_residuals"], 0);
+    assert_eq!(certificate["balance_residuals"], 0);
+    assert_eq!(certificate["remap_closure_errors"], 0);
+    assert_eq!(certificate["dual_repair"]["mode"], "coupled");
+    assert_eq!(certificate["dual_repair"]["topology_lookahead"], true);
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(elsewhere).unwrap();
 }

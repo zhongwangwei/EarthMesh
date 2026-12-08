@@ -3150,6 +3150,7 @@ fn reverse_mode_publishes_a_dqx_mixed_level_mesh() {
     assert_eq!(certified.physical_residuals, 0);
     assert_eq!(certified.balance_residuals, 0);
     assert_eq!(certified.remap_closure_errors, 0);
+
     let certificate: serde_json::Value =
         serde_json::from_slice(&fs::read(certified.certificate).unwrap()).unwrap();
     assert_eq!(
@@ -3261,6 +3262,11 @@ fn mixed_reverse_coarsening_with_namelist_dual_repair_coupled_certifies() {
     assert_eq!(certified.physical_residuals, 0);
     assert_eq!(certified.balance_residuals, 0);
     assert_eq!(certified.remap_closure_errors, 0);
+
+    let certificate: serde_json::Value =
+        serde_json::from_slice(&fs::read(&certified.certificate).unwrap()).unwrap();
+    assert_eq!(certificate["dual_repair"]["mode"], "coupled");
+    assert_eq!(certificate["dual_repair"]["topology_lookahead"], true);
 
     let gridfile =
         earthmesh_cli::grid_quality_pipeline::read_gridfile_mesh_points(&run.output.output)

@@ -3363,10 +3363,14 @@ fn certified_algorithm_is_a_parallel_backend_and_lowers_its_strict_bounds() {
         maximum_cells: 900_000,
         gradation_rings_per_level: 5,
         search_budget: 12_000,
+        dual_repair: crate::CertifiedDualRepairMode::Off,
+        dual_topology_lookahead: None,
         merge: None,
     };
 
     let yaml = project.to_yaml().expect("certified project yaml");
+    assert!(!yaml.contains("dual_repair"), "{yaml}");
+    assert!(!yaml.contains("dual_topology_lookahead"), "{yaml}");
     let reparsed = ProjectConfig::from_yaml(&yaml).expect("certified yaml round trip");
     assert_eq!(
         reparsed.refinement.backend,
@@ -3383,11 +3387,49 @@ fn certified_algorithm_is_a_parallel_backend_and_lowers_its_strict_bounds() {
     assert!(namelist.contains("NL%maximum_cells = 900000"));
     assert!(namelist.contains("NL%gradation_rings_per_level = 5"));
     assert!(namelist.contains("NL%search_budget = 12000"));
+    assert!(!namelist.contains("NL%dual_repair"), "{namelist}");
+    assert!(
+        !namelist.contains("NL%dual_topology_lookahead"),
+        "{namelist}"
+    );
     assert!(!namelist.contains("&adaptive"));
     assert!(!namelist.contains("legacy"));
     // Nothing chooses where the mother is built: the domain does.
     assert!(!namelist.contains("NL%materialization"), "{namelist}");
     assert!(!namelist.contains("&certified_merge"));
+}
+
+#[test]
+fn certified_dual_repair_roundtrips_yaml_and_lowers_to_namelist() {
+    let mut project = sample();
+    project.domain = DomainConfig::Global;
+    project.refinement.backend = crate::RefinementBackend::Certified;
+    project.refinement.certified.dual_repair = crate::CertifiedDualRepairMode::Coupled;
+    project.refinement.certified.dual_topology_lookahead = Some(false);
+
+    let yaml = project.to_yaml().expect("certified dual_repair yaml");
+    assert!(yaml.contains("dual_repair: coupled"), "{yaml}");
+    assert!(yaml.contains("dual_topology_lookahead: false"), "{yaml}");
+
+    let reparsed = ProjectConfig::from_yaml(&yaml).expect("certified dual_repair round trip");
+    assert_eq!(
+        reparsed.refinement.certified.dual_repair,
+        crate::CertifiedDualRepairMode::Coupled
+    );
+    assert_eq!(
+        reparsed.refinement.certified.dual_topology_lookahead,
+        Some(false)
+    );
+
+    let namelist = reparsed.try_lower().expect("CMRC project").to_namelist();
+    assert!(
+        namelist.contains("NL%dual_repair = 'coupled'"),
+        "{namelist}"
+    );
+    assert!(
+        namelist.contains("NL%dual_topology_lookahead = .false."),
+        "{namelist}"
+    );
 }
 
 /// A regional run is built and published as its region, a global run whole

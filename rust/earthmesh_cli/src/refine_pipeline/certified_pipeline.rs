@@ -8,7 +8,7 @@
 use crate::atomic_output::publish_artifacts;
 use crate::certified_options::{
     read_certified_merge_options, CertifiedDelivery, CertifiedMergeOptions, CertifiedMode,
-    CertifiedRunOptions,
+    CertifiedRunOptions, DualRepairMode,
 };
 use crate::gridfile_mesh_from_one_based_state;
 use crate::mkgrd_run_types::CertifiedRunRecord;
@@ -1200,6 +1200,7 @@ pub(super) fn deliver_certified(
     };
     let requirement_layers =
         requirements.layer_report(elastic_report.as_ref(), options.gradation_rings_per_level);
+    let effective_dual_repair = options.dual_repair.resolve_with_env();
     let elastic_report_json = elastic_report.as_ref().map(elastic_report_json);
     let mut certificate_document = serde_json::json!({
         "backend": "certified",
@@ -1298,6 +1299,14 @@ pub(super) fn deliver_certified(
     certificate_document["region"] = region
         .as_ref()
         .map_or(serde_json::Value::Null, region_publication_json);
+    certificate_document["dual_repair"] = serde_json::json!({
+        "mode": match effective_dual_repair.mode {
+            DualRepairMode::Off => "off",
+            DualRepairMode::PerComponentRatioOnly => "per_component",
+            DualRepairMode::WholeMeshCoupled => "coupled",
+        },
+        "topology_lookahead": effective_dual_repair.topology_lookahead,
+    });
     let mut manifest = serde_json::json!({
         "backend": "certified",
         "angle_contract": options.angle_contract.as_str(),

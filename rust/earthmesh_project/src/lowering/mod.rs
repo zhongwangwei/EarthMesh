@@ -124,29 +124,48 @@ impl LoweredProject {
                     section
                 })
                 .unwrap_or_default();
+            let mut dual_options = String::new();
+            match self.certified.dual_repair {
+                crate::CertifiedDualRepairMode::Off => {}
+                crate::CertifiedDualRepairMode::PerComponent => {
+                    dual_options.push_str("   NL%dual_repair = 'per_component'\n");
+                }
+                crate::CertifiedDualRepairMode::Coupled => {
+                    dual_options.push_str("   NL%dual_repair = 'coupled'\n");
+                }
+            }
+            if let Some(lookahead) = self.certified.dual_topology_lookahead {
+                dual_options.push_str(&format!(
+                    "   NL%dual_topology_lookahead = {}\n",
+                    if lookahead { ".true." } else { ".false." }
+                ));
+            }
             format!(
-                    "&certified\n   NL%mode = '{}'\n   NL%delivery = '{}'\n   NL%angle_contract = '{}'\n   NL%maximum_level = {}\n   NL%maximum_cells = {}\n   NL%gradation_rings_per_level = {}\n   NL%search_budget = {}\n/\n\n{}",
-                    match self.certified.mode {
-                        crate::CertifiedMode::SafeMotherOnly => "safe_mother_only",
-                        crate::CertifiedMode::ReverseCoarsening => "reverse_coarsening",
-                        crate::CertifiedMode::StretchedMother => "stretched_mother",
-                        crate::CertifiedMode::EquidistributedMother => "equidistributed_mother",
-                    },
-                    match self.certified.delivery {
-                        crate::CertifiedDeliveryMode::Tri => "tri",
-                        crate::CertifiedDeliveryMode::Hex => "hex",
-                        crate::CertifiedDeliveryMode::Coupled => "coupled",
-                    },
-                    match self.certified.angle_contract {
-                        crate::CertifiedAngleContract::LegacyStrict40To80 => "legacy_strict_40_to_80",
-                        crate::CertifiedAngleContract::DomainQuality38To82V1 => "domain_quality_38_to_82_v1",
-                    },
-                    self.certified.maximum_level,
-                    self.certified.maximum_cells,
-                    self.certified.gradation_rings_per_level,
-                    self.certified.search_budget,
-                    merge,
-                )
+                "&certified\n   NL%mode = '{}'\n   NL%delivery = '{}'\n   NL%angle_contract = '{}'\n   NL%maximum_level = {}\n   NL%maximum_cells = {}\n   NL%gradation_rings_per_level = {}\n   NL%search_budget = {}\n{}/\n\n{}",
+                match self.certified.mode {
+                    crate::CertifiedMode::SafeMotherOnly => "safe_mother_only",
+                    crate::CertifiedMode::ReverseCoarsening => "reverse_coarsening",
+                    crate::CertifiedMode::StretchedMother => "stretched_mother",
+                    crate::CertifiedMode::EquidistributedMother => "equidistributed_mother",
+                },
+                match self.certified.delivery {
+                    crate::CertifiedDeliveryMode::Tri => "tri",
+                    crate::CertifiedDeliveryMode::Hex => "hex",
+                    crate::CertifiedDeliveryMode::Coupled => "coupled",
+                },
+                match self.certified.angle_contract {
+                    crate::CertifiedAngleContract::LegacyStrict40To80 => "legacy_strict_40_to_80",
+                    crate::CertifiedAngleContract::DomainQuality38To82V1 => {
+                        "domain_quality_38_to_82_v1"
+                    }
+                },
+                self.certified.maximum_level,
+                self.certified.maximum_cells,
+                self.certified.gradation_rings_per_level,
+                self.certified.search_budget,
+                dual_options,
+                merge,
+            )
         } else {
             String::new()
         };
