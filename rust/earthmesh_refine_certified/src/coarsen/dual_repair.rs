@@ -1,0 +1,2648 @@
+//! Post-epoch dual Voronoi edge-ratio and edge-CV repair across transition zones.
+
+use super::elastic_block::{
+    add_points, angle_range, dot, exponential_map, normalized_point, scale_point, tangent_basis,
+};
+use crate::certificate::{spherical_triangle_angles, AngleContract, AngleContractId};
+use earthmesh_mesh::{
+    arc_length_unit_sphere, cross, magnitude, spherical_circumcenter_from_barycenter,
+    CartesianPoint, MeshState, VoronoiCell,
+};
+use earthmesh_quality::QualityThresholds;
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+pub(super) fn dual_edge_metrics(cell: &VoronoiCell) -> Option<(f64, f64)> {
+    let mut shortest = f64::INFINITY;
+    let mut longest: f64 = 0.0;
+    let mut sum = 0.0;
+    let mut squares = 0.0;
+    for (&a, &b) in cell.corners.iter().zip(cell.corners.iter().cycle().skip(1)) {
+        let length = arc_length_unit_sphere(a, b);
+        shortest = shortest.min(length);
+        longest = longest.max(length);
+        sum += length;
+        squares += length * length;
+    }
+    if !shortest.is_finite() || shortest <= 0.0 || !squares.is_finite() {
+        return None;
+    }
+    let n = cell.corners.len() as f64;
+    let mean = sum / n;
+    let cv = (squares / n - mean * mean).max(0.0).sqrt() / mean;
+    Some((longest / shortest, cv))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DualRepairScore {
+    pub(super) peak: f64,
+    pub(super) max_cv: f64,
+    pub(super) shape_loss: f64,
+    pub(super) ratio_warnings: usize,
+    pub(super) cv_warnings: usize,
+}
+
+impl DualRepairScore {
+    pub(super) fn improves(
+        &self,
+        previous: &Self,
+        joint: bool,
+        ratio_limit: f64,
+        cv_limit: f64,
+    ) -> bool {
+        let peak_limit = if joint {
+            previous.peak.max(ratio_limit)
+        } else {
+            previous.peak
+        };
+        let cv_peak_limit = previous.max_cv.max(cv_limit);
+        self.peak <= peak_limit
+            && self.shape_loss < previous.shape_loss
+            && (!joint
+                || (self.max_cv <= cv_peak_limit
+                    && self.ratio_warnings <= previous.ratio_warnings
+                    && self.cv_warnings <= previous.cv_warnings))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DualLossMode {
+    Normal,
+    Polish,
+    Minimax,
+}
+
+fn dual_cell_shape_loss(
+    ratio: f64,
+    cv: f64,
+    ratio_limit: f64,
+    cv_limit: f64,
+    mode: DualLossMode,
+) -> f64 {
+    match mode {
+        DualLossMode::Minimax => {
+            let r_base = ratio_limit * 0.60;
+            let cv_base = cv_limit * 0.715;
+            let dr = (ratio / r_base - 1.0).max(0.0);
+            let dc = (cv / cv_base - 1.0).max(0.0);
+            2.0e4 * dr.powi(4) + 50.0 * dr * dr + 2.0e5 * dc.powi(4) + 200.0 * dc * dc
+        }
+        DualLossMode::Polish => {
+            let r_target = ratio_limit * 0.96;
+            let cv_target = cv_limit * 0.96;
+            let r_soft = ratio_limit * 0.85;
+            let cv_soft = cv_limit * 0.88;
+            500.0 * (ratio / r_target - 1.0).max(0.0).powi(2)
+                + 1.0 * (ratio / r_soft - 1.0).max(0.0).powi(2)
+                + 2000.0 * (cv / cv_target - 1.0).max(0.0).powi(2)
+                + 1.0 * (cv / cv_soft - 1.0).max(0.0).powi(2)
+        }
+        DualLossMode::Normal => {
+            let r_soft = ratio_limit * 0.80;
+            let cv_soft = cv_limit * 0.80;
+            40.0 * (ratio / ratio_limit - 1.0).max(0.0).powi(2)
+                + 2.0 * (ratio / r_soft - 1.0).max(0.0).powi(2)
+                + 60.0 * (cv / cv_limit - 1.0).max(0.0).powi(2)
+                + 3.0 * (cv / cv_soft - 1.0).max(0.0).powi(2)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PatchEvalResult {
+    smooth_loss: f64,
+    score: DualRepairScore,
+    angles_ok: bool,
+    adj_ok: bool,
+}
+
+fn triangle_circumcenter(verts: &[CartesianPoint], tri: [usize; 3]) -> Option<CartesianPoint> {
+    let points = tri.map(|corner| verts[corner]);
+    let barycentre = CartesianPoint::new(
+        (points[0].x + points[1].x + points[2].x) / 3.0,
+        (points[0].y + points[1].y + points[2].y) / 3.0,
+        (points[0].z + points[1].z + points[2].z) / 3.0,
+    );
+    spherical_circumcenter_from_barycenter(barycentre, points)
+}
+
+fn dual_cell_angle_dev_loss(corners: &[CartesianPoint], mode: DualLossMode) -> Option<f64> {
+    let n = corners.len();
+    if n < 3 {
+        return None;
+    }
+    let reg_deg = 180.0 * (n as f64 - 2.0) / n as f64;
+    let (soft_deg, weight) = match mode {
+        DualLossMode::Minimax => (24.0, 0.25),
+        DualLossMode::Normal => (26.0, 0.05),
+        DualLossMode::Polish => (28.0, 0.02),
+    };
+    let mut pen = 0.0;
+    for i in 0..n {
+        let p = corners[i];
+        let prev = corners[(i + n - 1) % n];
+        let next = corners[(i + 1) % n];
+        let t1 = add_points(prev, scale_point(p, -dot(prev, p)));
+        let t2 = add_points(next, scale_point(p, -dot(next, p)));
+        let l1 = magnitude(t1);
+        let l2 = magnitude(t2);
+        if !l1.is_finite() || l1 <= 0.0 || !l2.is_finite() || l2 <= 0.0 {
+            return None;
+        }
+        let cos_a = (dot(t1, t2) / (l1 * l2)).clamp(-1.0, 1.0);
+        let ang_deg = cos_a.acos().to_degrees();
+        let excess = ((ang_deg - reg_deg).abs() - soft_deg).max(0.0);
+        pen += weight * excess * excess;
+    }
+    pen.is_finite().then_some(pen)
+}
+
+fn voronoi_metrics_and_area_from_corners(
+    site_pt: CartesianPoint,
+    corners: &[CartesianPoint],
+    angle_mode: Option<DualLossMode>,
+) -> Option<(f64, f64, f64, f64)> {
+    let p0 = normalized_point(site_pt)?;
+    let n_corners = corners.len();
+    if n_corners < 3 {
+        return None;
+    }
+    let mut shortest = f64::INFINITY;
+    let mut longest: f64 = 0.0;
+    let mut sum = 0.0;
+    let mut squares = 0.0;
+    let mut area = 0.0;
+    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        let length = arc_length_unit_sphere(a, b);
+        shortest = shortest.min(length);
+        longest = longest.max(length);
+        sum += length;
+        squares += length * length;
+        let num = dot(p0, cross(a, b)).abs();
+        let den = 1.0 + dot(p0, a) + dot(a, b) + dot(b, p0);
+        area += 2.0 * num.atan2(den);
+    }
+    if !shortest.is_finite()
+        || shortest <= 0.0
+        || !squares.is_finite()
+        || !area.is_finite()
+        || area <= 0.0
+    {
+        return None;
+    }
+    let dual_angle_pen = match angle_mode {
+        Some(mode) => dual_cell_angle_dev_loss(corners, mode)?,
+        None => 0.0,
+    };
+    let n = n_corners as f64;
+    let mean = sum / n;
+    let cv = (squares / n - mean * mean).max(0.0).sqrt() / mean;
+    Some((longest / shortest, cv, area, dual_angle_pen))
+}
+
+fn eval_cell_from_faces<F>(
+    site_pt: CartesianPoint,
+    faces: &[usize],
+    angle_mode: Option<DualLossMode>,
+    mut get_cc: F,
+) -> Option<(f64, f64, f64, f64)>
+where
+    F: FnMut(usize) -> Option<CartesianPoint>,
+{
+    let n = faces.len();
+    if n < 3 {
+        return None;
+    }
+    if n <= 16 {
+        let mut buf = [CartesianPoint::new(0.0, 0.0, 0.0); 16];
+        for (dst, &f) in buf[..n].iter_mut().zip(faces) {
+            *dst = get_cc(f)?;
+        }
+        voronoi_metrics_and_area_from_corners(site_pt, &buf[..n], angle_mode)
+    } else {
+        let mut vec = Vec::with_capacity(n);
+        for &f in faces {
+            vec.push(get_cc(f)?);
+        }
+        voronoi_metrics_and_area_from_corners(site_pt, &vec, angle_mode)
+    }
+}
+
+struct DualMeshCache {
+    triangles: Vec<[usize; 3]>,
+    cell_faces: Vec<Vec<usize>>,
+    vertex_cells: Vec<Vec<usize>>,
+    vertex_adj_internal: Vec<Vec<(usize, usize)>>,
+    vertex_adj_external: Vec<Vec<(usize, usize)>>,
+}
+
+impl DualMeshCache {
+    fn build(
+        mesh: &MeshState,
+        vertex_faces: &[Vec<usize>],
+        vertex_neighbors: &[Vec<usize>],
+        site_seed: &[Option<usize>],
+        edge_sites: &BTreeSet<usize>,
+    ) -> Option<Self> {
+        let n_verts = mesh.vertices().len();
+        let triangles = mesh.triangles().to_vec();
+        let mut cell_faces = vec![Vec::new(); n_verts];
+        for site in 0..n_verts {
+            if edge_sites.contains(&site) {
+                continue;
+            }
+            let Some(seed) = site_seed[site] else {
+                continue;
+            };
+            let mut ring = mesh.triangle_fan_from(site, seed).ok()?;
+            if let Some((start, _)) = ring.iter().enumerate().min_by_key(|(_, &t)| t) {
+                ring.rotate_left(start);
+            }
+            cell_faces[site] = ring;
+        }
+
+        let mut vertex_cells = vec![Vec::new(); n_verts];
+        let mut vertex_adj_internal = vec![Vec::new(); n_verts];
+        let mut vertex_adj_external = vec![Vec::new(); n_verts];
+        for u in 0..n_verts {
+            if vertex_faces[u].is_empty() {
+                continue;
+            }
+            let mut cells_set = BTreeSet::new();
+            for &face in &vertex_faces[u] {
+                for other in triangles[face] {
+                    if !cell_faces[other].is_empty() {
+                        cells_set.insert(other);
+                    }
+                }
+            }
+            let u_cells: Vec<usize> = cells_set.into_iter().collect();
+            let mut seen_pairs = BTreeSet::new();
+            for (ia, &sa) in u_cells.iter().enumerate() {
+                for &nb in &vertex_neighbors[sa] {
+                    if cell_faces[nb].is_empty() || !seen_pairs.insert((sa.min(nb), sa.max(nb))) {
+                        continue;
+                    }
+                    if let Ok(ib) = u_cells.binary_search(&nb) {
+                        let (lo, hi) = if ia < ib { (ia, ib) } else { (ib, ia) };
+                        vertex_adj_internal[u].push((lo, hi));
+                    } else {
+                        vertex_adj_external[u].push((ia, nb));
+                    }
+                }
+            }
+            vertex_cells[u] = u_cells;
+        }
+
+        Some(Self {
+            triangles,
+            cell_faces,
+            vertex_cells,
+            vertex_adj_internal,
+            vertex_adj_external,
+        })
+    }
+}
+
+fn smooth_angle_penalty_params(
+    min_deg: f64,
+    max_deg: f64,
+    mode: DualLossMode,
+) -> (f64, f64, f64, f64, f64, f64) {
+    match mode {
+        DualLossMode::Minimax => (
+            min_deg + 0.018,
+            max_deg - 0.018,
+            min_deg + 1.0,
+            max_deg - 1.0,
+            350.0,
+            1.0e8,
+        ),
+        DualLossMode::Polish => (
+            min_deg + 0.008,
+            max_deg - 0.008,
+            min_deg + 0.03,
+            max_deg - 0.03,
+            1.0,
+            1.0e7,
+        ),
+        DualLossMode::Normal => (
+            min_deg + 0.005,
+            max_deg - 0.005,
+            min_deg + 0.05,
+            max_deg - 0.05,
+            50.0,
+            1.0e7,
+        ),
+    }
+}
+
+fn smooth_angle_penalty_from_verts(
+    verts: &[CartesianPoint],
+    triangles: &[[usize; 3]],
+    faces: &[usize],
+    min_deg: f64,
+    max_deg: f64,
+    mode: DualLossMode,
+    override_vert: Option<(usize, CartesianPoint)>,
+) -> Option<(f64, bool)> {
+    let (lo_wall, hi_wall, lo_s, hi_s, soft_w, wall_w) =
+        smooth_angle_penalty_params(min_deg, max_deg, mode);
+    let strict_lo = min_deg + 0.0005;
+    let strict_hi = max_deg - 0.0005;
+    let mut penalty = 0.0;
+    let mut all_strict = true;
+    for &face in faces {
+        let pts = triangles[face].map(|site| match override_vert {
+            Some((ov, pt)) if site == ov => pt,
+            _ => verts[site],
+        });
+        let angles = spherical_triangle_angles(pts)?;
+        for angle in angles {
+            if !angle.is_finite() {
+                return None;
+            }
+            if angle < strict_lo || angle > strict_hi {
+                all_strict = false;
+            }
+            let lo_v = (lo_wall - angle).max(0.0);
+            let hi_v = (angle - hi_wall).max(0.0);
+            let lo_b = (lo_s - angle).max(0.0);
+            let hi_b = (angle - hi_s).max(0.0);
+            penalty +=
+                wall_w * (lo_v.powi(3) + hi_v.powi(3)) + soft_w * (lo_b * lo_b + hi_b * hi_b);
+        }
+    }
+    Some((penalty, all_strict))
+}
+
+#[cfg(test)]
+fn smooth_angle_penalty(
+    mesh: &MeshState,
+    faces: &[usize],
+    min_deg: f64,
+    max_deg: f64,
+    mode: DualLossMode,
+) -> Option<f64> {
+    let live: Vec<usize> = faces
+        .iter()
+        .copied()
+        .filter(|&face| mesh.is_triangle_live(face))
+        .collect();
+    smooth_angle_penalty_from_verts(
+        mesh.vertices(),
+        mesh.triangles(),
+        &live,
+        min_deg,
+        max_deg,
+        mode,
+        None,
+    )
+    .map(|(penalty, _)| penalty)
+}
+
+fn angles_strictly_inside(mesh: &MeshState, faces: &[usize], min_deg: f64, max_deg: f64) -> bool {
+    let lo = min_deg + 0.0005;
+    let hi = max_deg - 0.0005;
+    angle_range(mesh, faces.iter().copied()).is_some_and(|(mn, mx)| mn >= lo && mx <= hi)
+}
+
+fn local_vertex_edge_scale(mesh: &MeshState, site: usize, faces: &[usize]) -> Option<f64> {
+    let center = mesh.vertices()[site];
+    let mut min_len = f64::INFINITY;
+    for &face in faces {
+        if !mesh.is_triangle_live(face) {
+            continue;
+        }
+        for other in mesh.triangles()[face] {
+            if other == site {
+                continue;
+            }
+            let len = arc_length_unit_sphere(center, mesh.vertices()[other]);
+            if len.is_finite() && len > 0.0 {
+                min_len = min_len.min(len);
+            }
+        }
+    }
+    (min_len.is_finite() && min_len > 0.0).then_some(min_len)
+}
+
+fn score_dual_cells(
+    mesh: &MeshState,
+    seeds: &[(usize, usize)],
+    thresholds: &QualityThresholds,
+    joint: bool,
+    mode: DualLossMode,
+) -> Option<DualRepairScore> {
+    let ratio_limit = thresholds.aspect_ratio_warn;
+    let cv_limit = thresholds.cell_edge_cv_warn;
+    let mut score = DualRepairScore::default();
+    for &(site, seed) in seeds {
+        let (ratio, cv) = dual_edge_metrics(&mesh.voronoi_cell_from(site, seed).ok()?)?;
+        score.peak = score.peak.max(ratio);
+        score.max_cv = score.max_cv.max(cv);
+        if joint {
+            score.shape_loss += dual_cell_shape_loss(ratio, cv, ratio_limit, cv_limit, mode);
+            score.ratio_warnings += usize::from(ratio > ratio_limit);
+            score.cv_warnings += usize::from(cv > cv_limit);
+        } else {
+            score.shape_loss += (ratio - ratio_limit).max(0.0).powi(2);
+        }
+    }
+    Some(score)
+}
+
+fn voronoi_cell_area(p0: CartesianPoint, cell: &VoronoiCell) -> Option<f64> {
+    let mut area = 0.0;
+    for (&a, &b) in cell.corners.iter().zip(cell.corners.iter().cycle().skip(1)) {
+        let num = dot(p0, cross(a, b)).abs();
+        let den = 1.0 + dot(p0, a) + dot(a, b) + dot(b, p0);
+        area += 2.0 * num.atan2(den);
+    }
+    (area.is_finite() && area > 0.0).then_some(area)
+}
+
+fn voronoi_area(mesh: &MeshState, site: usize, seed: usize) -> Option<f64> {
+    let cell = mesh.voronoi_cell_from(site, seed).ok()?;
+    let p0 = normalized_point(mesh.vertices()[site])?;
+    voronoi_cell_area(p0, &cell)
+}
+
+fn adj_ratio_penalty_term(ratio: f64, adj_limit: f64, mode: DualLossMode) -> f64 {
+    let (hard, soft, hard_w, soft_w) = match mode {
+        DualLossMode::Minimax => (
+            (adj_limit - 0.006).max(1.0),
+            (adj_limit - 0.038).max(1.0),
+            1.0e6,
+            50.0,
+        ),
+        DualLossMode::Polish => (
+            (adj_limit - 0.005).max(1.0),
+            (adj_limit - 0.025).max(1.0),
+            1.0e8,
+            200.0,
+        ),
+        DualLossMode::Normal => (
+            (adj_limit - 0.002).max(1.0),
+            (adj_limit - 0.02).max(1.0),
+            1.0e5,
+            20.0,
+        ),
+    };
+    let r_hard = (ratio - hard).max(0.0);
+    let r_soft = (ratio - soft).max(0.0);
+    hard_w * r_hard.powi(3) + soft_w * r_soft * r_soft
+}
+
+fn collect_local_adj_ratios(
+    mesh: &MeshState,
+    seeds: &[(usize, usize)],
+    vertex_neighbors: &[Vec<usize>],
+    site_seed: &[Option<usize>],
+    edge_sites: &BTreeSet<usize>,
+) -> Option<Vec<f64>> {
+    let mut areas: BTreeMap<usize, f64> = BTreeMap::new();
+    for &(site, seed) in seeds {
+        areas.insert(site, voronoi_area(mesh, site, seed)?);
+    }
+    let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut ratios = Vec::new();
+    for &(site, _) in seeds {
+        let ac = areas[&site];
+        for &nb in &vertex_neighbors[site] {
+            if edge_sites.contains(&nb) || !seen_pairs.insert((site.min(nb), site.max(nb))) {
+                continue;
+            }
+            let Some(seed_nb) = site_seed[nb] else {
+                continue;
+            };
+            let an = if let Some(&cached) = areas.get(&nb) {
+                cached
+            } else {
+                let area = voronoi_area(mesh, nb, seed_nb)?;
+                areas.insert(nb, area);
+                area
+            };
+            ratios.push((ac.max(an) / ac.min(an)).sqrt());
+        }
+    }
+    Some(ratios)
+}
+
+fn local_adjacent_resolution_ok(
+    mesh: &MeshState,
+    seeds: &[(usize, usize)],
+    vertex_neighbors: &[Vec<usize>],
+    site_seed: &[Option<usize>],
+    edge_sites: &BTreeSet<usize>,
+    adj_limit: f64,
+) -> bool {
+    collect_local_adj_ratios(mesh, seeds, vertex_neighbors, site_seed, edge_sites)
+        .is_some_and(|ratios| ratios.into_iter().all(|r| r <= adj_limit))
+}
+
+#[cfg(test)]
+fn smooth_adjacent_resolution_penalty(
+    mesh: &MeshState,
+    seeds: &[(usize, usize)],
+    vertex_neighbors: &[Vec<usize>],
+    site_seed: &[Option<usize>],
+    edge_sites: &BTreeSet<usize>,
+    adj_limit: f64,
+    mode: DualLossMode,
+) -> Option<f64> {
+    let ratios = collect_local_adj_ratios(mesh, seeds, vertex_neighbors, site_seed, edge_sites)?;
+    let mut penalty = 0.0;
+    for r in ratios {
+        penalty += adj_ratio_penalty_term(r, adj_limit, mode);
+    }
+    penalty.is_finite().then_some(penalty)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn eval_dual_and_adj_loss(
+    mesh: &MeshState,
+    seeds: &[(usize, usize)],
+    vertex_neighbors: &[Vec<usize>],
+    site_seed: &[Option<usize>],
+    edge_sites: &BTreeSet<usize>,
+    adj_limit: f64,
+    thresholds: &QualityThresholds,
+    mode: DualLossMode,
+) -> Option<f64> {
+    let ratio_limit = thresholds.aspect_ratio_warn;
+    let cv_limit = thresholds.cell_edge_cv_warn;
+    let mut shape_loss = 0.0;
+    let mut areas: BTreeMap<usize, f64> = BTreeMap::new();
+    for &(site, seed) in seeds {
+        let cell = mesh.voronoi_cell_from(site, seed).ok()?;
+        let (ratio, cv) = dual_edge_metrics(&cell)?;
+        shape_loss += dual_cell_shape_loss(ratio, cv, ratio_limit, cv_limit, mode);
+        shape_loss += dual_cell_angle_dev_loss(&cell.corners, mode)?;
+        let p0 = normalized_point(mesh.vertices()[site])?;
+        areas.insert(site, voronoi_cell_area(p0, &cell)?);
+    }
+    let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut adj_penalty = 0.0;
+    for &(site, _) in seeds {
+        let ac = areas[&site];
+        for &nb in &vertex_neighbors[site] {
+            if edge_sites.contains(&nb) || !seen_pairs.insert((site.min(nb), site.max(nb))) {
+                continue;
+            }
+            let Some(seed_nb) = site_seed[nb] else {
+                continue;
+            };
+            let an = if let Some(&cached) = areas.get(&nb) {
+                cached
+            } else {
+                let area = voronoi_area(mesh, nb, seed_nb)?;
+                areas.insert(nb, area);
+                area
+            };
+            let r = (ac.max(an) / ac.min(an)).sqrt();
+            adj_penalty += adj_ratio_penalty_term(r, adj_limit, mode);
+        }
+    }
+    let total = shape_loss + adj_penalty;
+    total.is_finite().then_some(total)
+}
+
+pub(super) fn max_adjacent_resolution_ratio(
+    mesh: &MeshState,
+    edge_sites: &BTreeSet<usize>,
+) -> Option<f64> {
+    let n_verts = mesh.vertices().len();
+    let mut site_seed: Vec<Option<usize>> = vec![None; n_verts];
+    for face in mesh.active_triangle_slots() {
+        for site in mesh.triangles()[face] {
+            site_seed[site].get_or_insert(face);
+        }
+    }
+    let mut areas: Vec<Option<f64>> = vec![None; n_verts];
+    for (site, seed) in site_seed.iter().enumerate() {
+        let Some(seed) = *seed else {
+            continue;
+        };
+        if edge_sites.contains(&site) {
+            continue;
+        }
+        areas[site] = Some(voronoi_area(mesh, site, seed)?);
+    }
+    let mut max_ratio = 1.0_f64;
+    for face in mesh.active_triangle_slots() {
+        let [a, b, c] = mesh.triangles()[face];
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if let (Some(au), Some(av)) = (areas[u], areas[v]) {
+                max_ratio = max_ratio.max((au.max(av) / au.min(av)).sqrt());
+            }
+        }
+    }
+    Some(max_ratio)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dual_gs_sweep(
+    mesh: &mut MeshState,
+    movable: &[usize],
+    vertex_faces: &[Vec<usize>],
+    vertex_seeds: &[Vec<(usize, usize)>],
+    vertex_neighbors: &[Vec<usize>],
+    site_seed: &[Option<usize>],
+    edge_sites: &BTreeSet<usize>,
+    adj_limit: f64,
+    initial_positions: &[CartesianPoint],
+    initial_scales: &[f64],
+    max_disp_frac: f64,
+    contract: AngleContractId,
+    thresholds: &QualityThresholds,
+    mut certify: Option<&mut dyn FnMut(&MeshState) -> bool>,
+) -> usize {
+    let window = AngleContract::for_id(contract).internal;
+    let min_deg = window.minimum_degrees;
+    let max_deg = window.maximum_degrees;
+    let ratio_limit = thresholds.aspect_ratio_warn;
+    let mut moves = 0usize;
+    let rot_angles_deg = [0.0_f64, 30.0, -30.0, 60.0, -60.0, 80.0, -80.0];
+    let fractions = [0.15_f64, 0.08, 0.04, 0.02, 0.01, 0.004, 0.0015];
+
+    for &site in movable {
+        let u_faces = &vertex_faces[site];
+        let u_seeds = &vertex_seeds[site];
+        if u_faces.is_empty() || u_seeds.is_empty() {
+            continue;
+        }
+        let Some(before) = score_dual_cells(mesh, u_seeds, thresholds, true, DualLossMode::Normal)
+        else {
+            continue;
+        };
+        if before.shape_loss <= 1.0e-12 || !before.shape_loss.is_finite() {
+            continue;
+        }
+        let original = mesh.vertices()[site];
+        let Some(unit) = normalized_point(original) else {
+            continue;
+        };
+        let Some(basis) = tangent_basis(original) else {
+            continue;
+        };
+        let scale = initial_scales[site];
+        if !(scale.is_finite() && scale > 0.0) {
+            continue;
+        }
+        let eps = scale * 1.0e-4;
+        let mut grad = [0.0_f64; 2];
+        let mut grad_ok = true;
+        for (k, &ek) in basis.iter().enumerate() {
+            let Some(plus) = exponential_map(original, scale_point(ek, eps)) else {
+                grad_ok = false;
+                break;
+            };
+            mesh.move_vertex(site, plus);
+            let Some(lp) = score_dual_cells(mesh, u_seeds, thresholds, true, DualLossMode::Normal)
+                .map(|s| s.shape_loss)
+            else {
+                grad_ok = false;
+                break;
+            };
+            let Some(minus) = exponential_map(original, scale_point(ek, -eps)) else {
+                grad_ok = false;
+                break;
+            };
+            mesh.move_vertex(site, minus);
+            let Some(lm) = score_dual_cells(mesh, u_seeds, thresholds, true, DualLossMode::Normal)
+                .map(|s| s.shape_loss)
+            else {
+                grad_ok = false;
+                break;
+            };
+            grad[k] = (lp - lm) / (2.0 * eps);
+        }
+        mesh.move_vertex(site, original);
+        if !grad_ok {
+            continue;
+        }
+        let raw_dir = add_points(
+            scale_point(basis[0], -grad[0]),
+            scale_point(basis[1], -grad[1]),
+        );
+        let grad_norm = magnitude(raw_dir);
+        if !grad_norm.is_finite() || grad_norm <= 1.0e-12 {
+            continue;
+        }
+        let dir_v = scale_point(raw_dir, 1.0 / grad_norm);
+        let perp = cross(unit, dir_v);
+        let anchor = initial_positions[site];
+        let max_disp = max_disp_frac * scale;
+        let mut accepted = false;
+        'search: for &ang_deg in &rot_angles_deg {
+            let rad = ang_deg.to_radians();
+            let dv = add_points(scale_point(dir_v, rad.cos()), scale_point(perp, rad.sin()));
+            for &frac in &fractions {
+                let Some(candidate) = exponential_map(original, scale_point(dv, scale * frac))
+                else {
+                    continue;
+                };
+                let disp = arc_length_unit_sphere(anchor, candidate);
+                if !disp.is_finite() || disp > max_disp {
+                    continue;
+                }
+                mesh.move_vertex(site, candidate);
+                if !angles_strictly_inside(mesh, u_faces, min_deg, max_deg) {
+                    continue;
+                }
+                let Some(after) =
+                    score_dual_cells(mesh, u_seeds, thresholds, true, DualLossMode::Normal)
+                else {
+                    continue;
+                };
+                if !(after.improves(&before, true, ratio_limit, thresholds.cell_edge_cv_warn)
+                    && after.shape_loss < before.shape_loss - 1.0e-12)
+                {
+                    continue;
+                }
+                if !local_adjacent_resolution_ok(
+                    mesh,
+                    u_seeds,
+                    vertex_neighbors,
+                    site_seed,
+                    edge_sites,
+                    adj_limit,
+                ) {
+                    continue;
+                }
+                if let Some(check) = certify.as_deref_mut() {
+                    if !check(mesh) {
+                        continue;
+                    }
+                }
+                accepted = true;
+                moves += 1;
+                break 'search;
+            }
+        }
+        if !accepted {
+            mesh.move_vertex(site, original);
+        }
+    }
+    moves
+}
+
+struct DualPatchEvaluator<'a> {
+    cache: &'a DualMeshCache,
+    mov: &'a [usize],
+    aff_faces: &'a [usize],
+    vertex_faces: &'a [Vec<usize>],
+    orig_v: Vec<CartesianPoint>,
+    bases: Vec<[CartesianPoint; 2]>,
+    scales: Vec<f64>,
+    aff_sites: Vec<usize>,
+    patch_adj_pairs: Vec<(usize, usize)>,
+    external_area_sites: Vec<usize>,
+    patch_cc_faces: Vec<usize>,
+    min_deg: f64,
+    max_deg: f64,
+    ratio_limit: f64,
+    cv_limit: f64,
+    adj_limit: f64,
+    mode: DualLossMode,
+}
+
+impl<'a> DualPatchEvaluator<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        mesh: &MeshState,
+        cache: &'a DualMeshCache,
+        mov: &'a [usize],
+        aff_faces: &'a [usize],
+        aff_seeds: &[(usize, usize)],
+        vertex_faces: &'a [Vec<usize>],
+        vertex_neighbors: &[Vec<usize>],
+        adj_limit: f64,
+        contract: AngleContractId,
+        thresholds: &QualityThresholds,
+        mode: DualLossMode,
+    ) -> Option<Self> {
+        let window = AngleContract::for_id(contract).internal;
+        let orig_v: Vec<CartesianPoint> = mov.iter().map(|&u| mesh.vertices()[u]).collect();
+        let mut bases = Vec::with_capacity(mov.len());
+        let mut scales = Vec::with_capacity(mov.len());
+        for &u in mov {
+            bases.push(tangent_basis(mesh.vertices()[u])?);
+            scales.push(local_vertex_edge_scale(mesh, u, &vertex_faces[u])?);
+        }
+
+        let aff_sites: Vec<usize> = aff_seeds.iter().map(|&(site, _)| site).collect();
+        let aff_site_set: BTreeSet<usize> = aff_sites.iter().copied().collect();
+        let mut patch_adj_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut seen_pairs = BTreeSet::new();
+        let mut area_site_set = BTreeSet::new();
+        for &site in &aff_sites {
+            area_site_set.insert(site);
+            for &nb in &vertex_neighbors[site] {
+                if cache.cell_faces[nb].is_empty()
+                    || !seen_pairs.insert((site.min(nb), site.max(nb)))
+                {
+                    continue;
+                }
+                patch_adj_pairs.push((site, nb));
+                if !aff_site_set.contains(&nb) {
+                    area_site_set.insert(nb);
+                }
+            }
+        }
+        let external_area_sites: Vec<usize> = area_site_set
+            .into_iter()
+            .filter(|s| !aff_site_set.contains(s))
+            .collect();
+        let mut cc_face_set = BTreeSet::new();
+        for &site in aff_sites.iter().chain(external_area_sites.iter()) {
+            cc_face_set.extend(cache.cell_faces[site].iter().copied());
+        }
+        let patch_cc_faces: Vec<usize> = cc_face_set.into_iter().collect();
+
+        Some(Self {
+            cache,
+            mov,
+            aff_faces,
+            vertex_faces,
+            orig_v,
+            bases,
+            scales,
+            aff_sites,
+            patch_adj_pairs,
+            external_area_sites,
+            patch_cc_faces,
+            min_deg: window.minimum_degrees,
+            max_deg: window.maximum_degrees,
+            ratio_limit: thresholds.aspect_ratio_warn,
+            cv_limit: thresholds.cell_edge_cv_warn,
+            adj_limit,
+            mode,
+        })
+    }
+
+    fn write_verts(&self, verts: &mut [CartesianPoint], x: &[f64]) -> bool {
+        for (i, &u) in self.mov.iter().enumerate() {
+            let step = add_points(
+                scale_point(self.bases[i][0], x[2 * i] * self.scales[i]),
+                scale_point(self.bases[i][1], x[2 * i + 1] * self.scales[i]),
+            );
+            let Some(p) = exponential_map(self.orig_v[i], step) else {
+                return false;
+            };
+            verts[u] = p;
+        }
+        true
+    }
+
+    fn eval_state(
+        &self,
+        verts: &[CartesianPoint],
+        face_cc: &mut [CartesianPoint],
+        cell_areas: &mut [f64],
+    ) -> Option<PatchEvalResult> {
+        for &f in &self.patch_cc_faces {
+            face_cc[f] = triangle_circumcenter(verts, self.cache.triangles[f])?;
+        }
+        let mut score = DualRepairScore::default();
+        let mut dual_angle_pen = 0.0;
+        for &site in &self.aff_sites {
+            let (ratio, cv, area, ang_dev_pen) = eval_cell_from_faces(
+                verts[site],
+                &self.cache.cell_faces[site],
+                Some(self.mode),
+                |f| Some(face_cc[f]),
+            )?;
+            cell_areas[site] = area;
+            dual_angle_pen += ang_dev_pen;
+            score.peak = score.peak.max(ratio);
+            score.max_cv = score.max_cv.max(cv);
+            score.shape_loss +=
+                dual_cell_shape_loss(ratio, cv, self.ratio_limit, self.cv_limit, self.mode);
+            score.ratio_warnings += usize::from(ratio > self.ratio_limit);
+            score.cv_warnings += usize::from(cv > self.cv_limit);
+        }
+        for &site in &self.external_area_sites {
+            let (_, _, area, _) =
+                eval_cell_from_faces(verts[site], &self.cache.cell_faces[site], None, |f| {
+                    Some(face_cc[f])
+                })?;
+            cell_areas[site] = area;
+        }
+        let mut adj_penalty = 0.0;
+        let mut adj_ok = true;
+        for &(a, b) in &self.patch_adj_pairs {
+            let aa = cell_areas[a];
+            let ab = cell_areas[b];
+            let r = (aa.max(ab) / aa.min(ab)).sqrt();
+            if r > self.adj_limit {
+                adj_ok = false;
+            }
+            adj_penalty += adj_ratio_penalty_term(r, self.adj_limit, self.mode);
+        }
+        let (angle_pen, angles_ok) = smooth_angle_penalty_from_verts(
+            verts,
+            &self.cache.triangles,
+            self.aff_faces,
+            self.min_deg,
+            self.max_deg,
+            self.mode,
+            None,
+        )?;
+        let smooth_loss = angle_pen + score.shape_loss + dual_angle_pen + adj_penalty;
+        smooth_loss.is_finite().then_some(PatchEvalResult {
+            smooth_loss,
+            score,
+            angles_ok,
+            adj_ok,
+        })
+    }
+
+    fn grad_from_state(
+        &self,
+        verts: &[CartesianPoint],
+        face_cc: &[CartesianPoint],
+        cell_areas: &[f64],
+    ) -> Option<Vec<f64>> {
+        let eps = 1.0e-6;
+        let eval_vertex_grad = |(i, &u): (usize, &usize)| -> Option<[f64; 2]> {
+            let vu = verts[u];
+            let u_faces = &self.vertex_faces[u];
+            let u_cells = &self.cache.vertex_cells[u];
+            let u_adj_int = &self.cache.vertex_adj_internal[u];
+            let u_adj_ext = &self.cache.vertex_adj_external[u];
+            let sc = self.scales[i];
+            let mut local_cc: Vec<(usize, CartesianPoint)> = Vec::with_capacity(u_faces.len());
+            let mut local_areas: Vec<f64> = vec![0.0; u_cells.len()];
+            let mut eval_dir = |pt: CartesianPoint| -> Option<f64> {
+                local_cc.clear();
+                for &f in u_faces {
+                    let tri = self.cache.triangles[f].map(|s| if s == u { pt } else { verts[s] });
+                    let bary = CartesianPoint::new(
+                        (tri[0].x + tri[1].x + tri[2].x) / 3.0,
+                        (tri[0].y + tri[1].y + tri[2].y) / 3.0,
+                        (tri[0].z + tri[1].z + tri[2].z) / 3.0,
+                    );
+                    local_cc.push((f, spherical_circumcenter_from_barycenter(bary, tri)?));
+                }
+                let (angle_pen, _) = smooth_angle_penalty_from_verts(
+                    verts,
+                    &self.cache.triangles,
+                    u_faces,
+                    self.min_deg,
+                    self.max_deg,
+                    self.mode,
+                    Some((u, pt)),
+                )?;
+                let mut shape = 0.0;
+                for (ci, &cell_site) in u_cells.iter().enumerate() {
+                    let s_pt = if cell_site == u { pt } else { verts[cell_site] };
+                    let (ratio, cv, area, dual_angle_pen) = eval_cell_from_faces(
+                        s_pt,
+                        &self.cache.cell_faces[cell_site],
+                        Some(self.mode),
+                        |f| {
+                            if let Some((_, cc_pt)) = local_cc.iter().find(|&&(lf, _)| lf == f) {
+                                Some(*cc_pt)
+                            } else {
+                                Some(face_cc[f])
+                            }
+                        },
+                    )?;
+                    shape +=
+                        dual_cell_shape_loss(ratio, cv, self.ratio_limit, self.cv_limit, self.mode)
+                            + dual_angle_pen;
+                    local_areas[ci] = area;
+                }
+                let mut adj_pen = 0.0;
+                for &(ia, ib) in u_adj_int {
+                    let aa = local_areas[ia];
+                    let ab = local_areas[ib];
+                    adj_pen += adj_ratio_penalty_term(
+                        (aa.max(ab) / aa.min(ab)).sqrt(),
+                        self.adj_limit,
+                        self.mode,
+                    );
+                }
+                for &(ia, nb_site) in u_adj_ext {
+                    let aa = local_areas[ia];
+                    let ab = cell_areas[nb_site];
+                    adj_pen += adj_ratio_penalty_term(
+                        (aa.max(ab) / aa.min(ab)).sqrt(),
+                        self.adj_limit,
+                        self.mode,
+                    );
+                }
+                let tot = angle_pen + shape + adj_pen;
+                tot.is_finite().then_some(tot)
+            };
+
+            let mut out = [0.0_f64; 2];
+            for (k, &ek) in self.bases[i].iter().enumerate() {
+                let plus = exponential_map(vu, scale_point(ek, sc * eps))?;
+                let fp = eval_dir(plus)?;
+                let minus = exponential_map(vu, scale_point(ek, -sc * eps))?;
+                let fm = eval_dir(minus)?;
+                out[k] = (fp - fm) / (2.0 * eps);
+            }
+            Some(out)
+        };
+
+        let pairs: Option<Vec<[f64; 2]>> = if self.mov.len() >= 16 {
+            self.mov
+                .par_iter()
+                .enumerate()
+                .map(eval_vertex_grad)
+                .collect()
+        } else {
+            self.mov.iter().enumerate().map(eval_vertex_grad).collect()
+        };
+        let pairs = pairs?;
+        let mut g = Vec::with_capacity(2 * self.mov.len());
+        for [gx, gy] in pairs {
+            if !gx.is_finite() || !gy.is_finite() {
+                return None;
+            }
+            g.push(gx);
+            g.push(gy);
+        }
+        Some(g)
+    }
+}
+
+struct DualPatchScratch {
+    cur_verts: Vec<CartesianPoint>,
+    trial_verts: Vec<CartesianPoint>,
+    cur_face_cc: Vec<CartesianPoint>,
+    trial_face_cc: Vec<CartesianPoint>,
+    cur_cell_areas: Vec<f64>,
+    trial_cell_areas: Vec<f64>,
+}
+
+impl DualPatchScratch {
+    fn new(mesh: &MeshState, n_faces: usize) -> Self {
+        let verts = mesh.vertices();
+        let n_verts = verts.len();
+        Self {
+            cur_verts: verts.to_vec(),
+            trial_verts: verts.to_vec(),
+            cur_face_cc: vec![CartesianPoint::new(0.0, 0.0, 0.0); n_faces],
+            trial_face_cc: vec![CartesianPoint::new(0.0, 0.0, 0.0); n_faces],
+            cur_cell_areas: vec![0.0_f64; n_verts],
+            trial_cell_areas: vec![0.0_f64; n_verts],
+        }
+    }
+
+    fn sync_vertices(&mut self, mesh: &MeshState, sites: &[usize]) {
+        let verts = mesh.vertices();
+        for &u in sites {
+            self.cur_verts[u] = verts[u];
+            self.trial_verts[u] = verts[u];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dual_lbfgs_patch(
+    mesh: &mut MeshState,
+    cache: &DualMeshCache,
+    scratch: &mut DualPatchScratch,
+    mov: &[usize],
+    aff_faces: &[usize],
+    aff_seeds: &[(usize, usize)],
+    vertex_faces: &[Vec<usize>],
+    vertex_neighbors: &[Vec<usize>],
+    adj_limit: f64,
+    initial_positions: &[CartesianPoint],
+    initial_scales: &[f64],
+    max_disp_frac: f64,
+    contract: AngleContractId,
+    thresholds: &QualityThresholds,
+    max_iter: usize,
+    mode: DualLossMode,
+) -> bool {
+    if mov.is_empty() || aff_faces.is_empty() || aff_seeds.is_empty() {
+        return false;
+    }
+    let ratio_limit = thresholds.aspect_ratio_warn;
+    let cv_limit = thresholds.cell_edge_cv_warn;
+    let Some(before) = score_dual_cells(mesh, aff_seeds, thresholds, true, mode) else {
+        return false;
+    };
+    if !before.shape_loss.is_finite() || before.shape_loss <= 0.0 {
+        return false;
+    }
+    let Some(eval_ctx) = DualPatchEvaluator::new(
+        mesh,
+        cache,
+        mov,
+        aff_faces,
+        aff_seeds,
+        vertex_faces,
+        vertex_neighbors,
+        adj_limit,
+        contract,
+        thresholds,
+        mode,
+    ) else {
+        return false;
+    };
+
+    let dot_vec = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+    let norm_vec = |a: &[f64]| -> f64 { dot_vec(a, a).sqrt() };
+
+    scratch.sync_vertices(mesh, mov);
+    let mut x = vec![0.0_f64; 2 * mov.len()];
+    let Some(cur_eval) = eval_ctx.eval_state(
+        &scratch.cur_verts,
+        &mut scratch.cur_face_cc,
+        &mut scratch.cur_cell_areas,
+    ) else {
+        return false;
+    };
+    let mut f_cur = cur_eval.smooth_loss;
+    let Some(mut g) = eval_ctx.grad_from_state(
+        &scratch.cur_verts,
+        &scratch.cur_face_cc,
+        &scratch.cur_cell_areas,
+    ) else {
+        return false;
+    };
+
+    let mut s_hist: Vec<Vec<f64>> = Vec::new();
+    let mut y_hist: Vec<Vec<f64>> = Vec::new();
+    let mut best_valid: Option<(f64, Vec<f64>)> = None;
+
+    for _ in 0..max_iter {
+        let gn = norm_vec(&g);
+        if !gn.is_finite() || gn < 1.0e-6 {
+            break;
+        }
+        let mut q = g.clone();
+        let mut alphas = Vec::with_capacity(s_hist.len());
+        for (s, y) in s_hist.iter().zip(&y_hist).rev() {
+            let ys = dot_vec(y, s);
+            let a_i = if ys.abs() > 1.0e-18 {
+                dot_vec(s, &q) / ys
+            } else {
+                0.0
+            };
+            alphas.push(a_i);
+            for (qk, &yk) in q.iter_mut().zip(y) {
+                *qk -= a_i * yk;
+            }
+        }
+        let mut r = if let (Some(s_last), Some(y_last)) = (s_hist.last(), y_hist.last()) {
+            let yy = dot_vec(y_last, y_last).max(1.0e-18);
+            let gamma = dot_vec(s_last, y_last) / yy;
+            q.into_iter().map(|v| gamma * v).collect::<Vec<_>>()
+        } else {
+            let inv = 1.0 / gn.max(1.0);
+            q.into_iter().map(|v| inv * v).collect::<Vec<_>>()
+        };
+        for ((s, y), &a_i) in s_hist.iter().zip(&y_hist).zip(alphas.iter().rev()) {
+            let ys = dot_vec(y, s);
+            let beta = if ys.abs() > 1.0e-18 {
+                dot_vec(y, &r) / ys
+            } else {
+                0.0
+            };
+            for (rk, &sk) in r.iter_mut().zip(s) {
+                *rk += sk * (a_i - beta);
+            }
+        }
+        let mut p: Vec<f64> = r.into_iter().map(|v| -v).collect();
+        if dot_vec(&p, &g) >= 0.0 {
+            let inv = -1.0 / gn.max(1.0);
+            p = g.iter().map(|&v| v * inv).collect();
+            s_hist.clear();
+            y_hist.clear();
+        }
+        let pn = norm_vec(&p);
+        if !pn.is_finite() || pn <= 0.0 {
+            break;
+        }
+        let max_v_step = (0..mov.len())
+            .map(|i| p[2 * i].hypot(p[2 * i + 1]))
+            .fold(0.0_f64, f64::max);
+        if max_v_step > 0.20 {
+            let scale_p = 0.20 / max_v_step;
+            for pk in &mut p {
+                *pk *= scale_p;
+            }
+        }
+
+        let mut step = 1.0;
+        let mut accepted_step = None;
+        for _ in 0..24 {
+            let xn: Vec<f64> = x.iter().zip(&p).map(|(&xk, &pk)| xk + step * pk).collect();
+            if eval_ctx.write_verts(&mut scratch.trial_verts, &xn) {
+                if let Some(ev) = eval_ctx.eval_state(
+                    &scratch.trial_verts,
+                    &mut scratch.trial_face_cc,
+                    &mut scratch.trial_cell_areas,
+                ) {
+                    if ev.smooth_loss < f_cur - 1.0e-12 {
+                        accepted_step = Some((xn, ev));
+                        break;
+                    }
+                }
+            }
+            step *= 0.5;
+        }
+        let Some((xn, next_eval)) = accepted_step else {
+            break;
+        };
+
+        std::mem::swap(&mut scratch.cur_verts, &mut scratch.trial_verts);
+        std::mem::swap(&mut scratch.cur_face_cc, &mut scratch.trial_face_cc);
+        std::mem::swap(&mut scratch.cur_cell_areas, &mut scratch.trial_cell_areas);
+        for &u in mov {
+            scratch.trial_verts[u] = scratch.cur_verts[u];
+        }
+
+        let disp_ok = mov.iter().all(|&u| {
+            let d = arc_length_unit_sphere(scratch.cur_verts[u], initial_positions[u]);
+            d.is_finite() && d <= max_disp_frac * initial_scales[u]
+        });
+        if disp_ok
+            && next_eval.angles_ok
+            && next_eval.adj_ok
+            && next_eval
+                .score
+                .improves(&before, true, ratio_limit, cv_limit)
+            && next_eval.score.shape_loss < before.shape_loss - 1.0e-10
+            && best_valid
+                .as_ref()
+                .is_none_or(|(best_l, _)| next_eval.score.shape_loss < *best_l)
+        {
+            best_valid = Some((next_eval.score.shape_loss, xn.clone()));
+        }
+
+        let Some(gn_vec) = eval_ctx.grad_from_state(
+            &scratch.cur_verts,
+            &scratch.cur_face_cc,
+            &scratch.cur_cell_areas,
+        ) else {
+            break;
+        };
+        let s: Vec<f64> = xn.iter().zip(&x).map(|(&a, &b)| a - b).collect();
+        let y: Vec<f64> = gn_vec.iter().zip(&g).map(|(&a, &b)| a - b).collect();
+        if dot_vec(&y, &s) > 1.0e-12 {
+            s_hist.push(s);
+            y_hist.push(y);
+            if s_hist.len() > 10 {
+                s_hist.remove(0);
+                y_hist.remove(0);
+            }
+        }
+        x = xn;
+        f_cur = next_eval.smooth_loss;
+        g = gn_vec;
+    }
+
+    if let Some((_, best_x)) = best_valid {
+        if eval_ctx.write_verts(&mut scratch.cur_verts, &best_x) {
+            for &u in mov {
+                mesh.move_vertex(u, scratch.cur_verts[u]);
+            }
+            scratch.sync_vertices(mesh, mov);
+            return true;
+        }
+    }
+    scratch.sync_vertices(mesh, mov);
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_hop_patch(
+    mesh: &MeshState,
+    target_site: usize,
+    rings: usize,
+    allowed_movable: &BTreeSet<usize>,
+    vertex_faces: &[Vec<usize>],
+    vertex_neighbors: &[Vec<usize>],
+    site_seed: &[Option<usize>],
+    fixed_sites: &BTreeSet<usize>,
+) -> (Vec<usize>, Vec<usize>, Vec<(usize, usize)>) {
+    let mut visited = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(target_site);
+    queue.push_back((target_site, 0usize));
+    while let Some((u, depth)) = queue.pop_front() {
+        if depth >= rings {
+            continue;
+        }
+        for &nb in &vertex_neighbors[u] {
+            if !vertex_faces[nb].is_empty() && visited.insert(nb) {
+                queue.push_back((nb, depth + 1));
+            }
+        }
+    }
+    let mov: Vec<usize> = visited
+        .into_iter()
+        .filter(|u| allowed_movable.contains(u))
+        .collect();
+    let mut aff_faces_set = BTreeSet::new();
+    for &u in &mov {
+        aff_faces_set.extend(vertex_faces[u].iter().copied());
+    }
+    let aff_faces: Vec<usize> = aff_faces_set.into_iter().collect();
+    let mut aff_sites_set = BTreeSet::new();
+    for &f in &aff_faces {
+        for v in mesh.triangles()[f] {
+            if !fixed_sites.contains(&v) {
+                aff_sites_set.insert(v);
+            }
+        }
+    }
+    let aff_seeds: Vec<(usize, usize)> = aff_sites_set
+        .into_iter()
+        .filter_map(|v| site_seed[v].map(|seed| (v, seed)))
+        .collect();
+    (mov, aff_faces, aff_seeds)
+}
+
+pub(super) fn repair_dual_edges_whole_mesh(
+    mesh: &mut MeshState,
+    edge_sites: &BTreeSet<usize>,
+    fixed_sites: &BTreeSet<usize>,
+    contract: AngleContractId,
+    timing_enabled: bool,
+    certify: &mut dyn FnMut(&MeshState) -> Result<(), String>,
+) -> usize {
+    let started = Instant::now();
+    let thresholds = QualityThresholds::default();
+    let ratio_limit = thresholds.aspect_ratio_warn;
+    let cv_limit = thresholds.cell_edge_cv_warn;
+    let n_verts = mesh.vertices().len();
+    let mut site_seed: Vec<Option<usize>> = vec![None; n_verts];
+    let mut vertex_faces: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+    let mut neighbor_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_verts];
+
+    for face in mesh.active_triangle_slots() {
+        let tri = mesh.triangles()[face];
+        for site in tri {
+            site_seed[site].get_or_insert(face);
+            vertex_faces[site].push(face);
+            for other in tri {
+                if other != site {
+                    neighbor_sets[site].insert(other);
+                }
+            }
+        }
+    }
+    let vertex_neighbors: Vec<Vec<usize>> = neighbor_sets
+        .into_iter()
+        .map(|s| s.into_iter().collect())
+        .collect();
+    let mut vertex_seeds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_verts];
+    let mut all_interior_seeds: Vec<(usize, usize)> = Vec::new();
+    for site in 0..n_verts {
+        if let Some(seed) = site_seed[site] {
+            if !edge_sites.contains(&site) {
+                all_interior_seeds.push((site, seed));
+            }
+        }
+        let mut cell_sites = BTreeSet::new();
+        for &face in &vertex_faces[site] {
+            for other in mesh.triangles()[face] {
+                if !edge_sites.contains(&other) {
+                    cell_sites.insert(other);
+                }
+            }
+        }
+        vertex_seeds[site] = cell_sites
+            .into_iter()
+            .filter_map(|other| site_seed[other].map(|seed| (other, seed)))
+            .collect();
+    }
+
+    let mut near_warning = BTreeSet::new();
+    for &(site, seed) in &all_interior_seeds {
+        let Ok(cell) = mesh.voronoi_cell_from(site, seed) else {
+            continue;
+        };
+        let Some((ratio, cv)) = dual_edge_metrics(&cell) else {
+            continue;
+        };
+        if ratio > ratio_limit * 0.80 || cv > cv_limit * 0.80 {
+            near_warning.insert(site);
+        }
+    }
+    if near_warning.is_empty() {
+        return 0;
+    }
+
+    let mut active_set = near_warning;
+    for _ in 0..4 {
+        let mut next = active_set.clone();
+        for &u in &active_set {
+            for &nb in &vertex_neighbors[u] {
+                if !vertex_faces[nb].is_empty() {
+                    next.insert(nb);
+                }
+            }
+        }
+        active_set = next;
+    }
+    active_set.retain(|u| !fixed_sites.contains(u) && !vertex_faces[*u].is_empty());
+    let movable: Vec<usize> = active_set.iter().copied().collect();
+
+    let initial_positions = mesh.vertices().to_vec();
+    let initial_scales: Vec<f64> = (0..n_verts)
+        .map(|u| local_vertex_edge_scale(mesh, u, &vertex_faces[u]).unwrap_or(0.0))
+        .collect();
+
+    let summarize = |mesh: &MeshState| -> (f64, usize, f64, usize) {
+        let mut max_r = 0.0_f64;
+        let mut rw = 0usize;
+        let mut max_cv = 0.0_f64;
+        let mut cvw = 0usize;
+        for &(site, seed) in &all_interior_seeds {
+            if let Some((ratio, cv)) = mesh
+                .voronoi_cell_from(site, seed)
+                .ok()
+                .and_then(|c| dual_edge_metrics(&c))
+            {
+                max_r = max_r.max(ratio);
+                max_cv = max_cv.max(cv);
+                rw += usize::from(ratio > ratio_limit);
+                cvw += usize::from(cv > cv_limit);
+            }
+        }
+        (max_r, rw, max_cv, cvw)
+    };
+    let before_stats = summarize(mesh);
+    let adj_limit = max_adjacent_resolution_ratio(mesh, edge_sites)
+        .unwrap_or(1.0)
+        .max(1.990);
+    let Some(cache) = DualMeshCache::build(
+        mesh,
+        &vertex_faces,
+        &vertex_neighbors,
+        &site_seed,
+        edge_sites,
+    ) else {
+        return 0;
+    };
+    let max_disp_frac = 0.45_f64;
+    let mut total_accepted = 0usize;
+
+    if !movable.is_empty() {
+        for _sweep in 0..20 {
+            let sweep_orig: Vec<CartesianPoint> =
+                movable.iter().map(|&u| mesh.vertices()[u]).collect();
+            let moves = run_dual_gs_sweep(
+                mesh,
+                &movable,
+                &vertex_faces,
+                &vertex_seeds,
+                &vertex_neighbors,
+                &site_seed,
+                edge_sites,
+                adj_limit,
+                &initial_positions,
+                &initial_scales,
+                max_disp_frac,
+                contract,
+                &thresholds,
+                None,
+            );
+            if moves == 0 {
+                break;
+            }
+            if certify(mesh).is_ok() {
+                total_accepted += moves;
+            } else {
+                for (&u, &p) in movable.iter().zip(&sweep_orig) {
+                    mesh.move_vertex(u, p);
+                }
+                let fallback_moves = run_dual_gs_sweep(
+                    mesh,
+                    &movable,
+                    &vertex_faces,
+                    &vertex_seeds,
+                    &vertex_neighbors,
+                    &site_seed,
+                    edge_sites,
+                    adj_limit,
+                    &initial_positions,
+                    &initial_scales,
+                    max_disp_frac,
+                    contract,
+                    &thresholds,
+                    Some(&mut |cand: &MeshState| certify(cand).is_ok()),
+                );
+                total_accepted += fallback_moves;
+                if fallback_moves == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut scratch = DualPatchScratch::new(mesh, cache.triangles.len());
+
+    if !movable.is_empty() {
+        for &(rings, polish, patch_disp_frac) in &[
+            (1usize, false, 0.45_f64),
+            (2, false, 0.45),
+            (2, false, 0.45),
+            (2, true, 0.55),
+            (3, true, 0.55),
+            (3, true, 0.55),
+            (3, true, 0.55),
+        ] {
+            let mut warnings: Vec<(bool, f64, f64, usize)> = Vec::new();
+            for &(site, seed) in &all_interior_seeds {
+                let Some((ratio, cv)) = mesh
+                    .voronoi_cell_from(site, seed)
+                    .ok()
+                    .and_then(|c| dual_edge_metrics(&c))
+                else {
+                    continue;
+                };
+                if ratio > ratio_limit || cv > cv_limit {
+                    warnings.push((ratio > ratio_limit, ratio, cv, site));
+                }
+            }
+            if warnings.is_empty() {
+                break;
+            }
+            warnings.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+
+            for (_, _, _, target_site) in warnings {
+                let (mov, aff_faces, aff_seeds) = collect_hop_patch(
+                    mesh,
+                    target_site,
+                    rings,
+                    &active_set,
+                    &vertex_faces,
+                    &vertex_neighbors,
+                    &site_seed,
+                    edge_sites,
+                );
+                if mov.is_empty() {
+                    continue;
+                }
+                let patch_orig: Vec<CartesianPoint> =
+                    mov.iter().map(|&u| mesh.vertices()[u]).collect();
+                if run_dual_lbfgs_patch(
+                    mesh,
+                    &cache,
+                    &mut scratch,
+                    &mov,
+                    &aff_faces,
+                    &aff_seeds,
+                    &vertex_faces,
+                    &vertex_neighbors,
+                    adj_limit,
+                    &initial_positions,
+                    &initial_scales,
+                    patch_disp_frac,
+                    contract,
+                    &thresholds,
+                    if polish { 100 } else { 50 },
+                    if polish {
+                        DualLossMode::Polish
+                    } else {
+                        DualLossMode::Normal
+                    },
+                ) {
+                    match certify(mesh) {
+                        Ok(()) => {
+                            total_accepted += 1;
+                        }
+                        Err(reason) => {
+                            if timing_enabled {
+                                eprintln!(
+                                    "earthmesh_cli: cmrc_detail phase=post_epoch_patch_rejected \
+                                     site={target_site} rings={rings} reason={reason}"
+                                );
+                            }
+                            for (&u, &p) in mov.iter().zip(&patch_orig) {
+                                mesh.move_vertex(u, p);
+                            }
+                            scratch.sync_vertices(mesh, &mov);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Whole-transition coupled minimax L-BFGS to compress tail extremes.
+        let mut all_aff_faces_set = BTreeSet::new();
+        for &u in &movable {
+            all_aff_faces_set.extend(vertex_faces[u].iter().copied());
+        }
+        let all_aff_faces: Vec<usize> = all_aff_faces_set.into_iter().collect();
+        let mut all_aff_sites_set = BTreeSet::new();
+        for &f in &all_aff_faces {
+            for v in mesh.triangles()[f] {
+                if !edge_sites.contains(&v) {
+                    all_aff_sites_set.insert(v);
+                }
+            }
+        }
+        let all_aff_seeds: Vec<(usize, usize)> = all_aff_sites_set
+            .into_iter()
+            .filter_map(|v| site_seed[v].map(|seed| (v, seed)))
+            .collect();
+        if let Some(phase3_before) = score_dual_cells(
+            mesh,
+            &all_aff_seeds,
+            &thresholds,
+            true,
+            DualLossMode::Minimax,
+        ) {
+            let phase3_orig: Vec<CartesianPoint> =
+                movable.iter().map(|&u| mesh.vertices()[u]).collect();
+            if run_dual_lbfgs_patch(
+                mesh,
+                &cache,
+                &mut scratch,
+                &movable,
+                &all_aff_faces,
+                &all_aff_seeds,
+                &vertex_faces,
+                &vertex_neighbors,
+                adj_limit,
+                &initial_positions,
+                &initial_scales,
+                0.65,
+                contract,
+                &thresholds,
+                160,
+                DualLossMode::Minimax,
+            ) {
+                match certify(mesh) {
+                    Ok(()) => {
+                        total_accepted += 1;
+                    }
+                    Err(reason) => {
+                        if timing_enabled {
+                            eprintln!(
+                                "earthmesh_cli: cmrc_detail phase=post_epoch_phase3_rejected reason={reason}"
+                            );
+                        }
+                        let phase3_final: Vec<CartesianPoint> =
+                            movable.iter().map(|&u| mesh.vertices()[u]).collect();
+                        let window = AngleContract::for_id(contract).internal;
+                        let mut damped_ok = false;
+                        for &t in &[0.5_f64, 0.25, 0.125] {
+                            for ((&u, &orig_p), &final_p) in
+                                movable.iter().zip(&phase3_orig).zip(&phase3_final)
+                            {
+                                if let Some(interp) = normalized_point(add_points(
+                                    scale_point(orig_p, 1.0 - t),
+                                    scale_point(final_p, t),
+                                )) {
+                                    mesh.move_vertex(u, interp);
+                                }
+                            }
+                            if angles_strictly_inside(
+                                mesh,
+                                &all_aff_faces,
+                                window.minimum_degrees,
+                                window.maximum_degrees,
+                            ) && local_adjacent_resolution_ok(
+                                mesh,
+                                &all_aff_seeds,
+                                &vertex_neighbors,
+                                &site_seed,
+                                edge_sites,
+                                adj_limit,
+                            ) && score_dual_cells(
+                                mesh,
+                                &all_aff_seeds,
+                                &thresholds,
+                                true,
+                                DualLossMode::Minimax,
+                            )
+                            .is_some_and(|after| {
+                                after.improves(&phase3_before, true, ratio_limit, cv_limit)
+                            }) && certify(mesh).is_ok()
+                            {
+                                total_accepted += 1;
+                                damped_ok = true;
+                                break;
+                            }
+                        }
+                        if !damped_ok {
+                            for (&u, &p) in movable.iter().zip(&phase3_orig) {
+                                mesh.move_vertex(u, p);
+                            }
+                        }
+                        scratch.sync_vertices(mesh, &movable);
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 4: Targeted unfreeze around any surviving shape warnings, allowing nearby
+    // interior non-edge vertices to absorb residual seam distortion at zero overhead
+    // when Phases 1-3 already cleared all warnings.
+    let has_phase4_warnings = all_interior_seeds.iter().any(|&(site, seed)| {
+        mesh.voronoi_cell_from(site, seed)
+            .ok()
+            .and_then(|c| dual_edge_metrics(&c))
+            .is_some_and(|(ratio, cv)| ratio > ratio_limit || cv > cv_limit)
+    });
+    if has_phase4_warnings {
+        let all_non_edge_movable: BTreeSet<usize> = (0..n_verts)
+            .filter(|u| !edge_sites.contains(u) && !vertex_faces[*u].is_empty())
+            .collect();
+        let mut phase4_accepted = 0usize;
+        for &(rings, patch_disp_frac, max_iter) in &[
+            (1usize, 0.45_f64, 100usize),
+            (2, 0.65, 120),
+            (3, 0.65, 160),
+            (3, 0.70, 160),
+        ] {
+            let mut phase4_warnings: Vec<(bool, f64, f64, usize)> = Vec::new();
+            for &(site, seed) in &all_interior_seeds {
+                let Some((ratio, cv)) = mesh
+                    .voronoi_cell_from(site, seed)
+                    .ok()
+                    .and_then(|c| dual_edge_metrics(&c))
+                else {
+                    continue;
+                };
+                if ratio > ratio_limit || cv > cv_limit {
+                    phase4_warnings.push((ratio > ratio_limit, ratio, cv, site));
+                }
+            }
+            if phase4_warnings.is_empty() {
+                break;
+            }
+            phase4_warnings.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            let mut round_accepted = 0usize;
+            for (_, _, _, target_site) in phase4_warnings {
+                let (mov, aff_faces, aff_seeds) = collect_hop_patch(
+                    mesh,
+                    target_site,
+                    rings,
+                    &all_non_edge_movable,
+                    &vertex_faces,
+                    &vertex_neighbors,
+                    &site_seed,
+                    edge_sites,
+                );
+                if mov.is_empty() {
+                    continue;
+                }
+                let patch_orig: Vec<CartesianPoint> =
+                    mov.iter().map(|&u| mesh.vertices()[u]).collect();
+                if run_dual_lbfgs_patch(
+                    mesh,
+                    &cache,
+                    &mut scratch,
+                    &mov,
+                    &aff_faces,
+                    &aff_seeds,
+                    &vertex_faces,
+                    &vertex_neighbors,
+                    adj_limit,
+                    &initial_positions,
+                    &initial_scales,
+                    patch_disp_frac,
+                    contract,
+                    &thresholds,
+                    max_iter,
+                    DualLossMode::Polish,
+                ) {
+                    match certify(mesh) {
+                        Ok(()) => {
+                            round_accepted += 1;
+                            phase4_accepted += 1;
+                            total_accepted += 1;
+                        }
+                        Err(reason) => {
+                            if timing_enabled {
+                                eprintln!(
+                                    "earthmesh_cli: cmrc_detail phase=phase4_patch_rejected \
+                                     site={target_site} rings={rings} reason={reason}"
+                                );
+                            }
+                            for (&u, &p) in mov.iter().zip(&patch_orig) {
+                                mesh.move_vertex(u, p);
+                            }
+                            scratch.sync_vertices(mesh, &mov);
+                        }
+                    }
+                }
+            }
+            if rings >= 3 && round_accepted == 0 {
+                break;
+            }
+        }
+        if timing_enabled {
+            eprintln!(
+                "earthmesh_cli: cmrc_detail phase=phase4_dual_repair accepted={phase4_accepted}"
+            );
+        }
+    }
+
+    if timing_enabled {
+        let after_stats = summarize(mesh);
+        eprintln!(
+            "earthmesh_cli: cmrc_detail phase=post_epoch_dual_repair movable={} accepted={} \
+             max_ratio={:.4}->{:.4} ratio_warnings={}->{} max_cv={:.4}->{:.4} cv_warnings={}->{} elapsed_ms={}",
+            movable.len(),
+            total_accepted,
+            before_stats.0,
+            after_stats.0,
+            before_stats.1,
+            after_stats.1,
+            before_stats.2,
+            after_stats.2,
+            before_stats.3,
+            after_stats.3,
+            started.elapsed().as_millis()
+        );
+    }
+    total_accepted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mother_grid::MotherGrid;
+
+    struct TestTopology {
+        site_seed: Vec<Option<usize>>,
+        vertex_faces: Vec<Vec<usize>>,
+        vertex_neighbors: Vec<Vec<usize>>,
+    }
+
+    fn build_test_topology(mesh: &MeshState) -> TestTopology {
+        let n_verts = mesh.vertices().len();
+        let mut site_seed: Vec<Option<usize>> = vec![None; n_verts];
+        let mut vertex_faces: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+        let mut nbr_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_verts];
+        for face in mesh.active_triangle_slots() {
+            let tri = mesh.triangles()[face];
+            for site in tri {
+                site_seed[site].get_or_insert(face);
+                vertex_faces[site].push(face);
+                for other in tri {
+                    if other != site {
+                        nbr_sets[site].insert(other);
+                    }
+                }
+            }
+        }
+        let vertex_neighbors = nbr_sets
+            .into_iter()
+            .map(|set| set.into_iter().collect())
+            .collect();
+        TestTopology {
+            site_seed,
+            vertex_faces,
+            vertex_neighbors,
+        }
+    }
+
+    fn create_cv_warning_target(
+        mesh: &mut MeshState,
+        site_seed: &[Option<usize>],
+        vertex_faces: &[Vec<usize>],
+        vertex_neighbors: &[Vec<usize>],
+        contract: AngleContractId,
+        thresholds: &QualityThresholds,
+    ) -> usize {
+        let target = mesh
+            .active_vertex_slots()
+            .find(|&u| {
+                vertex_faces[u].len() == 6
+                    && vertex_neighbors[u]
+                        .iter()
+                        .all(|&nb| vertex_faces[nb].len() == 6)
+            })
+            .unwrap();
+        let orig_t = mesh.vertices()[target];
+        let nb0 = vertex_neighbors[target][0];
+        let p_nb0 = mesh.vertices()[nb0];
+        let v0 = add_points(p_nb0, scale_point(orig_t, -dot(orig_t, p_nb0)));
+        let e1 = normalized_point(v0).unwrap();
+        let e2 = normalized_point(cross(orig_t, e1)).unwrap();
+
+        let ring1: BTreeSet<usize> = vertex_neighbors[target].iter().copied().collect();
+        let mut ring2: BTreeSet<usize> = BTreeSet::new();
+        for &u in &ring1 {
+            for &nb in &vertex_neighbors[u] {
+                if nb != target && !ring1.contains(&nb) {
+                    ring2.insert(nb);
+                }
+            }
+        }
+
+        let mut ring3: BTreeSet<usize> = BTreeSet::new();
+        for &u in &ring2 {
+            for &nb in &vertex_neighbors[u] {
+                if nb != target && !ring1.contains(&nb) && !ring2.contains(&nb) {
+                    ring3.insert(nb);
+                }
+            }
+        }
+
+        let stretch_ring = |mesh: &mut MeshState, ring: &BTreeSet<usize>, kx: f64, ky: f64| {
+            for &u in ring {
+                let p = mesh.vertices()[u];
+                let d = add_points(p, scale_point(orig_t, -dot(orig_t, p)));
+                let r = arc_length_unit_sphere(orig_t, p);
+                let t_hat = normalized_point(d).unwrap();
+                let x = r * dot(t_hat, e1);
+                let y = r * dot(t_hat, e2);
+                let step = add_points(scale_point(e1, kx * x), scale_point(e2, ky * y));
+                let shifted = exponential_map(orig_t, step).unwrap();
+                mesh.move_vertex(u, shifted);
+            }
+        };
+        stretch_ring(mesh, &ring1, 1.18, 0.86);
+        stretch_ring(mesh, &ring2, 1.09, 0.93);
+        stretch_ring(mesh, &ring3, 1.03, 0.975);
+
+        let window = AngleContract::for_id(contract).internal;
+        let all_faces: Vec<usize> = mesh.active_triangle_slots().collect();
+        let (min_deg, max_deg) = angle_range(mesh, all_faces.iter().copied()).unwrap();
+        let (_, cv) = dual_edge_metrics(
+            &mesh
+                .voronoi_cell_from(target, site_seed[target].unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            angles_strictly_inside(
+                mesh,
+                &all_faces,
+                window.minimum_degrees,
+                window.maximum_degrees
+            ),
+            "angles outside contract: [{min_deg}, {max_deg}], cv={cv}"
+        );
+        assert!(cv > thresholds.cell_edge_cv_warn, "cv={cv} too low");
+        target
+    }
+
+    #[test]
+    fn dual_edge_ratio_includes_the_closing_edge() {
+        let point = |degrees: f64| {
+            let radians = degrees.to_radians();
+            CartesianPoint::new(radians.cos(), radians.sin(), 0.0)
+        };
+        let cell = VoronoiCell {
+            site: 0,
+            triangles: vec![],
+            corners: vec![point(0.0), point(12.0), point(1.0)],
+        };
+        let (ratio, cv) = dual_edge_metrics(&cell).unwrap();
+        assert!((ratio - 12.0).abs() < 1.0e-11);
+        assert!((cv - (74.0_f64 / 3.0).sqrt() / 8.0).abs() < 1.0e-11);
+    }
+
+    #[test]
+    fn joint_dual_repair_rejects_lower_loss_with_more_warnings() {
+        let before = DualRepairScore {
+            peak: 5.0,
+            max_cv: 0.36,
+            shape_loss: 3.0,
+            ratio_warnings: 2,
+            cv_warnings: 2,
+        };
+        let mut after = DualRepairScore {
+            peak: 4.5,
+            max_cv: 0.355,
+            shape_loss: 2.0,
+            ratio_warnings: 1,
+            cv_warnings: 3,
+        };
+        assert!(!after.improves(&before, true, 4.0, 0.35));
+        after.cv_warnings = 2;
+        assert!(after.improves(&before, true, 4.0, 0.35));
+        after.max_cv = 0.37;
+        assert!(!after.improves(&before, true, 4.0, 0.35));
+    }
+
+    #[test]
+    fn dual_cell_shape_loss_penalizes_warnings_more_than_sub_threshold_buffer() {
+        assert_eq!(
+            dual_cell_shape_loss(3.1, 0.27, 4.0, 0.35, DualLossMode::Normal),
+            0.0
+        );
+        let soft = dual_cell_shape_loss(3.8, 0.33, 4.0, 0.35, DualLossMode::Normal);
+        let warn = dual_cell_shape_loss(4.2, 0.37, 4.0, 0.35, DualLossMode::Normal);
+        assert!(soft > 0.0);
+        assert!(warn > soft);
+        let polish_warn = dual_cell_shape_loss(4.2, 0.37, 4.0, 0.35, DualLossMode::Polish);
+        assert!(polish_warn > warn);
+        let polish_just_over = dual_cell_shape_loss(2.8, 0.3507, 4.0, 0.35, DualLossMode::Polish);
+        assert!(polish_just_over > 0.5);
+        assert_eq!(
+            dual_cell_shape_loss(2.3, 0.24, 4.0, 0.35, DualLossMode::Minimax),
+            0.0
+        );
+        let minimax_mid = dual_cell_shape_loss(2.9, 0.31, 4.0, 0.35, DualLossMode::Minimax);
+        let minimax_tail = dual_cell_shape_loss(3.4, 0.34, 4.0, 0.35, DualLossMode::Minimax);
+        assert!(minimax_mid > 0.0);
+        assert!(minimax_tail > 2.0 * minimax_mid);
+    }
+
+    #[test]
+    fn smooth_angle_penalty_is_zero_inside_interior_and_positive_near_boundary() {
+        let grid = MotherGrid::generate(4).unwrap();
+        let faces: Vec<usize> = grid.mesh.active_triangle_slots().take(4).collect();
+        // MotherGrid(4) angles are around 54-72 deg, well inside [39.2, 80.8].
+        let interior =
+            smooth_angle_penalty(&grid.mesh, &faces, 38.2, 81.8, DualLossMode::Normal).unwrap();
+        assert_eq!(interior, 0.0);
+        let minimax_interior =
+            smooth_angle_penalty(&grid.mesh, &faces, 38.2, 81.8, DualLossMode::Minimax).unwrap();
+        assert_eq!(minimax_interior, 0.0);
+        // Tightening upper bound below 60 deg triggers smooth boundary penalty.
+        let near =
+            smooth_angle_penalty(&grid.mesh, &faces, 38.2, 55.0, DualLossMode::Normal).unwrap();
+        assert!(near > 0.0);
+        let minimax_near =
+            smooth_angle_penalty(&grid.mesh, &faces, 38.2, 55.0, DualLossMode::Minimax).unwrap();
+        assert!(minimax_near > near);
+    }
+
+    #[test]
+    fn cached_dual_patch_gradient_matches_mesh_finite_difference() {
+        let mut grid = MotherGrid::generate(6).unwrap();
+        let n_verts = grid.mesh.vertices().len();
+        let mut site_seed: Vec<Option<usize>> = vec![None; n_verts];
+        let mut vertex_faces: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+        let mut nbr_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_verts];
+        for face in grid.mesh.active_triangle_slots() {
+            let tri = grid.mesh.triangles()[face];
+            for site in tri {
+                site_seed[site].get_or_insert(face);
+                vertex_faces[site].push(face);
+                for other in tri {
+                    if other != site {
+                        nbr_sets[site].insert(other);
+                    }
+                }
+            }
+        }
+        let vertex_neighbors: Vec<Vec<usize>> = nbr_sets
+            .into_iter()
+            .map(|s| s.into_iter().collect())
+            .collect();
+        let edge_sites = BTreeSet::new();
+        let mut vertex_seeds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_verts];
+        for site in 0..n_verts {
+            let mut cell_sites = BTreeSet::new();
+            for &face in &vertex_faces[site] {
+                for other in grid.mesh.triangles()[face] {
+                    cell_sites.insert(other);
+                }
+            }
+            vertex_seeds[site] = cell_sites
+                .into_iter()
+                .filter_map(|other| site_seed[other].map(|seed| (other, seed)))
+                .collect();
+        }
+        // Choose >= 20 movable vertices so the rayon parallel branch runs.
+        let mov: Vec<usize> = (0..n_verts)
+            .filter(|&u| !vertex_faces[u].is_empty())
+            .take(24)
+            .collect();
+        assert!(mov.len() >= 16);
+
+        // Apply a deterministic small perturbation so gradients are non-trivial.
+        let bases_0: Vec<[CartesianPoint; 2]> = mov
+            .iter()
+            .map(|&u| tangent_basis(grid.mesh.vertices()[u]).unwrap())
+            .collect();
+        let scales_0: Vec<f64> = mov
+            .iter()
+            .map(|&u| local_vertex_edge_scale(&grid.mesh, u, &vertex_faces[u]).unwrap())
+            .collect();
+        for (i, &u) in mov.iter().enumerate() {
+            let delta = 0.03 * ((i % 5) as f64 - 2.0) * scales_0[i];
+            let shifted = exponential_map(
+                grid.mesh.vertices()[u],
+                add_points(
+                    scale_point(bases_0[i][0], delta),
+                    scale_point(bases_0[i][1], -0.5 * delta),
+                ),
+            )
+            .unwrap();
+            grid.mesh.move_vertex(u, shifted);
+        }
+
+        let mut aff_faces_set = BTreeSet::new();
+        for &u in &mov {
+            aff_faces_set.extend(vertex_faces[u].iter().copied());
+        }
+        let aff_faces: Vec<usize> = aff_faces_set.into_iter().collect();
+        let mut aff_sites_set = BTreeSet::new();
+        for &f in &aff_faces {
+            for v in grid.mesh.triangles()[f] {
+                aff_sites_set.insert(v);
+            }
+        }
+        let aff_seeds: Vec<(usize, usize)> = aff_sites_set
+            .into_iter()
+            .filter_map(|v| site_seed[v].map(|seed| (v, seed)))
+            .collect();
+
+        let contract = AngleContractId::DomainQuality38To82V1;
+        let window = AngleContract::for_id(contract).internal;
+        let thresholds = QualityThresholds::default();
+        let adj_limit = 1.05;
+        let mode = DualLossMode::Minimax;
+
+        let cache = DualMeshCache::build(
+            &grid.mesh,
+            &vertex_faces,
+            &vertex_neighbors,
+            &site_seed,
+            &edge_sites,
+        )
+        .unwrap();
+        let eval_ctx = DualPatchEvaluator::new(
+            &grid.mesh,
+            &cache,
+            &mov,
+            &aff_faces,
+            &aff_seeds,
+            &vertex_faces,
+            &vertex_neighbors,
+            adj_limit,
+            contract,
+            &thresholds,
+            mode,
+        )
+        .unwrap();
+
+        let verts = grid.mesh.vertices().to_vec();
+        let mut face_cc = vec![CartesianPoint::new(0.0, 0.0, 0.0); cache.triangles.len()];
+        let mut cell_areas = vec![0.0_f64; n_verts];
+        let cached_eval = eval_ctx
+            .eval_state(&verts, &mut face_cc, &mut cell_areas)
+            .unwrap();
+        let cached_grad = eval_ctx
+            .grad_from_state(&verts, &face_cc, &cell_areas)
+            .unwrap();
+
+        let ref_loss = smooth_angle_penalty(
+            &grid.mesh,
+            &aff_faces,
+            window.minimum_degrees,
+            window.maximum_degrees,
+            mode,
+        )
+        .unwrap()
+            + eval_dual_and_adj_loss(
+                &grid.mesh,
+                &aff_seeds,
+                &vertex_neighbors,
+                &site_seed,
+                &edge_sites,
+                adj_limit,
+                &thresholds,
+                mode,
+            )
+            .unwrap();
+        assert!((cached_eval.smooth_loss - ref_loss).abs() < 1.0e-10);
+
+        let mut ref_grad = vec![0.0_f64; 2 * mov.len()];
+        let eps = 1.0e-6;
+        for (i, &u) in mov.iter().enumerate() {
+            let vu = grid.mesh.vertices()[u];
+            let u_faces = &vertex_faces[u];
+            let u_seeds = &vertex_seeds[u];
+            let sc = local_vertex_edge_scale(&grid.mesh, u, u_faces).unwrap();
+            let base = tangent_basis(vu).unwrap();
+            for (k, &ek) in base.iter().enumerate() {
+                let plus = exponential_map(vu, scale_point(ek, sc * eps)).unwrap();
+                grid.mesh.move_vertex(u, plus);
+                let fp = smooth_angle_penalty(
+                    &grid.mesh,
+                    u_faces,
+                    window.minimum_degrees,
+                    window.maximum_degrees,
+                    mode,
+                )
+                .unwrap()
+                    + eval_dual_and_adj_loss(
+                        &grid.mesh,
+                        u_seeds,
+                        &vertex_neighbors,
+                        &site_seed,
+                        &edge_sites,
+                        adj_limit,
+                        &thresholds,
+                        mode,
+                    )
+                    .unwrap();
+                let minus = exponential_map(vu, scale_point(ek, -sc * eps)).unwrap();
+                grid.mesh.move_vertex(u, minus);
+                let fm = smooth_angle_penalty(
+                    &grid.mesh,
+                    u_faces,
+                    window.minimum_degrees,
+                    window.maximum_degrees,
+                    mode,
+                )
+                .unwrap()
+                    + eval_dual_and_adj_loss(
+                        &grid.mesh,
+                        u_seeds,
+                        &vertex_neighbors,
+                        &site_seed,
+                        &edge_sites,
+                        adj_limit,
+                        &thresholds,
+                        mode,
+                    )
+                    .unwrap();
+                ref_grad[2 * i + k] = (fp - fm) / (2.0 * eps);
+            }
+            grid.mesh.move_vertex(u, vu);
+        }
+
+        let max_abs_diff = cached_grad
+            .iter()
+            .zip(&ref_grad)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let max_rel_diff = cached_grad
+            .iter()
+            .zip(&ref_grad)
+            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_abs_diff < 1.0e-5 && max_rel_diff < 1.0e-7,
+            "cached grad diverged from reference FD: max_abs_diff={max_abs_diff} max_rel_diff={max_rel_diff}"
+        );
+    }
+
+    #[test]
+    fn smooth_adjacent_resolution_penalty_activates_near_limit() {
+        let grid = MotherGrid::generate(4).unwrap();
+        let n_verts = grid.mesh.vertices().len();
+        let mut site_seed = vec![None; n_verts];
+        let mut nbr_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_verts];
+        for face in grid.mesh.active_triangle_slots() {
+            let tri = grid.mesh.triangles()[face];
+            for site in tri {
+                site_seed[site].get_or_insert(face);
+                for other in tri {
+                    if other != site {
+                        nbr_sets[site].insert(other);
+                    }
+                }
+            }
+        }
+        let vertex_neighbors: Vec<Vec<usize>> = nbr_sets
+            .into_iter()
+            .map(|s| s.into_iter().collect())
+            .collect();
+        let edge_sites = BTreeSet::new();
+        let seeds: Vec<(usize, usize)> = site_seed
+            .iter()
+            .enumerate()
+            .filter_map(|(site, seed)| seed.map(|s| (site, s)))
+            .take(8)
+            .collect();
+        let safe = smooth_adjacent_resolution_penalty(
+            &grid.mesh,
+            &seeds,
+            &vertex_neighbors,
+            &site_seed,
+            &edge_sites,
+            2.0,
+            DualLossMode::Normal,
+        )
+        .unwrap();
+        assert_eq!(safe, 0.0);
+        let tight = smooth_adjacent_resolution_penalty(
+            &grid.mesh,
+            &seeds,
+            &vertex_neighbors,
+            &site_seed,
+            &edge_sites,
+            1.005,
+            DualLossMode::Normal,
+        )
+        .unwrap();
+        assert!(tight > 0.0);
+        let minimax_tight = smooth_adjacent_resolution_penalty(
+            &grid.mesh,
+            &seeds,
+            &vertex_neighbors,
+            &site_seed,
+            &edge_sites,
+            1.005,
+            DualLossMode::Minimax,
+        )
+        .unwrap();
+        assert!(minimax_tight > tight);
+    }
+
+    #[test]
+    fn polish_adjacent_resolution_penalty_is_stiffer_than_normal() {
+        let near_wall_polish = adj_ratio_penalty_term(1.988, 1.990, DualLossMode::Polish);
+        let near_wall_normal = adj_ratio_penalty_term(1.988, 1.990, DualLossMode::Normal);
+        assert!(near_wall_polish > near_wall_normal);
+
+        let at_limit_polish = adj_ratio_penalty_term(1.990, 1.990, DualLossMode::Polish);
+        let at_limit_normal = adj_ratio_penalty_term(1.990, 1.990, DualLossMode::Normal);
+        assert!(at_limit_polish > 100.0 * at_limit_normal);
+    }
+
+    #[test]
+    fn dual_patch_scratch_reuse_matches_fresh_allocation() {
+        let grid = MotherGrid::generate(6).unwrap();
+        let mut base_mesh = grid.mesh;
+        let TestTopology {
+            site_seed,
+            vertex_faces,
+            vertex_neighbors,
+        } = build_test_topology(&base_mesh);
+        let contract = AngleContractId::DomainQuality38To82V1;
+        let thresholds = QualityThresholds::default();
+        let target = create_cv_warning_target(
+            &mut base_mesh,
+            &site_seed,
+            &vertex_faces,
+            &vertex_neighbors,
+            contract,
+            &thresholds,
+        );
+        let (_, cv_before) = dual_edge_metrics(
+            &base_mesh
+                .voronoi_cell_from(target, site_seed[target].unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(cv_before > thresholds.cell_edge_cv_warn);
+
+        let edge_sites = BTreeSet::new();
+        let allowed: BTreeSet<usize> = base_mesh.active_vertex_slots().collect();
+        let initial_positions = base_mesh.vertices().to_vec();
+        let initial_scales: Vec<f64> = (0..base_mesh.vertices().len())
+            .map(|u| local_vertex_edge_scale(&base_mesh, u, &vertex_faces[u]).unwrap_or(0.0))
+            .collect();
+        let adj_limit = max_adjacent_resolution_ratio(&base_mesh, &edge_sites)
+            .unwrap()
+            .max(1.990);
+        let cache = DualMeshCache::build(
+            &base_mesh,
+            &vertex_faces,
+            &vertex_neighbors,
+            &site_seed,
+            &edge_sites,
+        )
+        .unwrap();
+
+        let (mov1, aff_faces1, aff_seeds1) = collect_hop_patch(
+            &base_mesh,
+            target,
+            1,
+            &allowed,
+            &vertex_faces,
+            &vertex_neighbors,
+            &site_seed,
+            &edge_sites,
+        );
+        let (mov2, aff_faces2, aff_seeds2) = collect_hop_patch(
+            &base_mesh,
+            target,
+            2,
+            &allowed,
+            &vertex_faces,
+            &vertex_neighbors,
+            &site_seed,
+            &edge_sites,
+        );
+
+        let mut mesh_reused = base_mesh.clone();
+        let mut mesh_fresh = base_mesh;
+        let mut scratch = DualPatchScratch::new(&mesh_reused, cache.triangles.len());
+        let orig1: Vec<CartesianPoint> = mov1.iter().map(|&u| mesh_reused.vertices()[u]).collect();
+
+        let accepted_reused_1 = run_dual_lbfgs_patch(
+            &mut mesh_reused,
+            &cache,
+            &mut scratch,
+            &mov1,
+            &aff_faces1,
+            &aff_seeds1,
+            &vertex_faces,
+            &vertex_neighbors,
+            adj_limit,
+            &initial_positions,
+            &initial_scales,
+            0.55,
+            contract,
+            &thresholds,
+            60,
+            DualLossMode::Polish,
+        );
+        let mut fresh1 = DualPatchScratch::new(&mesh_fresh, cache.triangles.len());
+        let accepted_fresh_1 = run_dual_lbfgs_patch(
+            &mut mesh_fresh,
+            &cache,
+            &mut fresh1,
+            &mov1,
+            &aff_faces1,
+            &aff_seeds1,
+            &vertex_faces,
+            &vertex_neighbors,
+            adj_limit,
+            &initial_positions,
+            &initial_scales,
+            0.55,
+            contract,
+            &thresholds,
+            60,
+            DualLossMode::Polish,
+        );
+        assert_eq!(accepted_reused_1, accepted_fresh_1);
+        assert!(accepted_reused_1);
+
+        // Simulate caller rejection and rollback after dirtying scratch buffers.
+        for (&u, &p) in mov1.iter().zip(&orig1) {
+            mesh_reused.move_vertex(u, p);
+            mesh_fresh.move_vertex(u, p);
+        }
+        scratch.sync_vertices(&mesh_reused, &mov1);
+        assert_eq!(scratch.cur_verts, mesh_reused.vertices());
+        assert_eq!(scratch.trial_verts, mesh_reused.vertices());
+
+        let accepted_reused_2 = run_dual_lbfgs_patch(
+            &mut mesh_reused,
+            &cache,
+            &mut scratch,
+            &mov2,
+            &aff_faces2,
+            &aff_seeds2,
+            &vertex_faces,
+            &vertex_neighbors,
+            adj_limit,
+            &initial_positions,
+            &initial_scales,
+            0.65,
+            contract,
+            &thresholds,
+            120,
+            DualLossMode::Polish,
+        );
+        let mut fresh2 = DualPatchScratch::new(&mesh_fresh, cache.triangles.len());
+        let accepted_fresh_2 = run_dual_lbfgs_patch(
+            &mut mesh_fresh,
+            &cache,
+            &mut fresh2,
+            &mov2,
+            &aff_faces2,
+            &aff_seeds2,
+            &vertex_faces,
+            &vertex_neighbors,
+            adj_limit,
+            &initial_positions,
+            &initial_scales,
+            0.65,
+            contract,
+            &thresholds,
+            120,
+            DualLossMode::Polish,
+        );
+        assert!(accepted_reused_2);
+        assert_eq!(accepted_reused_2, accepted_fresh_2);
+        assert_eq!(scratch.cur_verts, mesh_reused.vertices());
+        assert_eq!(scratch.trial_verts, mesh_reused.vertices());
+
+        for (a, b) in mesh_reused.vertices().iter().zip(mesh_fresh.vertices()) {
+            assert_eq!(a.x.to_bits(), b.x.to_bits());
+            assert_eq!(a.y.to_bits(), b.y.to_bits());
+            assert_eq!(a.z.to_bits(), b.z.to_bits());
+        }
+    }
+
+    #[test]
+    fn phase4_targeted_unfreeze_repairs_warning_when_all_sites_initially_frozen() {
+        let grid = MotherGrid::generate(6).unwrap();
+        let mut mesh = grid.mesh;
+        let TestTopology {
+            site_seed,
+            vertex_faces,
+            vertex_neighbors,
+        } = build_test_topology(&mesh);
+        let contract = AngleContractId::DomainQuality38To82V1;
+        let thresholds = QualityThresholds::default();
+        let target = create_cv_warning_target(
+            &mut mesh,
+            &site_seed,
+            &vertex_faces,
+            &vertex_neighbors,
+            contract,
+            &thresholds,
+        );
+        let (_, cv_before) = dual_edge_metrics(
+            &mesh
+                .voronoi_cell_from(target, site_seed[target].unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(cv_before > thresholds.cell_edge_cv_warn);
+
+        let edge_sites = BTreeSet::new();
+        // Freeze every active site so Phases 1-3 have movable.is_empty() and only Phase 4 can act.
+        let fixed_sites: BTreeSet<usize> = mesh.active_vertex_slots().collect();
+        let window = AngleContract::for_id(contract).internal;
+        let adj_limit = max_adjacent_resolution_ratio(&mesh, &edge_sites)
+            .unwrap()
+            .max(1.990);
+        let active_faces: Vec<usize> = mesh.active_triangle_slots().collect();
+        let mut certify = |candidate: &MeshState| -> Result<(), String> {
+            let Some((min_deg, max_deg)) = angle_range(candidate, active_faces.iter().copied())
+            else {
+                return Err("invalid triangle".into());
+            };
+            if min_deg < window.minimum_degrees || max_deg > window.maximum_degrees {
+                return Err(format!("angle out of window: [{min_deg}, {max_deg}]"));
+            }
+            let adj_ratio = max_adjacent_resolution_ratio(candidate, &edge_sites)
+                .ok_or_else(|| "invalid voronoi area".to_string())?;
+            if adj_ratio > adj_limit {
+                return Err(format!("adj ratio {adj_ratio} > {adj_limit}"));
+            }
+            Ok(())
+        };
+
+        let accepted = repair_dual_edges_whole_mesh(
+            &mut mesh,
+            &edge_sites,
+            &fixed_sites,
+            contract,
+            false,
+            &mut certify,
+        );
+        assert!(accepted > 0);
+        for (site, seed) in site_seed.iter().enumerate() {
+            let Some(seed) = *seed else {
+                continue;
+            };
+            let (ratio, cv) =
+                dual_edge_metrics(&mesh.voronoi_cell_from(site, seed).unwrap()).unwrap();
+            assert!(
+                ratio <= thresholds.aspect_ratio_warn && cv <= thresholds.cell_edge_cv_warn,
+                "site {site} still has warning: ratio={ratio}, cv={cv}"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_cell_angle_dev_loss_vanishes_for_regular_and_penalizes_skewed_polygon() {
+        let regular: Vec<CartesianPoint> = (0..6)
+            .map(|k| {
+                let theta = (k as f64) * std::f64::consts::FRAC_PI_3;
+                let r = 0.01_f64;
+                normalized_point(CartesianPoint::new(r * theta.cos(), r * theta.sin(), 1.0))
+                    .unwrap()
+            })
+            .collect();
+        for mode in [
+            DualLossMode::Minimax,
+            DualLossMode::Normal,
+            DualLossMode::Polish,
+        ] {
+            assert_eq!(dual_cell_angle_dev_loss(&regular, mode).unwrap(), 0.0);
+        }
+
+        let skewed_angles = [0.0_f64, 0.25, 0.50, 2.0, 3.5, 5.0];
+        let skewed: Vec<CartesianPoint> = skewed_angles
+            .into_iter()
+            .map(|theta| {
+                let r = 0.01_f64;
+                normalized_point(CartesianPoint::new(r * theta.cos(), r * theta.sin(), 1.0))
+                    .unwrap()
+            })
+            .collect();
+        let p_minimax = dual_cell_angle_dev_loss(&skewed, DualLossMode::Minimax).unwrap();
+        let p_normal = dual_cell_angle_dev_loss(&skewed, DualLossMode::Normal).unwrap();
+        let p_polish = dual_cell_angle_dev_loss(&skewed, DualLossMode::Polish).unwrap();
+        assert!(p_minimax > p_normal && p_normal > p_polish && p_polish > 0.0);
+    }
+}

@@ -18,6 +18,7 @@ mod domain_continuation;
 mod domain_quality;
 mod downstream_contract;
 mod dqx_output;
+mod dual_repair;
 mod effective_band;
 mod elastic_block;
 mod embedding_audit;

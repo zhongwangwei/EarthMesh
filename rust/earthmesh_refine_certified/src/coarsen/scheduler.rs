@@ -900,6 +900,89 @@ fn run_elastic_component_epochs_impl(
         report.delivered_histogram = delivered_histogram;
     }
 
+    if committed_any
+        && std::env::var("EARTHMESH_CMRC_DUAL_EDGE_REPAIR").as_deref() == Ok("1")
+        && std::env::var("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR").as_deref() == Ok("1")
+    {
+        let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+        let edge_sites = region
+            .map(|region| region.scope.geometry_scope(grid, state.mesh()).edge_sites)
+            .unwrap_or_default();
+        let mut fixed_sites = edge_sites.clone();
+        {
+            let mesh_ref = &state.mesh().mesh;
+            let source_slots = &state.mesh().source_vertex_slots;
+            let delivered = state.source_delivered_levels();
+            let site_level = |site: usize| -> Option<usize> {
+                source_slots
+                    .get(site)
+                    .copied()
+                    .flatten()
+                    .and_then(|source| delivered.get(source).copied().flatten())
+            };
+            for site in mesh_ref.active_vertex_slots() {
+                if !edge_sites.contains(&site) && site_level(site) == Some(config.max_level) {
+                    fixed_sites.insert(site);
+                }
+            }
+        }
+        let mut working_mesh = state.mesh().mesh.clone();
+        let adj_limit =
+            super::dual_repair::max_adjacent_resolution_ratio(&working_mesh, &edge_sites)
+                .unwrap_or(1.0)
+                .max(1.990);
+        let mut last_certified_positions = working_mesh.vertices().to_vec();
+        let mut certify_whole = |candidate: &MeshState| -> Result<(), String> {
+            let adj_ratio =
+                super::dual_repair::max_adjacent_resolution_ratio(candidate, &edge_sites)
+                    .ok_or_else(|| "invalid Voronoi area during dual repair".to_string())?;
+            if adj_ratio > adj_limit {
+                return Err(format!(
+                    "adjacent resolution ratio {adj_ratio:.4} exceeds limit {adj_limit:.4}"
+                ));
+            }
+            state.sync_mesh_positions(candidate.vertices())?;
+            let result = certify_stage_geometry(
+                grid,
+                &state,
+                config.angle_contract,
+                region.map(|region| &region.scope),
+            )
+            .and_then(|()| {
+                certify_stage_cells(
+                    grid,
+                    &source_remap,
+                    source_levels,
+                    &state,
+                    config.max_adjacent_level_delta,
+                    region.map(|region| &region.scope),
+                )
+                .map(|_| ())
+            });
+            if result.is_ok() {
+                last_certified_positions.clear();
+                last_certified_positions.extend_from_slice(candidate.vertices());
+                Ok(())
+            } else {
+                let _ = state.sync_mesh_positions(&last_certified_positions);
+                result
+            }
+        };
+        let accepted = super::dual_repair::repair_dual_edges_whole_mesh(
+            &mut working_mesh,
+            &edge_sites,
+            &fixed_sites,
+            config.angle_contract,
+            timing_enabled,
+            &mut certify_whole,
+        );
+        if accepted > 0 {
+            if let Err(reason) = state.sync_mesh_positions(&last_certified_positions) {
+                return ElasticCmrcOutcome::InvalidInput { reason };
+            }
+        }
+    }
+
     // The remap the delivery needs, from the source mother to the mesh the
     // levels left, and the requirements of every cell: each commit
     // certified the rows and requirements of the cells it changed, and the

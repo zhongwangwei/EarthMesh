@@ -1,5 +1,6 @@
 //! Deterministic coordinate-only repair of a closed transition topology.
 
+use super::dual_repair::{dual_edge_metrics, DualRepairScore};
 use super::{
     build_stratified_annulus, build_stratified_annulus_from_face_bands,
     full_polygon::minor_arc_crossing_strength, relocation_step_window, FaceBandPlan,
@@ -22,6 +23,7 @@ use earthmesh_mesh::{
     arc_length_unit_sphere, cross, in_circle_on_sphere, magnitude, orientation_on_sphere,
     spherical_circumcenter_from_barycenter, CartesianPoint, MeshState, Sign, VoronoiCell,
 };
+use earthmesh_quality::QualityThresholds;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1568,7 +1570,19 @@ fn solve_elastic_patch_certifying<G>(
         return ElasticBlockOutcome::InvalidPatch { reason };
     }
     let input_positions = source.mesh.vertices().to_vec();
-    if let Ok(geometry) = certify(&certificate, &current.mesh) {
+    let improve_dual_edges = std::env::var("EARTHMESH_CMRC_DUAL_EDGE_REPAIR").as_deref() == Ok("1")
+        && std::env::var("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR").as_deref() != Ok("1");
+    if let Ok(mut geometry) = certify(&certificate, &current.mesh) {
+        if improve_dual_edges {
+            geometry = repair_dual_edges(
+                &mut current.mesh,
+                &patch,
+                angle_contract,
+                scope,
+                geometry,
+                &|mesh| certify(&certificate, mesh),
+            );
+        }
         return certified(current, patch, geometry, 0, 0.0, 0.0, &input_positions);
     }
 
@@ -1938,7 +1952,17 @@ fn solve_elastic_patch_certifying<G>(
         } else {
             None
         };
-        if let Some(geometry) = certified_geometry {
+        if let Some(mut geometry) = certified_geometry {
+            if improve_dual_edges {
+                geometry = repair_dual_edges(
+                    &mut current.mesh,
+                    &patch,
+                    angle_contract,
+                    scope,
+                    geometry,
+                    &|mesh| certify(&certificate, mesh),
+                );
+            }
             return certified(
                 current,
                 patch,
@@ -1964,6 +1988,84 @@ fn solve_elastic_patch_certifying<G>(
         energy,
     )
     .into_outcome(current, patch, &context)
+}
+
+fn repair_dual_edges<G>(
+    mesh: &mut MeshState,
+    patch: &ElasticPatch,
+    contract: AngleContractId,
+    scope: Option<&GeometryScope>,
+    mut geometry: G,
+    certify: &dyn Fn(&MeshState) -> Result<G, CertificateError>,
+) -> G {
+    let Ok(context) = EnergyContext::new_scoped(mesh, patch, contract, scope) else {
+        return geometry;
+    };
+    let joint = std::env::var("EARTHMESH_CMRC_DUAL_EDGE_CV_REPAIR").as_deref() == Ok("1");
+    let thresholds = QualityThresholds::default();
+    let ratio_limit = thresholds.aspect_ratio_warn;
+    let cv_limit = thresholds.cell_edge_cv_warn;
+    let score = |mesh: &MeshState, seeds: &[(usize, usize)]| -> Option<DualRepairScore> {
+        let mut score = DualRepairScore::default();
+        for &(site, seed) in seeds {
+            let (ratio, cv) = dual_edge_metrics(&mesh.voronoi_cell_from(site, seed).ok()?)?;
+            score.peak = score.peak.max(ratio);
+            score.max_cv = score.max_cv.max(cv);
+            if joint {
+                score.shape_loss += (ratio / ratio_limit - 1.0).max(0.0).powi(2)
+                    + (cv / cv_limit - 1.0).max(0.0).powi(2);
+                score.ratio_warnings += usize::from(ratio > ratio_limit);
+                score.cv_warnings += usize::from(cv > cv_limit);
+            } else {
+                score.shape_loss += (ratio - ratio_limit).max(0.0).powi(2);
+            }
+        }
+        Some(score)
+    };
+    let Some((step, _)) =
+        relocation_step_window(mesh, &patch.guard_faces.iter().copied().collect())
+    else {
+        return geometry;
+    };
+    // Keep per-component dual repair lightweight so intermediate levels (e.g. 3->2)
+    // preserve angle headroom for coarser transition levels; whole-region coupled
+    // repair runs after all coarsening levels finish.
+    let fractions = [0.125, 0.0625, 0.03125, 0.015625];
+    for &fraction in &fractions[..if joint { 4 } else { 3 }] {
+        for &site in &patch.movable_compact_vertices {
+            let seeds = &context.derivatives[&site].guard_seeds;
+            let Some(before) = score(mesh, seeds) else {
+                continue;
+            };
+            if before.shape_loss <= 0.0 || !before.shape_loss.is_finite() {
+                continue;
+            }
+            let original = mesh.vertices()[site];
+            let Some(basis) = tangent_basis(original) else {
+                continue;
+            };
+            for direction in basis
+                .into_iter()
+                .flat_map(|dir| [dir, scale_point(dir, -1.0)])
+            {
+                let Some(candidate) =
+                    exponential_map(original, scale_point(direction, step * fraction))
+                else {
+                    continue;
+                };
+                mesh.move_vertex(site, candidate);
+                if let Some(verified) = score(mesh, seeds)
+                    .filter(|after| after.improves(&before, joint, ratio_limit, cv_limit))
+                    .and_then(|_| certify(mesh).ok())
+                {
+                    geometry = verified;
+                    break;
+                }
+                mesh.move_vertex(site, original);
+            }
+        }
+    }
+    geometry
 }
 
 /// Whether a failed solve's diagnostics are computed. No production caller
@@ -2686,7 +2788,10 @@ fn angle_constraints(
     Some(constraints)
 }
 
-fn angle_range(mesh: &MeshState, faces: impl IntoIterator<Item = usize>) -> Option<(f64, f64)> {
+pub(super) fn angle_range(
+    mesh: &MeshState,
+    faces: impl IntoIterator<Item = usize>,
+) -> Option<(f64, f64)> {
     let mut min_angle = f64::INFINITY;
     let mut max_angle = f64::NEG_INFINITY;
     for face in faces {
@@ -5305,7 +5410,10 @@ fn synchronous_updates(
         .collect()
 }
 
-fn exponential_map(point: CartesianPoint, tangent_step: CartesianPoint) -> Option<CartesianPoint> {
+pub(super) fn exponential_map(
+    point: CartesianPoint,
+    tangent_step: CartesianPoint,
+) -> Option<CartesianPoint> {
     let radius = magnitude(point);
     if radius <= 0.0 || !radius.is_finite() {
         return None;
@@ -5329,7 +5437,7 @@ fn exponential_map(point: CartesianPoint, tangent_step: CartesianPoint) -> Optio
     ))
 }
 
-fn tangent_basis(point: CartesianPoint) -> Option<[CartesianPoint; 2]> {
+pub(super) fn tangent_basis(point: CartesianPoint) -> Option<[CartesianPoint; 2]> {
     let unit = normalized_point(point)?;
     let axis = if unit.z.abs() < 0.8 {
         CartesianPoint::new(0.0, 0.0, 1.0)
@@ -5341,20 +5449,20 @@ fn tangent_basis(point: CartesianPoint) -> Option<[CartesianPoint; 2]> {
     Some([first, second])
 }
 
-fn normalized_point(point: CartesianPoint) -> Option<CartesianPoint> {
+pub(super) fn normalized_point(point: CartesianPoint) -> Option<CartesianPoint> {
     let length = magnitude(point);
     (length > 0.0 && length.is_finite()).then(|| scale_point(point, 1.0 / length))
 }
 
-fn dot(left: CartesianPoint, right: CartesianPoint) -> f64 {
+pub(super) fn dot(left: CartesianPoint, right: CartesianPoint) -> f64 {
     left.x * right.x + left.y * right.y + left.z * right.z
 }
 
-fn scale_point(point: CartesianPoint, scale: f64) -> CartesianPoint {
+pub(super) fn scale_point(point: CartesianPoint, scale: f64) -> CartesianPoint {
     CartesianPoint::new(point.x * scale, point.y * scale, point.z * scale)
 }
 
-fn add_points(left: CartesianPoint, right: CartesianPoint) -> CartesianPoint {
+pub(super) fn add_points(left: CartesianPoint, right: CartesianPoint) -> CartesianPoint {
     CartesianPoint::new(left.x + right.x, left.y + right.y, left.z + right.z)
 }
 

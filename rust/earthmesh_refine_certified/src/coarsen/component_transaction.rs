@@ -4,6 +4,7 @@
 //! only transition coordinates, then the normal geometry/final-cell/remap gates
 //! decide whether the cloned state is committed.
 
+use super::dual_repair::dual_edge_metrics;
 use super::elastic_block::{solve_elastic_patch_scoped, GeometryFailureWitness, GeometryScope};
 use super::transition_topology::{
     angle_between, hierarchy_parent_neighbours, parent_edge_angle, RetryFocus, RetryRequest,
@@ -30,6 +31,7 @@ use crate::{
     },
 };
 use earthmesh_mesh::{CartesianPoint, MeshState};
+use earthmesh_quality::QualityThresholds;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::Instant,
@@ -430,6 +432,33 @@ impl ComponentTransactionState {
         }
         self.mesh = mesh;
         self.stale = false;
+        Ok(())
+    }
+
+    pub(super) fn sync_mesh_positions(
+        &mut self,
+        positions: &[CartesianPoint],
+    ) -> Result<(), String> {
+        assert!(
+            !self.stale,
+            "cannot sync positions on a stale ComponentTransactionState"
+        );
+        if positions.len() != self.mesh.mesh.vertices().len() {
+            return Err(format!(
+                "position vector length {} does not match mesh vertex count {}",
+                positions.len(),
+                self.mesh.mesh.vertices().len()
+            ));
+        }
+        for (compact, &point) in positions.iter().enumerate() {
+            if !self.mesh.mesh.is_vertex_live(compact) {
+                continue;
+            }
+            self.mesh.mesh.move_vertex(compact, point);
+            if let Some(source) = self.mesh.source_vertex_slots[compact] {
+                self.source_positions[source] = point;
+            }
+        }
         Ok(())
     }
 
@@ -1142,16 +1171,190 @@ pub(super) fn solve_component_transaction_at_level(
             certified = certify!();
         }
         match certified {
-            Ok((mut report, counts)) => {
+            Ok((mut report, mut counts)) => {
                 counters.elastic_iterations += report.elastic_iterations;
                 counters.interval_boxes += report.interval_boxes;
+                let mut selected = transition.candidate.clone();
+                // Spend a bounded lookahead on a different topology at the
+                // worst cell. The already certified work is the fallback.
+                let alternative = (|| {
+                    if std::env::var("EARTHMESH_CMRC_DUAL_TOPOLOGY_LOOKAHEAD").as_deref() != Ok("1")
+                        || exact_core_candidate
+                    {
+                        return None;
+                    }
+                    // A regional search may already span the whole built level.
+                    let parents = window_parents.filter(|_| work.within.is_some());
+                    let thresholds = QualityThresholds::default();
+                    let baseline = dual_window_score(&work.mesh.mesh, &thresholds)?;
+                    if baseline.peak <= thresholds.aspect_ratio_warn && baseline.cv_warnings == 0 {
+                        return None;
+                    }
+                    let mut focus = RetryFocus {
+                        point: baseline.point,
+                        change_radius_edges: WIDENED_FOCUS_CHANGE_RADIUS_EDGES,
+                        radius_edges: WIDENED_FOCUS_RADIUS_EDGES,
+                        previous_radius_edges: 0.0,
+                        chosen: level_custom_triangles,
+                        cursor: 0,
+                    };
+                    // A retired topology is outside the focused enumerator's
+                    // family, so advance the ordinary layout's cursor instead.
+                    let focused = !transition.report.retired_vertex;
+                    let mut cursor = if focused {
+                        0
+                    } else {
+                        candidate_topology_states
+                    };
+                    let ceiling = cursor.saturating_add(
+                        limits
+                            .topology_states
+                            .saturating_sub(counters.topology_states)
+                            .min(128),
+                    );
+                    let mut best_score = baseline;
+                    let mut best = None;
+                    for _ in 0..3 {
+                        let previous = if focused { focus.cursor } else { cursor };
+                        if previous >= ceiling || counters.interval_boxes >= limits.interval_boxes {
+                            break;
+                        }
+                        let alternate = (TransitionTopologyLimits {
+                            topology_states: ceiling,
+                            maximum_halo_expansions: 0,
+                        })
+                        .solve_from_cursor_with_promotion(
+                            level_grid,
+                            &search_component,
+                            cursor,
+                            RetryRequest {
+                                focus: focused.then_some(&focus),
+                                windowed: parents.is_some(),
+                                ..Default::default()
+                            },
+                            false,
+                        );
+                        let alternate = match alternate {
+                            TransitionTopologyOutcome::Closed(trial) => {
+                                let examined = trial
+                                    .report
+                                    .focus_topology_states
+                                    .unwrap_or(trial.report.topology_states);
+                                if examined <= previous {
+                                    break;
+                                }
+                                counters.topology_states += examined - previous;
+                                if focused {
+                                    focus.cursor = examined;
+                                } else {
+                                    cursor = examined;
+                                }
+                                trial
+                            }
+                            TransitionTopologyOutcome::RequiresWiderHalo {
+                                states_examined,
+                                ..
+                            }
+                            | TransitionTopologyOutcome::SearchBudgetExhausted {
+                                states_examined,
+                                ..
+                            }
+                            | TransitionTopologyOutcome::ProvenInfeasible {
+                                states_examined, ..
+                            }
+                            | TransitionTopologyOutcome::InvalidBoundary {
+                                states_examined, ..
+                            }
+                            | TransitionTopologyOutcome::FocusExhausted {
+                                states_examined, ..
+                            } => {
+                                counters.topology_states +=
+                                    states_examined.saturating_sub(previous);
+                                if timing_enabled {
+                                    eprintln!("earthmesh_cli: cmrc_detail phase=dual_topology_no_alternate component={} states={}", component.id, states_examined.saturating_sub(previous));
+                                }
+                                break;
+                            }
+                        };
+                        let Ok(alternative) = remap_transition_trial(alternate, level_source_slots)
+                        else {
+                            continue;
+                        };
+                        if alternative.window_parents.as_ref() != parents
+                            || alternative.boundary.halo_parents != transition.boundary.halo_parents
+                            || alternative.candidate.core_parents != selected.core_parents
+                            || alternative.candidate.custom_transition_triangles
+                                == selected.custom_transition_triangles
+                        {
+                            continue;
+                        }
+                        let mut candidate_work = match parents {
+                            Some(parents) => Work::window(source, state, parents).ok()?,
+                            None => Work::whole(state),
+                        };
+                        let (candidate_report, candidate_counts) = match certify_candidate(
+                            source,
+                            source_remap,
+                            source_levels,
+                            state,
+                            &mut candidate_work,
+                            component,
+                            coarse_level,
+                            max_adjacent_level_delta,
+                            &alternative,
+                            limits.elastic_iterations,
+                            None,
+                            limits
+                                .interval_boxes
+                                .saturating_sub(counters.interval_boxes),
+                            before_fingerprint,
+                            pre_vertices,
+                            pre_faces,
+                            angle_contract,
+                            scope,
+                            certification,
+                            &mut phase_started,
+                        ) {
+                            Ok(result) => result,
+                            Err(failure) => {
+                                counters.elastic_iterations += failure.elastic_iterations;
+                                counters.interval_boxes += failure.interval_boxes;
+                                if timing_enabled {
+                                    eprintln!("earthmesh_cli: cmrc_detail phase=dual_topology_rejected component={} stage={:?}", component.id, failure.stage);
+                                }
+                                continue;
+                            }
+                        };
+                        counters.elastic_iterations += candidate_report.elastic_iterations;
+                        counters.interval_boxes += candidate_report.interval_boxes;
+                        let Some(score) = dual_window_score(&candidate_work.mesh.mesh, &thresholds)
+                        else {
+                            continue;
+                        };
+                        let better = score.improves(best_score);
+                        if timing_enabled {
+                            eprintln!("earthmesh_cli: cmrc_detail phase=dual_topology_comparison component={} peak={:.5} alternate={:.5} warnings={} alternate_warnings={} cv_warnings={} alternate_cv_warnings={} selected={better}", component.id, best_score.peak, score.peak, best_score.ratio_warnings, score.ratio_warnings, best_score.cv_warnings, score.cv_warnings);
+                        }
+                        if better {
+                            best_score = score;
+                            best = Some((
+                                candidate_work,
+                                alternative.candidate,
+                                candidate_report,
+                                candidate_counts,
+                            ));
+                        }
+                    }
+                    best
+                })();
+                if let Some(alternative) = alternative {
+                    (work, selected, report, counts) = alternative;
+                }
                 report.topology_states = counters.topology_states;
                 report.elastic_iterations = counters.elastic_iterations;
                 report.interval_boxes = counters.interval_boxes;
                 report.halo_expansions = counters.halo_expansions;
-                if let Err(reason) =
-                    work.commit(state, &transition.candidate, parent_subdivision, counts)
-                {
+                if let Err(reason) = work.commit(state, &selected, parent_subdivision, counts) {
                     return fail!(
                         InvalidInput,
                         ComponentTransactionStage::InstallDelta,
@@ -1333,6 +1536,56 @@ pub(super) fn solve_component_transaction_at_level(
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct DualWindowScore {
+    peak: f64,
+    ratio_warnings: usize,
+    cv_warnings: usize,
+    point: CartesianPoint,
+}
+
+impl DualWindowScore {
+    fn improves(self, previous: Self) -> bool {
+        self.ratio_warnings <= previous.ratio_warnings
+            && self.cv_warnings <= previous.cv_warnings
+            && self
+                .peak
+                .total_cmp(&previous.peak)
+                .then(self.ratio_warnings.cmp(&previous.ratio_warnings))
+                .then(self.cv_warnings.cmp(&previous.cv_warnings))
+                .is_lt()
+    }
+}
+
+fn dual_window_score(mesh: &MeshState, thresholds: &QualityThresholds) -> Option<DualWindowScore> {
+    let mut seeds = vec![None; mesh.vertices().len()];
+    for face in mesh.active_triangle_slots() {
+        for site in mesh.triangles()[face] {
+            seeds[site].get_or_insert(face);
+        }
+    }
+    let mut worst: Option<(f64, CartesianPoint)> = None;
+    let mut ratio_warnings = 0;
+    let mut cv_warnings = 0;
+    for (site, face) in seeds.into_iter().enumerate() {
+        let Some(cell) = face.and_then(|face| mesh.voronoi_cell_from(site, face).ok()) else {
+            continue;
+        };
+        let (ratio, cv) = dual_edge_metrics(&cell)?;
+        ratio_warnings += usize::from(ratio > thresholds.aspect_ratio_warn);
+        cv_warnings += usize::from(cv > thresholds.cell_edge_cv_warn);
+        if worst.is_none_or(|(peak, _)| ratio > peak) {
+            worst = Some((ratio, mesh.vertices()[site]));
+        }
+    }
+    worst.map(|(peak, point)| DualWindowScore {
+        peak,
+        ratio_warnings,
+        cv_warnings,
+        point,
+    })
 }
 
 /// A focus's radii in parent edge lengths (guide 11.130): a candidate must
@@ -3390,6 +3643,37 @@ fn target_levels_for(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dual_window_score_counts_only_cells_over_the_edge_ratio_warning() {
+        let grid = crate::mother_grid::MotherGrid::generate(4).unwrap();
+        let score = super::dual_window_score(&grid.mesh, &QualityThresholds::default()).unwrap();
+        assert!((1.0..4.0).contains(&score.peak));
+        assert_eq!(score.ratio_warnings, 0);
+        assert_eq!(score.cv_warnings, 0);
+    }
+
+    #[test]
+    fn reduced_short_edges_cannot_trade_for_more_cv_warnings() {
+        let initial = DualWindowScore {
+            peak: 5.0,
+            ratio_warnings: 3,
+            cv_warnings: 6,
+            point: CartesianPoint::new(1.0, 0.0, 0.0),
+        };
+        assert!(DualWindowScore {
+            peak: 4.0,
+            ratio_warnings: 2,
+            ..initial
+        }
+        .improves(initial));
+        assert!(!DualWindowScore {
+            peak: 4.0,
+            cv_warnings: 7,
+            ..initial
+        }
+        .improves(initial));
+    }
+
     use super::*;
 
     thread_local! {
