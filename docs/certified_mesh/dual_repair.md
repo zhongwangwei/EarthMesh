@@ -16,7 +16,7 @@
    - Rejects alternates that increase warning counts or breach thresholds / adjacent-ratio safety margin.
 2. **Post-Epoch Whole-Mesh Coupled Repair** (`rust/earthmesh_refine_certified/src/coarsen/dual_repair.rs`, orchestrated by `scheduler.rs`):
    - **Core freeze**: fixes open-region boundary sites plus all non-edge vertices at `max_level` during Phases 1–3.
-   - **Cached evaluator (`DualMeshCache` + `DualPatchEvaluator` + `DualPatchScratch`)**: precomputes vertex/cell fans once per mesh and updates only patch-affected circumcenters and cell areas in tangent coordinates via exact exponential map.
+   - **Cached patch-local evaluator (`DualMeshCache` + `DualPatchEvaluator` + `DualPatchScratch`)**: stores only global `triangles` and `cell_faces`, constructs dense patch-local vertex/face/cell index tables (`DualPatchScratch::default()` + `prepare_patch`), and updates only patch-affected circumcenters and cell areas in tangent coordinates via exact exponential map (zero global-sized buffers per patch or Rayon worker thread).
    - **4-Phase schedule**:
      - *Phase 1*: Gauss-Seidel coordinate sweeps with batch-first certification and per-move fallback.
      - *Phase 2*: Warning-targeted `(1 -> 2 -> 3)`-ring L-BFGS (`Normal` then `Polish`) focusing movable neighbors around remaining warnings (including coarser neighbors adjacent to frozen core seams).
@@ -36,6 +36,12 @@ All controls are represented by `DualRepairMode` / `DualRepairOptions` (in `rust
 Under `refinement.certified`:
 - `dual_repair`: `coupled` (default, omitted in YAML/Namelist) | `off` | `per_component`
 - `dual_topology_lookahead`: `true` | `false` (optional override; defaults to `true` when `dual_repair: coupled`, otherwise `false`)
+
+### Tauri Desktop GUI (`gui-tauri`)
+Under CMRC refinement controls (`set_certified_options` / `ProjectSummary`):
+- `certifiedDualRepair`: `coupled` (default) | `per_component` | `off`
+- `certifiedDualTopologyLookahead` (expert): `auto` (null, mode default) | `on` | `off`
+- The CMRC certificate card renders the effective resolved `dual_repair` (`mode` + `topology_lookahead`) record alongside geometry and balance provenance.
 
 ### Engine Namelist (`&certified` and `&quality`)
 - `&certified` (via `CertifiedRunOptions::default()`, default `coupled`):
@@ -85,3 +91,15 @@ Run `codex-8f0e21ae21d842c18d1367049fd0c419` (16 CPUs, 64 GB RAM) verified defau
 - **Multi-component & Scale-Up Highlights**:
   - `global_land_n24` (21,512 cells, global land): **PASS** (`aspect 5.1873->3.4423`, `cv 0.5090->0.3498`, `adj=1.9669`, `tw=0`), Phase 3 split into 5 independent components (`proposed=4, accepted=4`), repair `14.54 s` / wall `28.87 s`, peak RSS `418,816 KB`.
   - `a3_n128_5ring` (235,906 cells, `NXP=128` MPAS): **PASS** (`aspect 5.1301->3.7358`, `cv 0.4950->0.3496`, `adj=1.8757`, `tw=0`), repair `19.39 s` / wall `112.04 s`, peak RSS `6,859,592 KB` (`6.54 GiB`); exported MPAS `mesh.nc4` (`707,712` edges) has zero non-positive `dcEdge`/`dvEdge`/`areaCell` and `(dv/dc)_min = 0.192909`.
+
+---
+
+## 5. Patch-Local Memory Refactor & ~1M-Cell `NXP=256` Validation (`v16` on `7920l`)
+
+Runs `codex-e2764b988cd44b3b93e547588db73712` (parity suite) and `codex-a9c5b177546140eea62f5eedd214653d` (`a3_n256_5ring`, `--max-tris 30000000`, 16 CPUs) validated the patch-local `DualPatchEvaluator` / `DualPatchScratch` refactor and scaled up to ~909k cells:
+
+- **Exact parity vs `v15`**: `pearl_nxp96`, `global_land_n24`, `a3_5ring`, and `a3_n128_5ring` matched `v15` quality metrics identically (`exact=True`), while `a3_n128_5ring` repair time improved from `19.39 s` to `18.28 s`.
+- **`a3_n256_5ring` (`NXP=256`, 908,899 cells / 2,726,691 MPAS edges / 20,971,520 finest mother triangles)**:
+  - **PASS** (`aspect 4.9250->3.4269` clearing `108->0` warnings, `cv 0.5401->0.3493` clearing `1171->0` warnings, `adj=1.9080`, `tw=0`, `dev=30.28°`, `primal=[38.201°, 81.799°]`, zero certification/Delaunay/Voronoi residuals).
+  - Dual repair `34.26 s` (`movable=13,086`, `accepted=16,714`, `phase4=3`), `certified_construction` `340.14 s`, wall `402.69 s`, peak RSS `26,443,200 KB` (`25.22 GiB`).
+  - Exported MPAS `mesh.nc4` has `dcEdge_le0 = 0`, `dvEdge_le0 = 0`, `areaCell_le0 = 0`, and `(dv/dc)_min = 0.197242`.
