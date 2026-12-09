@@ -1595,17 +1595,22 @@ impl DualWindowScore {
         if self.adj_warnings > previous.adj_warnings
             || self.ratio_warnings > previous.ratio_warnings
             || self.cv_warnings > previous.cv_warnings
-            || self.peak > previous.peak.max(thresholds.aspect_ratio_warn)
-            || self.max_cv > previous.max_cv.max(thresholds.cell_edge_cv_warn)
             || self.max_adj_ratio > previous.max_adj_ratio.max(adj_margin)
+        {
+            return false;
+        }
+        if self.adj_warnings < previous.adj_warnings {
+            return true;
+        }
+        if self.peak > previous.peak.max(thresholds.aspect_ratio_warn)
+            || self.max_cv > previous.max_cv.max(thresholds.cell_edge_cv_warn)
         {
             return false;
         }
         let self_adj_excess = (self.max_adj_ratio - adj_margin).max(0.0);
         let prev_adj_excess = (previous.max_adj_ratio - adj_margin).max(0.0);
-        self.adj_warnings
-            .cmp(&previous.adj_warnings)
-            .then(self.ratio_warnings.cmp(&previous.ratio_warnings))
+        self.ratio_warnings
+            .cmp(&previous.ratio_warnings)
             .then(self.cv_warnings.cmp(&previous.cv_warnings))
             .then(self_adj_excess.total_cmp(&prev_adj_excess))
             .then(self.peak.total_cmp(&previous.peak))
@@ -3912,6 +3917,50 @@ mod tests {
             ..tight_adj
         }
         .improves(tight_adj, &thresholds));
+    }
+
+    #[test]
+    fn clearing_adj_warnings_beats_minor_pre_repair_cv_peak_bump() {
+        let thresholds = QualityThresholds::default();
+        let baseline = DualWindowScore {
+            peak: 6.0,
+            max_cv: 0.527,
+            max_adj_ratio: 2.024,
+            ratio_warnings: 545,
+            cv_warnings: 3945,
+            adj_warnings: 2,
+            point: CartesianPoint::new(1.0, 0.0, 0.0),
+        };
+        assert!(DualWindowScore {
+            peak: 6.1,
+            max_cv: 0.535,
+            max_adj_ratio: 1.89,
+            ratio_warnings: 446,
+            cv_warnings: 3595,
+            adj_warnings: 0,
+            ..baseline
+        }
+        .improves(baseline, &thresholds));
+        assert!(!DualWindowScore {
+            peak: 6.1,
+            max_cv: 0.535,
+            max_adj_ratio: 1.89,
+            ratio_warnings: 446,
+            cv_warnings: 3946,
+            adj_warnings: 0,
+            ..baseline
+        }
+        .improves(baseline, &thresholds));
+        assert!(!DualWindowScore {
+            peak: 6.1,
+            max_cv: 0.535,
+            max_adj_ratio: 1.89,
+            ratio_warnings: 546,
+            cv_warnings: 3595,
+            adj_warnings: 0,
+            ..baseline
+        }
+        .improves(baseline, &thresholds));
     }
 
     use super::*;
