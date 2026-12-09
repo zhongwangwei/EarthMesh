@@ -4465,6 +4465,8 @@ fn certified_controls_round_trip_through_the_gui_commands() {
         defaults.certified_angle_contract,
         "domain_quality_38_to_82_v1"
     );
+    assert_eq!(defaults.certified_dual_repair, "coupled");
+    assert_eq!(defaults.certified_dual_topology_lookahead, None);
     let yaml = crate::project_edits::set_certified_options(
         yaml,
         "reverse_coarsening".to_string(),
@@ -4474,9 +4476,11 @@ fn certified_controls_round_trip_through_the_gui_commands() {
         900_000,
         5,
         12_000,
+        Some("off".to_string()),
+        None,
     )
     .expect("CMRC options");
-    let summary = project_summary(yaml).expect("summary");
+    let summary = project_summary(yaml.clone()).expect("summary");
     assert_eq!(summary.refinement_algorithm, "certified");
     assert_eq!(summary.certified_mode, "reverse_coarsening");
     assert_eq!(summary.certified_delivery, "coupled");
@@ -4488,6 +4492,41 @@ fn certified_controls_round_trip_through_the_gui_commands() {
     assert_eq!(summary.certified_maximum_cells, 900_000);
     assert_eq!(summary.certified_gradation_rings_per_level, 5);
     assert_eq!(summary.certified_search_budget, 12_000);
+    assert_eq!(summary.certified_dual_repair, "off");
+    assert_eq!(summary.certified_dual_topology_lookahead, None);
+    assert!(yaml.contains("dual_repair: off"), "{yaml}");
+
+    let yaml = crate::project_edits::set_certified_options(
+        yaml,
+        "reverse_coarsening".to_string(),
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        4,
+        900_000,
+        5,
+        12_000,
+        Some("coupled".to_string()),
+        Some(false),
+    )
+    .expect("CMRC options override lookahead");
+    let summary = project_summary(yaml.clone()).expect("summary");
+    assert_eq!(summary.certified_dual_repair, "coupled");
+    assert_eq!(summary.certified_dual_topology_lookahead, Some(false));
+
+    let error = crate::project_edits::set_certified_options(
+        yaml,
+        "reverse_coarsening".to_string(),
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        4,
+        900_000,
+        5,
+        12_000,
+        Some("bogus".to_string()),
+        None,
+    )
+    .expect_err("invalid dual_repair rejected");
+    assert!(error.contains("unknown certified dual_repair"), "{error}");
 }
 
 #[test]
@@ -4507,6 +4546,8 @@ fn certified_delivery_cell_mismatch_is_rejected_by_gui_commands() {
         900_000,
         5,
         12_000,
+        None,
+        None,
     )
     .expect("inactive CMRC recipe remains editable and dormant");
     let dormant = ProjectConfig::from_yaml(&inactive_tri).expect("inactive certified yaml");
@@ -4541,6 +4582,8 @@ fn certified_delivery_cell_mismatch_is_rejected_by_gui_commands() {
         900_000,
         5,
         12_000,
+        None,
+        None,
     )
     .expect_err("TRI delivery does not match the HEX target");
     assert!(
@@ -4562,6 +4605,8 @@ fn certified_delivery_cell_mismatch_is_rejected_by_gui_commands() {
         900_000,
         5,
         12_000,
+        None,
+        None,
     )
     .expect("HEX delivery matches the HEX target");
     let error = crate::project_edits::set_target_cell(hex_delivery, "tri".to_string())
@@ -4590,6 +4635,8 @@ fn certified_merge_criteria_round_trip_through_the_gui_commands() {
             10_000_000,
             3,
             100_000,
+            None,
+            None,
         )
     };
     let yaml = options(yaml, "reverse_coarsening").expect("reverse coarsening");

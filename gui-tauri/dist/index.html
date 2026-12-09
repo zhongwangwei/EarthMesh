@@ -603,7 +603,7 @@ const STATIC_BROWSER_CAPABILITIES={
   default_relax:0.04,
   default_hfield_g:0.2,
   method_c_defaults:{max_cycles:8,target_size_tolerance:1.2,maximum_neighbor_size_ratio:1.75,maximum_vertices:5000000,maximum_insertions_per_cycle:500000,maximum_path_length:100000,stop_at_source_resolution:true,minimum_triangle_angle_deg:0},
-  certified_defaults:{mode:"reverse_coarsening",delivery:"coupled",angle_contract:"domain_quality_38_to_82_v1",maximum_level:8,maximum_cells:10000000,gradation_rings_per_level:3,search_budget:100000},
+  certified_defaults:{mode:"reverse_coarsening",delivery:"coupled",angle_contract:"domain_quality_38_to_82_v1",maximum_level:8,maximum_cells:10000000,gradation_rings_per_level:3,search_budget:100000,dual_repair:"coupled",dual_topology_lookahead:null},
   method_c_spring_nxp1_km:STATIC_BROWSER_METHOD_C_SPRING_NXP1_KM,
   km_per_degree_equator:STATIC_BROWSER_METHOD_C_SPRING_NXP1_KM/72,
 };
@@ -2275,6 +2275,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     certifiedMaximumCells: CERTIFIED_DEFAULTS.maximum_cells,
     certifiedGradationRingsPerLevel: CERTIFIED_DEFAULTS.gradation_rings_per_level,
     certifiedSearchBudget: CERTIFIED_DEFAULTS.search_budget,
+    certifiedDualRepair: CERTIFIED_DEFAULTS.dual_repair ?? "coupled",
+    certifiedDualTopologyLookahead: CERTIFIED_DEFAULTS.dual_topology_lookahead == null ? "auto" : (CERTIFIED_DEFAULTS.dual_topology_lookahead ? "on" : "off"),
     certifiedRequirement: "discrete",
     certifiedMergeFinestM: null,
     certifiedMergeMinimumSamples: 4,
@@ -2638,7 +2640,9 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         maximumLevel: refine.certifiedMaximumLevel,
         maximumCells: refine.certifiedMaximumCells,
         gradationRingsPerLevel: refine.certifiedGradationRingsPerLevel,
-        searchBudget: refine.certifiedSearchBudget
+        searchBudget: refine.certifiedSearchBudget,
+        dualRepair: refine.certifiedDualRepair,
+        dualTopologyLookahead: refine.certifiedDualTopologyLookahead === "auto" ? null : refine.certifiedDualTopologyLookahead === "on"
       });
       yaml = await invoke("set_certified_merge", {
         yaml,
@@ -3446,6 +3450,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         ${field(z?"运行模式":"Mode",`<select class="select" id="certifiedMode"><option value="safe_mother_only" ${specifiedRefine.certifiedMode==="safe_mother_only"?"selected":""}>${z?"仅安全母网格（统一最细层，不做自适应粗化）":"Safe mother only (uniform finest level; no adaptive coarsening)"}</option><option value="reverse_coarsening" ${specifiedRefine.certifiedMode==="reverse_coarsening"?"selected":""}>${z?"认证反向粗化":"Certified reverse coarsening"}</option><option value="stretched_mother" ${specifiedRefine.certifiedMode==="stretched_mother"?"selected":""}${certifiedRegional?" disabled":""}>${z?"认证拉伸（较粗母网格向需求拉伸，全球 ICON 可用）":"Certified stretch (coarser mother stretched toward the demand; global ICON)"}</option><option value="equidistributed_mother" ${specifiedRefine.certifiedMode==="equidistributed_mother"?"selected":""}${certifiedRegional?" disabled":""}>${z?"认证等分布（只挪顶点、无七边形，可多区域）":"Certified equidistribution (vertices moved only, no heptagons; several regions)"}</option></select>`,certifiedRegional ? (z?"区域域只按区域构造：认证拉伸与认证等分布要移动整个球面的顶点，只用于全球网格":"a regional domain is built as its region alone: certified stretch and equidistribution move the whole sphere's vertices, for global grids only") : "")}
         ${field(z?"交付":"Delivery",`<select class="select" id="certifiedDelivery"><option value="tri" ${specifiedRefine.certifiedDelivery==="tri"?"selected":""}>Tri</option><option value="hex" ${specifiedRefine.certifiedDelivery==="hex"?"selected":""}>Hex / Voronoi</option><option value="coupled" ${specifiedRefine.certifiedDelivery==="coupled"?"selected":""}>Coupled</option></select>`)}
         ${field(z?"角度合同":"Angle contract",`<select class="select" id="certifiedAngleContract"><option value="legacy_strict_40_to_80" ${specifiedRefine.certifiedAngleContract==="legacy_strict_40_to_80"?"selected":""}>${z?"Legacy 严格 40°–80°":"Legacy strict 40°–80°"}</option><option value="domain_quality_38_to_82_v1" ${specifiedRefine.certifiedAngleContract==="domain_quality_38_to_82_v1"?"selected":""}>${z?"DQX 几何 38°–82°（偏好 40°–80°）":"DQX geometry 38°–82° (prefers 40°–80°)"}</option></select>`,z?"这里启用 DQX 几何硬门；空间质量调度仍需 domain-export 执行路径。":"This enables the DQX geometry gate; spatial-quality scheduling still requires the domain-export execution path.")}
+        ${field(z?"对偶 Voronoi 修复":"Dual Voronoi repair",`<select class="select" id="certifiedDualRepair"><option value="coupled" ${specifiedRefine.certifiedDualRepair==="coupled"?"selected":""}>${z?"全网耦合修复（默认）":"Coupled whole-mesh (default)"}</option><option value="per_component" ${specifiedRefine.certifiedDualRepair==="per_component"?"selected":""}>${z?"仅逐分量边长比":"Per-component ratio only"}</option><option value="off" ${specifiedRefine.certifiedDualRepair==="off"?"selected":""}>${z?"关闭（基线）":"Off (baseline)"}</option></select>`,z?"修复反向粗化过渡带对偶边长比/边长 CV 告警，同时冻结最细层核心区与零残差门控。":"Repairs reverse-coarsening transition dual aspect-ratio/edge-CV warnings while keeping core freeze and zero residuals.")}
+        ${expertField(z?"对偶拓扑前瞻":"Dual topology lookahead",`<select class="select" id="certifiedDualTopologyLookahead"><option value="auto" ${specifiedRefine.certifiedDualTopologyLookahead==="auto"?"selected":""}>${z?"跟随修复模式（默认）":"Mode default (auto)"}</option><option value="on" ${specifiedRefine.certifiedDualTopologyLookahead==="on"?"selected":""}>${z?"强制开启":"Force on"}</option><option value="off" ${specifiedRefine.certifiedDualTopologyLookahead==="off"?"selected":""}>${z?"强制关闭":"Force off"}</option></select>`,z?"在弹性求解前对候选拓扑评估过渡对偶形状与相邻尺度比裕度。":"Evaluates transition dual shape and adjacent-resolution margin across candidate topologies before elastic solves.")}
         ${expertField(z?"最高母网格级":"Maximum mother level",`<input class="input" type="number" id="certifiedMaximumLevel" min="0" max="20" step="1" value="${specifiedRefine.certifiedMaximumLevel}">`)}
         ${expertField(z?"最大单元数":"Maximum cells",`<input class="input" type="number" id="certifiedMaximumCells" min="1" step="1" value="${specifiedRefine.certifiedMaximumCells}">`)}
         ${expertField(z?"每级渐变图环":"Gradation rings per level",`<input class="input" type="number" id="certifiedGradationRingsPerLevel" min="1" step="1" value="${specifiedRefine.certifiedGradationRingsPerLevel}">`)}
@@ -3749,6 +3755,16 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       const certifiedAngleContract = document.getElementById("certifiedAngleContract");
       if (certifiedAngleContract) certifiedAngleContract.onchange = () => {
         specifiedRefine.certifiedAngleContract = certifiedAngleContract.value;
+        clearRunArtifacts();
+      };
+      const certifiedDualRepair = document.getElementById("certifiedDualRepair");
+      if (certifiedDualRepair) certifiedDualRepair.onchange = () => {
+        specifiedRefine.certifiedDualRepair = certifiedDualRepair.value;
+        clearRunArtifacts();
+      };
+      const certifiedDualTopologyLookahead = document.getElementById("certifiedDualTopologyLookahead");
+      if (certifiedDualTopologyLookahead) certifiedDualTopologyLookahead.onchange = () => {
+        specifiedRefine.certifiedDualTopologyLookahead = certifiedDualTopologyLookahead.value;
         clearRunArtifacts();
       };
       const certifiedMergeSwitch = document.getElementById("certifiedMergeOn");
@@ -4211,6 +4227,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         certifiedMaximumCells: sum.certified_maximum_cells ?? algorithmDefaults.certifiedMaximumCells,
         certifiedGradationRingsPerLevel: sum.certified_gradation_rings_per_level ?? algorithmDefaults.certifiedGradationRingsPerLevel,
         certifiedSearchBudget: sum.certified_search_budget ?? algorithmDefaults.certifiedSearchBudget,
+        certifiedDualRepair: sum.certified_dual_repair ?? algorithmDefaults.certifiedDualRepair,
+        certifiedDualTopologyLookahead: sum.certified_dual_topology_lookahead == null ? "auto" : (sum.certified_dual_topology_lookahead ? "on" : "off"),
         certifiedRequirement: sum.certified_merge ? "merge" : "discrete",
         certifiedMergeFinestM: sum.certified_merge ? sum.certified_merge.finest_m : null,
         certifiedMergeMinimumSamples: sum.certified_merge ? sum.certified_merge.minimum_samples : algorithmDefaults.certifiedMergeMinimumSamples,
@@ -4923,6 +4941,11 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         legacy_strict_40_to_80: ["Legacy 严格 40°–80°", "Legacy strict 40°–80°"],
         domain_quality_38_to_82_v1: ["DQX 几何 38°–82°（偏好 40°–80°）", "DQX geometry 38°–82° (prefers 40°–80°)"],
       }, c.angle_contract)],
+      ...(c.dual_repair ? [[zh()?"对偶修复":"Dual repair", (named({
+        coupled: ["全网耦合修复（默认）", "Coupled whole-mesh (default)"],
+        per_component: ["仅逐分量边长比", "Per-component ratio only"],
+        off: ["关闭（基线）", "Off (baseline)"],
+      }, c.dual_repair.mode) || c.dual_repair.mode) + " · " + (zh()?"前瞻=":"lookahead=") + (c.dual_repair.topology_lookahead ? (zh()?"开":"on") : (zh()?"关":"off"))]] : []),
       [zh()?"DQX 执行状态":"DQX execution", c.dqx_execution_status],
       [zh()?(publishedAngle?"掩膜前角度":"认证角度"):(publishedAngle?"Pre-mask angles":"Certified angles"), angle],
       ...(publishedAngle ? [[zh()?"发布域角度":"Published-domain angles", publishedAngle]] : []),

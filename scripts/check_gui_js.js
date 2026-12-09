@@ -2775,3 +2775,13 @@ checkAdaptiveCoastlineToggle().catch(error=>{console.error(error);process.exitCo
     'mounted empty expert controls must intentionally clear overrides and invalidate results');
   log('expert refinement: actual bindings retain hidden Canonical/LEPP/CMRC settings and clear mounted empty controls');
 }
+
+check(
+  html.includes('id="certifiedDualRepair"') &&
+    html.includes('id="certifiedDualTopologyLookahead"') &&
+    html.includes('dualRepair: refine.certifiedDualRepair') &&
+    html.includes('dualTopologyLookahead: refine.certifiedDualTopologyLookahead === "auto" ? null : refine.certifiedDualTopologyLookahead === "on"') &&
+    html.includes('c.dual_repair'),
+  "CMRC dual repair and topology lookahead controls must be wired to set_certified_options and certificate display",
+);
+log("CMRC dual repair controls and certificate display are wired");

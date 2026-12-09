@@ -795,12 +795,30 @@ pub(crate) fn set_certified_options(
     maximum_cells: usize,
     gradation_rings_per_level: u8,
     search_budget: usize,
+    dual_repair: Option<String>,
+    dual_topology_lookahead: Option<bool>,
 ) -> Result<String, String> {
     let mut cfg = ProjectConfig::from_yaml(&yaml)?;
-    // The merge criteria and dual-repair options are kept when editing the core certified recipe.
+    // The merge criteria are kept when editing the core certified recipe.
     let merge = cfg.refinement.certified.merge.take();
-    let dual_repair = cfg.refinement.certified.dual_repair;
-    let dual_topology_lookahead = cfg.refinement.certified.dual_topology_lookahead;
+    let prev_dual_repair = cfg.refinement.certified.dual_repair;
+    let prev_dual_topology_lookahead = cfg.refinement.certified.dual_topology_lookahead;
+    let resolved_dual_repair = match dual_repair.as_deref() {
+        Some("off") => earthmesh_project::CertifiedDualRepairMode::Off,
+        Some("per_component") => earthmesh_project::CertifiedDualRepairMode::PerComponent,
+        Some("coupled") => earthmesh_project::CertifiedDualRepairMode::Coupled,
+        Some(other) => {
+            return Err(format!(
+                "unknown certified dual_repair {other}: expected off, per_component, or coupled"
+            ))
+        }
+        None => prev_dual_repair,
+    };
+    let resolved_dual_topology_lookahead = if dual_repair.is_some() {
+        dual_topology_lookahead
+    } else {
+        dual_topology_lookahead.or(prev_dual_topology_lookahead)
+    };
     cfg.refinement.certified = earthmesh_project::CertifiedRefinementRecipe {
         mode: match mode.as_str() {
             "safe_mother_only" => earthmesh_project::CertifiedMode::SafeMotherOnly,
@@ -840,8 +858,8 @@ pub(crate) fn set_certified_options(
         maximum_cells,
         gradation_rings_per_level,
         search_budget,
-        dual_repair,
-        dual_topology_lookahead,
+        dual_repair: resolved_dual_repair,
+        dual_topology_lookahead: resolved_dual_topology_lookahead,
         merge,
     };
     validated_yaml(cfg)
