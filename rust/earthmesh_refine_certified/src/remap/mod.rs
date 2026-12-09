@@ -518,7 +518,7 @@ impl ConservativeRemap {
         whole_cells: usize,
         target_fingerprint: u64,
     ) -> Self {
-        let rows = self
+        let mut rows = self
             .rows
             .iter()
             .map(|row| RemapRow {
@@ -530,6 +530,9 @@ impl ConservativeRemap {
                     .collect(),
             })
             .collect::<Vec<_>>();
+        if rows.windows(2).any(|pair| pair[0].target >= pair[1].target) {
+            rows.sort_by_key(|row| row.target);
+        }
         let targets = rows.iter().map(|row| row.target).collect();
         Self {
             rows,

@@ -13,8 +13,8 @@ use crate::mother_grid::region::descendant_faces;
 use crate::mother_grid::{
     push_oriented, vertex_origin, MotherGrid, TriangleAddress, TriangleOrientation, VertexOrigin,
 };
-use earthmesh_mesh::{CartesianPoint, MeshState};
-use std::collections::BTreeMap;
+use earthmesh_mesh::{orientation_on_sphere, CartesianPoint, MeshState, Sign};
+use std::collections::{BTreeSet, HashMap};
 
 /// The whole sphere's final mesh.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,26 +46,41 @@ fn finest_corner_origin(
         };
         leaf = children[child];
     }
+    let lattice_corners = crate::mother_grid::region::face_lattice_corners(leaf);
     let mut corners = [VertexOrigin {
         face: 0,
         i: 0,
         j: 0,
     }; 3];
-    for (slot, (i, j)) in corners
-        .iter_mut()
-        .zip(crate::mother_grid::region::face_lattice_corners(leaf))
-    {
+    for (slot, (i, j)) in corners.iter_mut().zip(lattice_corners) {
         *slot = vertex_origin(finest_n, leaf.base_face, i, j)?;
     }
-    let positions = corners
-        .iter()
-        .map(|&origin| crate::mother_grid::region::origin_position(finest_n, origin))
-        .collect::<Result<Vec<_>, _>>()?;
+    let positions = [
+        crate::mother_grid::region::origin_position(finest_n, corners[0])?,
+        crate::mother_grid::region::origin_position(finest_n, corners[1])?,
+        crate::mother_grid::region::origin_position(finest_n, corners[2])?,
+    ];
     // `generate` stores the face through `push_oriented`, which swaps the last
     // two corners of a negatively oriented face.
-    let mut stored = vec![[0usize; 3]; 2];
-    push_oriented(&mut stored, &positions, [0, 1, 2])?;
-    Ok(corners[stored[2][corner]])
+    let mut order = [0usize, 1, 2];
+    match orientation_on_sphere(positions[0], positions[1], positions[2]) {
+        Ok(Sign::Positive) => {}
+        Ok(Sign::Negative) => order.swap(1, 2),
+        Ok(Sign::Zero) => return Err("degenerate mother-grid triangle".into()),
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(corners[order[corner]])
+}
+
+fn finest_face_corners(
+    face: TriangleAddress,
+    finest_n: usize,
+) -> Result<[VertexOrigin; 3], String> {
+    Ok([
+        finest_corner_origin(face, 0, finest_n)?,
+        finest_corner_origin(face, 1, finest_n)?,
+        finest_corner_origin(face, 2, finest_n)?,
+    ])
 }
 
 /// The whole sphere from a region run's final `state` over `source` (the
@@ -78,6 +93,70 @@ pub fn assemble_region_sphere(
     settled_n: usize,
     settled_level: usize,
 ) -> Result<AssembledSphere, String> {
+    let settled_faces = descendant_faces(settled.listed_faces()?.iter().copied(), settled_n)?;
+    assemble_region_sphere_stream(source, state, settled_level, settled_faces.len(), || {
+        Ok(settled_faces.iter().copied())
+    })
+}
+
+/// The whole sphere from a region run's final `state` over `source`, deriving
+/// the settled faces by complement against `built_bases` without listing all
+/// settled base faces up front.
+pub fn assemble_region_sphere_with_built(
+    source: &MotherGrid,
+    state: &ComponentTransactionState,
+    built_bases: &BTreeSet<TriangleAddress>,
+    base_subdivision: usize,
+    settled_n: usize,
+    settled_level: usize,
+) -> Result<AssembledSphere, String> {
+    if base_subdivision == 0
+        || settled_n < base_subdivision
+        || !settled_n.is_multiple_of(base_subdivision)
+    {
+        return Err(format!(
+            "invalid settled subdivision {settled_n} for base {base_subdivision}"
+        ));
+    }
+    let ratio = settled_n / base_subdivision;
+    let whole_base_faces = 20usize
+        .checked_mul(base_subdivision)
+        .and_then(|faces| faces.checked_mul(base_subdivision))
+        .ok_or_else(|| "base face count overflows".to_string())?;
+    let settled_base_count = whole_base_faces.saturating_sub(built_bases.len());
+    let settled_count_hint = settled_base_count.saturating_mul(ratio.saturating_mul(ratio));
+    if settled_n == base_subdivision {
+        return assemble_region_sphere_stream(
+            source,
+            state,
+            settled_level,
+            settled_count_hint,
+            || {
+                Ok(super::region_plan::faces_in_order(base_subdivision)
+                    .filter(move |face| !built_bases.contains(face)))
+            },
+        );
+    }
+    let settled_faces = descendant_faces(
+        super::region_plan::faces_in_order(base_subdivision)
+            .filter(|face| !built_bases.contains(face)),
+        settled_n,
+    )?;
+    assemble_region_sphere_stream(source, state, settled_level, settled_faces.len(), || {
+        Ok(settled_faces.iter().copied())
+    })
+}
+
+fn assemble_region_sphere_stream<'a, I>(
+    source: &MotherGrid,
+    state: &ComponentTransactionState,
+    settled_level: usize,
+    settled_count_hint: usize,
+    settled_iter: impl Fn() -> Result<I, String>,
+) -> Result<AssembledSphere, String>
+where
+    I: Iterator<Item = TriangleAddress> + 'a,
+{
     let region = source
         .region
         .as_ref()
@@ -87,7 +166,8 @@ pub fn assemble_region_sphere(
 
     // Vertices by origin: the region's, at their final positions, then the
     // settled faces' corners, at their lattice positions.
-    let mut vertices = BTreeMap::<VertexOrigin, (CartesianPoint, usize)>::new();
+    let vertex_hint = mesh.mesh.vertex_count() + settled_count_hint / 2 + 16;
+    let mut vertices = HashMap::<VertexOrigin, (CartesianPoint, usize)>::with_capacity(vertex_hint);
     for compact in mesh.mesh.active_vertex_slots() {
         let slot = mesh.source_vertex_slots[compact]
             .ok_or_else(|| format!("compact vertex {compact} has no source slot"))?;
@@ -98,29 +178,29 @@ pub fn assemble_region_sphere(
             .ok_or_else(|| format!("source slot {slot} has no delivered level"))?;
         vertices.insert(origin, (mesh.mesh.vertices()[compact], level));
     }
-    let settled_faces = descendant_faces(settled.listed_faces()?.iter().copied(), settled_n)?;
-    let mut settled_corners = BTreeMap::new();
-    for &face in &settled_faces {
-        let mut corners = [VertexOrigin {
-            face: 0,
-            i: 0,
-            j: 0,
-        }; 3];
-        for (corner, slot) in corners.iter_mut().enumerate() {
-            *slot = finest_corner_origin(face, corner, finest_n)?;
-            vertices.entry(*slot).or_insert((
-                crate::mother_grid::region::origin_position(finest_n, *slot)?,
-                settled_level,
-            ));
+    for face in settled_iter()? {
+        for origin in finest_face_corners(face, finest_n)? {
+            if let std::collections::hash_map::Entry::Vacant(entry) = vertices.entry(origin) {
+                entry.insert((
+                    crate::mother_grid::region::origin_position(finest_n, origin)?,
+                    settled_level,
+                ));
+            }
         }
-        settled_corners.insert(face, corners);
     }
-    let mut slot_of = BTreeMap::new();
-    let mut lattice = vec![CartesianPoint::new(0.0, 0.0, 0.0); 2];
-    let mut positions = vec![CartesianPoint::new(0.0, 0.0, 0.0); 2];
-    let mut origins = vec![None, None];
-    let mut delivered_levels = Vec::with_capacity(vertices.len());
-    for (&origin, &(position, level)) in &vertices {
+
+    let mut ordered_vertices = vertices.into_iter().collect::<Vec<_>>();
+    ordered_vertices.sort_unstable_by_key(|(origin, _)| *origin);
+
+    let mut slot_of = HashMap::with_capacity(ordered_vertices.len());
+    let mut lattice = Vec::with_capacity(ordered_vertices.len() + 2);
+    let mut positions = Vec::with_capacity(ordered_vertices.len() + 2);
+    let mut origins = Vec::with_capacity(ordered_vertices.len() + 2);
+    let mut delivered_levels = Vec::with_capacity(ordered_vertices.len());
+    lattice.resize(2, CartesianPoint::new(0.0, 0.0, 0.0));
+    positions.resize(2, CartesianPoint::new(0.0, 0.0, 0.0));
+    origins.resize(2, None);
+    for (origin, (position, level)) in ordered_vertices {
         slot_of.insert(origin, lattice.len());
         lattice.push(crate::mother_grid::region::origin_position(
             finest_n, origin,
@@ -132,31 +212,48 @@ pub fn assemble_region_sphere(
 
     // Leaves in address order, oriented at their lattice positions as the
     // rebuild orients them; then the transition triangles.
-    let mut leaves = BTreeMap::new();
+    let mut region_leaves = Vec::with_capacity(mesh.mesh.triangle_count());
     for face in mesh.mesh.active_triangle_slots() {
         if let Some(address) = mesh.triangle_addresses[face] {
-            leaves.insert(address, face);
+            region_leaves.push(address);
         }
     }
-    let mut triangles = vec![[1usize; 3]; 2];
-    let mut leaf_order = leaves.keys().copied().collect::<Vec<_>>();
-    leaf_order.extend(settled_corners.keys().copied());
-    leaf_order.sort_unstable();
-    for leaf in leaf_order {
-        let corners = match settled_corners.get(&leaf) {
-            Some(corners) => corners.map(|origin| slot_of[&origin]),
-            None => {
-                let mut corners = [0usize; 3];
-                for (corner, slot) in corners.iter_mut().enumerate() {
-                    let fine = super::core_condensation::source_corner_site(source, leaf, corner)?;
-                    *slot = slot_of[&region
-                        .origin(fine)
-                        .ok_or_else(|| format!("source slot {fine} has no origin"))?];
-                }
-                corners
-            }
+    region_leaves.sort_unstable();
+
+    let transition_count: usize = state
+        .custom_transition_triangles()
+        .values()
+        .map(Vec::len)
+        .sum();
+    let mut triangles =
+        Vec::with_capacity(region_leaves.len() + settled_count_hint + transition_count + 2);
+    triangles.resize(2, [1usize; 3]);
+
+    let mut settled_stream = settled_iter()?.peekable();
+    let mut region_idx = 0usize;
+    while region_idx < region_leaves.len() || settled_stream.peek().is_some() {
+        let take_region = match (region_leaves.get(region_idx), settled_stream.peek()) {
+            (Some(region_leaf), Some(settled_leaf)) => region_leaf <= settled_leaf,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => unreachable!(),
         };
-        push_oriented(&mut triangles, &lattice, corners)?;
+        if take_region {
+            let leaf = region_leaves[region_idx];
+            region_idx += 1;
+            let mut corners = [0usize; 3];
+            for (corner, slot) in corners.iter_mut().enumerate() {
+                let fine = super::core_condensation::source_corner_site(source, leaf, corner)?;
+                *slot = slot_of[&region
+                    .origin(fine)
+                    .ok_or_else(|| format!("source slot {fine} has no origin"))?];
+            }
+            push_oriented(&mut triangles, &lattice, corners)?;
+        } else {
+            let leaf = settled_stream.next().expect("checked peek");
+            let corners = finest_face_corners(leaf, finest_n)?.map(|origin| slot_of[&origin]);
+            push_oriented(&mut triangles, &lattice, corners)?;
+        }
     }
     for triangles_of_parent in state.custom_transition_triangles().values() {
         for &triangle in triangles_of_parent {

@@ -54,7 +54,7 @@ fn find(parent: &mut [usize], mut node: usize) -> usize {
 }
 
 /// The level-n faces in address order.
-fn faces_in_order(n: usize) -> impl Iterator<Item = TriangleAddress> {
+pub(super) fn faces_in_order(n: usize) -> impl Iterator<Item = TriangleAddress> {
     (0..20u8).flat_map(move |base_face| {
         (0..n).flat_map(move |i| {
             (0..n - i).flat_map(move |j| {
@@ -457,6 +457,11 @@ impl SettledRegion {
             euler,
             pinch_excess,
         })
+    }
+
+    /// The settled base faces' subdivision.
+    pub fn base_subdivision(&self) -> usize {
+        self.base_subdivision
     }
 
     /// The settled base faces, when they were listed.

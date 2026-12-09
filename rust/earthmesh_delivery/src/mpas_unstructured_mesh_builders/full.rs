@@ -256,16 +256,20 @@ fn build_mpas_mesh(
         .iter()
         .map(|width| (min_cellwidth / width).powi(4))
         .collect::<Vec<_>>();
-    let nominal_min_dc_km = {
-        let legacy_km = u32::try_from(step - 1)
-            .ok()
-            .and_then(|shift| 1_usize.checked_shl(shift))
-            .map_or(0, |pow| 7680 / nxp / pow);
-        if legacy_km > 0 {
-            legacy_km as f64
-        } else {
-            7680.0 / (nxp as f64 * 2.0_f64.powi((step - 1) as i32))
+    let nominal_min_dc_km = match u32::try_from(step - 1)
+        .ok()
+        .and_then(|shift| 1_usize.checked_shl(shift))
+        .and_then(|pow| nxp.checked_mul(pow).map(|subdivision| (pow, subdivision)))
+    {
+        Some((pow, subdivision)) => {
+            let legacy_km = 7680 / nxp / pow;
+            if legacy_km > 0 {
+                legacy_km as f64
+            } else {
+                7680.0 / subdivision as f64
+            }
         }
+        None => 0.0,
     };
     let nominal_min_dc = nominal_min_dc_km / earthmesh_core::EARTH_RADIUS_METERS * 1000.0;
 

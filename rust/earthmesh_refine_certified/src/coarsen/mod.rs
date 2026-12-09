@@ -293,7 +293,9 @@ pub use quality_cache::{
     QualityCacheInstrumentation, QualityCacheItem, QualityCacheSnapshot, QualityDirtySet,
     VertexQualityCacheEntry,
 };
-pub use region_assembly::{assemble_region_sphere, AssembledSphere};
+pub use region_assembly::{
+    assemble_region_sphere, assemble_region_sphere_with_built, AssembledSphere,
+};
 pub use region_plan::{
     plan_region_components, sort_region_components, ImplicitCore, RegionComponent,
     RegionComponentPlan, SettledRegion,

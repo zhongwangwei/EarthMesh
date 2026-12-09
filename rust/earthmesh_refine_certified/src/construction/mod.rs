@@ -1700,8 +1700,10 @@ fn local_update_changed_cells(control: &MeshState, candidate: &MeshState) -> Opt
     )
 }
 
-/// Reverse coarsening of a global run's mixed requirement: the finest mother
-/// over the whole sphere, coarsened where the demand allows.
+/// Reverse coarsening of a global run's mixed requirement: builds on demand over
+/// `R ∪ F` and assembles with settled base faces `S` when `S` covers at least
+/// half the sphere (or when the whole fine mother exceeds `budget`) and no
+/// local-update callback is active; otherwise builds the finest mother whole.
 #[allow(clippy::too_many_arguments)]
 fn build_mixed_certified_construction_impl<R>(
     base_nxp: usize,
@@ -1722,6 +1724,40 @@ fn build_mixed_certified_construction_impl<R>(
                 "CMRC mixed mother cell count overflows usize",
             )
         })?;
+    if local_update.is_none() {
+        let margins = crate::on_demand::ExtentMargins {
+            gradation_rings_per_level: options.gradation_rings_per_level,
+            parent_rings_per_level: REGION_PARENT_RINGS,
+        };
+        let extent = crate::on_demand::materialization_extent_by_address(
+            raster_requirements,
+            base_nxp,
+            chosen_level,
+            margins,
+            &BTreeSet::new(),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let built_base_count = extent.region.len() + extent.frame.len();
+        let scale_faces = 1usize.checked_shl((2 * chosen_level) as u32);
+        let built_finest_cells = scale_faces.and_then(|scale| built_base_count.checked_mul(scale));
+        if extent.settled_faces > 0
+            && !extent.region.is_empty()
+            && (required_cells > budget
+                || built_finest_cells
+                    .is_some_and(|built| built.saturating_mul(2) <= required_cells))
+        {
+            return build_global_on_demand_mixed_construction(
+                base_nxp,
+                chosen_level,
+                options,
+                raster_requirements,
+                budget,
+                extent,
+                required_cells,
+                timing_enabled,
+            );
+        }
+    }
     if required_cells > budget {
         return Err(certified_outcome_error(
             crate::CertifiedMeshOutcome::CellBudgetInsufficient {
@@ -2149,6 +2185,338 @@ pub fn certified_icosahedron_vertices(
         })
 }
 
+/// Global variable-resolution mixed reverse coarsening built on demand over
+/// `R ∪ F` and assembled with settled base faces `S` into a closed sphere.
+#[allow(clippy::too_many_arguments)]
+fn build_global_on_demand_mixed_construction<R>(
+    base_nxp: usize,
+    chosen_level: usize,
+    options: &CertifiedRunOptions,
+    raster_requirements: &crate::RasterLevelField,
+    budget: usize,
+    extent: crate::on_demand::MaterializationExtent,
+    whole_faces: usize,
+    timing_enabled: bool,
+) -> io::Result<CertifiedConstruction<R>> {
+    use crate::{coarsen, mother_grid, MotherGrid};
+    use std::collections::{HashMap, HashSet};
+
+    let mut phase_started = Instant::now();
+    let invalid_data = |error: String| io::Error::new(io::ErrorKind::InvalidData, error);
+    let initial_subdivision = certified_subdivision(base_nxp, chosen_level)?;
+    let whole_vertices = whole_faces / 2 + 2;
+    let built = extent.built_faces().collect::<BTreeSet<_>>();
+    let scale_faces = 1usize
+        .checked_shl((2 * chosen_level) as u32)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CMRC level overflow"))?;
+    let required_built_cells = built
+        .len()
+        .checked_mul(scale_faces)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CMRC built count overflows"))?;
+    if required_built_cells > budget {
+        return Err(certified_outcome_error(
+            crate::CertifiedMeshOutcome::CellBudgetInsufficient {
+                required_cells: required_built_cells,
+                budget,
+            },
+        ));
+    }
+
+    let fine = MotherGrid::generate_faces(
+        initial_subdivision,
+        mother_grid::region::descendant_faces(built.iter().copied(), initial_subdivision)
+            .map_err(invalid_data)?,
+    )
+    .map_err(invalid_data)?;
+    let built_cells = fine.mesh.triangle_count();
+    if built_cells > budget {
+        return Err(certified_outcome_error(
+            crate::CertifiedMeshOutcome::CellBudgetInsufficient {
+                required_cells: built_cells,
+                budget,
+            },
+        ));
+    }
+    eprintln!(
+        "earthmesh_cli: cmrc_global_on_demand region_base_faces={} frame_base_faces={} settled_base_faces={} built_cells={built_cells} whole_cells={whole_faces}",
+        extent.region.len(),
+        extent.frame.len(),
+        extent.settled_faces,
+    );
+    log_cmrc_phase(timing_enabled, "region_mother_grid", &mut phase_started);
+
+    let outer = fine
+        .region
+        .as_ref()
+        .map(|region| region.outer_boundary().clone())
+        .unwrap_or_default();
+    let euler = {
+        let faces = fine.mesh.triangle_count();
+        let edges = (3 * faces + fine.mesh.open_edge_count()) / 2;
+        fine.mesh.vertex_count() as isize - edges as isize + faces as isize
+    };
+    crate::Certificate::internal_for(options.angle_contract)
+        .verify_geometry_within(&fine.mesh, &outer, euler)
+        .map_err(|error| {
+            invalid_data(format!(
+                "CMRC initial global on-demand mother certification failed: {error}"
+            ))
+        })?;
+    log_cmrc_phase(
+        timing_enabled,
+        "initial_geometry_certificate",
+        &mut phase_started,
+    );
+
+    let initial_mesh = &fine.mesh;
+    let active_sites = initial_mesh.active_vertex_slots().collect::<Vec<_>>();
+    let projected = crate::region_required_levels_from_raster(
+        raster_requirements,
+        initial_mesh,
+        &outer,
+        whole_vertices,
+    )
+    .map_err(|error| invalid_data(format!("CMRC initial raster projection failed: {error}")))?;
+    log_cmrc_phase(
+        timing_enabled,
+        "initial_requirement_projection",
+        &mut phase_started,
+    );
+
+    let source_levels =
+        crate::SourceLevelField::from_active_voronoi_cells(initial_mesh, projected.clone())
+            .map_err(invalid_data)?;
+    let graded = {
+        let mut cell_by_site = vec![usize::MAX; initial_mesh.vertices().len()];
+        for (cell, &site) in active_sites.iter().enumerate() {
+            cell_by_site[site] = cell;
+        }
+        let mut adjacency = vec![Vec::new(); active_sites.len()];
+        for (left, right) in crate::requirement::target_site_edges(initial_mesh) {
+            let left = cell_by_site[left];
+            let right = cell_by_site[right];
+            adjacency[left].push(right);
+            adjacency[right].push(left);
+        }
+        crate::requirement::graded_envelope(
+            &adjacency,
+            &projected,
+            options.gradation_rings_per_level,
+        )
+    };
+    let mut graded_by_site = vec![usize::MAX; initial_mesh.vertices().len()];
+    for (&site, level) in active_sites.iter().zip(graded) {
+        graded_by_site[site] = level;
+    }
+    log_cmrc_phase(timing_enabled, "graded_envelope", &mut phase_started);
+
+    let settled = coarsen::SettledRegion::by_address(base_nxp, &built).map_err(invalid_data)?;
+    let scope = coarsen::RegionScope::new(&fine, &extent.region, base_nxp).map_err(invalid_data)?;
+    let epoch = coarsen::run_region_component_epochs(
+        &fine,
+        initial_mesh,
+        &source_levels,
+        &graded_by_site,
+        &coarsen::ElasticCmrcConfig {
+            angle_contract: options.angle_contract,
+            max_level: chosen_level,
+            max_adjacent_level_delta: 1,
+            initial_transition_rings: 1,
+            maximum_transition_rings: MAXIMUM_TRANSITION_RINGS,
+            topology_states_per_component: options.search_budget.clamp(1, 10_000),
+            elastic_iterations_per_topology: 256,
+            interval_boxes_per_component: whole_faces.saturating_mul(3),
+            total_transition_states: options.search_budget,
+            allow_safe_fallback: false,
+            retry_at_failure: true,
+            dual_repair: options.dual_repair,
+            quality_thresholds: options.quality_thresholds,
+        },
+        &coarsen::RegionEpochs {
+            built_bases: built.clone(),
+            settled: settled.clone(),
+            scope,
+        },
+    );
+    log_cmrc_phase(
+        timing_enabled,
+        "elastic_component_epochs",
+        &mut phase_started,
+    );
+    let mut result = match epoch {
+        coarsen::ElasticCmrcOutcome::Completed(result) => result,
+        coarsen::ElasticCmrcOutcome::NotCertifiable { reason } => {
+            return Err(invalid_data(format!(
+                "CMRC mixed coarsening lost final-cell certification: {reason}"
+            )));
+        }
+        coarsen::ElasticCmrcOutcome::InvalidInput { reason } => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+        }
+    };
+
+    let region_index = fine
+        .region
+        .as_ref()
+        .ok_or_else(|| invalid_data("CMRC region lost its index".into()))?;
+    let numbering = mother_grid::region::GlobalNumbering::new(initial_subdivision);
+    let source_ids = active_sites
+        .iter()
+        .map(|&site| {
+            region_index
+                .origin(site)
+                .map(|origin| numbering.rank(origin))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| invalid_data("CMRC region site without an origin".into()))?;
+
+    let (built_cell_origins, region_remap) = {
+        let state_mesh = result.state.mesh();
+        let origins = state_mesh
+            .mesh
+            .active_vertex_slots()
+            .map(|compact| {
+                let slot = state_mesh.source_vertex_slots[compact]
+                    .ok_or_else(|| format!("final site {compact} has no source"))?;
+                region_index
+                    .origin(slot)
+                    .ok_or_else(|| format!("source site {slot} has no origin"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid_data)?;
+        let region_remap = result.final_remap.take().ok_or_else(|| {
+            invalid_data("CMRC global on-demand coarsening returned without a final remap".into())
+        })?;
+        (origins, region_remap)
+    };
+
+    let assembled = coarsen::assemble_region_sphere_with_built(
+        &fine,
+        &result.state,
+        &built,
+        base_nxp,
+        base_nxp,
+        0,
+    )
+    .map_err(invalid_data)?;
+    log_cmrc_phase(timing_enabled, "assemble_region_sphere", &mut phase_started);
+
+    let mut pentagons = [usize::MAX; 12];
+    for site in assembled.mesh.active_vertex_slots() {
+        let origin = assembled.origins[site]
+            .ok_or_else(|| invalid_data(format!("assembled site {site} has no origin")))?;
+        if let crate::VertexAddress::IcosahedronVertex(vertex) =
+            mother_grid::region::origin_address(initial_subdivision, origin)
+        {
+            pentagons[vertex as usize] = site;
+        }
+    }
+    if pentagons.contains(&usize::MAX) {
+        return Err(invalid_data(
+            "CMRC assembled sphere is missing an icosahedron vertex".into(),
+        ));
+    }
+
+    let certified_origins: HashSet<mother_grid::VertexOrigin> = match region_remap.covered_targets()
+    {
+        Some(covered) => covered
+            .iter()
+            .map(|&target| built_cell_origins[target])
+            .collect(),
+        None => built_cell_origins.iter().copied().collect(),
+    };
+    let mut assembled_cell_of_origin = HashMap::with_capacity(assembled.mesh.vertex_count());
+    let mut settled_assembled_sites = BTreeSet::new();
+    for (cell, site) in assembled.mesh.active_vertex_slots().enumerate() {
+        let origin = assembled.origins[site]
+            .ok_or_else(|| invalid_data(format!("assembled site {site} has no origin")))?;
+        assembled_cell_of_origin.insert(origin, cell);
+        if !certified_origins.contains(&origin) {
+            settled_assembled_sites.insert(site);
+        }
+    }
+    let target_ids = built_cell_origins
+        .iter()
+        .map(|origin| {
+            assembled_cell_of_origin
+                .get(origin)
+                .copied()
+                .ok_or_else(|| {
+                    invalid_data("assembled sphere is missing a built region site".into())
+                })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+
+    let remap = region_remap.renumbered(
+        |source| source_ids[source],
+        |target| target_ids[target],
+        whole_vertices,
+        crate::mesh_fingerprint(&assembled.mesh),
+    );
+    let remap_certificate =
+        remap.certify_spherical_overlap(whole_vertices, assembled.mesh.vertex_count());
+    log_cmrc_phase(timing_enabled, "voronoi_remap", &mut phase_started);
+
+    let final_levels = crate::TargetLevelField::from_active_voronoi_cells(
+        &assembled.mesh,
+        assembled.delivered_levels.clone(),
+    )
+    .map_err(|error| invalid_data(format!("CMRC assembled level field failed: {error}")))?;
+    let final_cell_requirements = crate::certify_region_final_cell_requirements_from_raster(
+        raster_requirements,
+        &assembled.mesh,
+        &final_levels,
+        &settled_assembled_sites,
+        whole_vertices,
+        1,
+    )
+    .map_err(|error| invalid_data(format!("CMRC final-cell certification failed: {error}")))?;
+    log_cmrc_phase(
+        timing_enabled,
+        "final_requirement_projection",
+        &mut phase_started,
+    );
+
+    let geometry = mixed_final_geometry(assembled.mesh, options.angle_contract)?;
+    log_cmrc_phase(
+        timing_enabled,
+        "final_geometry_certificate",
+        &mut phase_started,
+    );
+
+    Ok(CertifiedConstruction {
+        delivered_level: assembled
+            .delivered_levels
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0),
+        delivered_levels: assembled.delivered_levels,
+        coarsening_strategy: "elastic_component_epochs",
+        pentagons,
+        initial_subdivision,
+        final_subdivision: initial_subdivision,
+        initial_cells: whole_faces,
+        attempted_patches: result.report.components_total,
+        accepted_patches: result.report.components_committed,
+        removed_vertices: whole_vertices - geometry.primal().vertex_count(),
+        removed_faces: whole_faces - geometry.primal().triangle_count(),
+        search_budget_exhausted: !result.report.search_complete,
+        components_total: result.report.components_total,
+        components_committed: result.report.components_committed,
+        components_promoted: result.report.components_promoted,
+        components_exhausted: result.report.components_exhausted,
+        search_complete: result.report.search_complete,
+        geometry,
+        remap,
+        remap_certificate,
+        final_cell_requirements: Some(final_cell_requirements),
+        elastic_report: Some(result.report),
+        local_update: None,
+        region: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2475,5 +2843,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn global_on_demand_mixed_construction_matches_whole_sphere() {
+        let mut levels = vec![0; 64 * 32];
+        levels[16 * 64 + 32] = 1;
+        let raster = crate::RasterLevelField::new(64, 32, levels).unwrap();
+        let options = CertifiedRunOptions {
+            mode: CertifiedMode::ReverseCoarsening,
+            delivery: CertifiedDelivery::Coupled,
+            angle_contract: crate::AngleContractId::DomainQuality38To82V1,
+            gradation_rings_per_level: 1,
+            search_budget: 2_000,
+            dual_repair: DualRepairOptions::off(),
+            ..CertifiedRunOptions::default()
+        };
+        let on_demand = build_mixed_certified_construction_impl::<usize>(
+            32,
+            1,
+            &options,
+            &raster,
+            200_000,
+            None,
+            CandidateRemapPolicy::Incremental,
+        )
+        .expect("global on-demand mixed construction");
+        assert!(on_demand.region.is_none());
+        assert_eq!(on_demand.geometry.certificate().euler, 2);
+        assert_eq!(on_demand.geometry.certificate().charge, 12);
+        assert_eq!(on_demand.geometry.certificate().open_edges, 0);
+        assert!(on_demand.remap_certificate.is_certified());
+        let final_req = on_demand
+            .final_cell_requirements
+            .as_ref()
+            .expect("final cell requirements");
+        assert_eq!(final_req.physical_residuals(), 0);
+        assert_eq!(final_req.balance_residuals(), 0);
+
+        // Position-preserving local-update takes the whole-sphere control path.
+        let noop = |_mesh: &mut MeshState,
+                    _levels: &[usize],
+                    _pentagons: &[usize; 12],
+                    _contract: crate::AngleContractId| Ok(0usize);
+        let whole = build_mixed_certified_construction_impl::<usize>(
+            32,
+            1,
+            &options,
+            &raster,
+            200_000,
+            Some(&noop),
+            CandidateRemapPolicy::Incremental,
+        )
+        .expect("whole-sphere mixed control");
+
+        assert_eq!(on_demand.geometry.primal(), whole.geometry.primal());
+        assert_eq!(on_demand.delivered_levels, whole.delivered_levels);
+        assert_eq!(on_demand.pentagons, whole.pentagons);
     }
 }

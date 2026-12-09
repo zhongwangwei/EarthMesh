@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use earthmesh_quality::QualityThresholds;
 use earthmesh_refine_certified::{
     coarsen::{
-        assemble_region_sphere, run_elastic_component_epochs, run_region_component_epochs,
-        DualRepairOptions, ElasticCmrcConfig, ElasticCmrcOutcome, ElasticCmrcResult, RegionEpochs,
-        RegionScope, SettledRegion,
+        assemble_region_sphere, assemble_region_sphere_with_built, run_elastic_component_epochs,
+        run_region_component_epochs, DualRepairOptions, ElasticCmrcConfig, ElasticCmrcOutcome,
+        ElasticCmrcResult, RegionEpochs, RegionScope, SettledRegion,
     },
     mother_grid::region::descendant_faces,
     requirement::{graded_envelope, one_ring_adjacency},
@@ -374,4 +374,78 @@ fn final_epoch_settled_component_failure_is_not_deliverable() {
 #[test]
 fn multilevel_settled_component_failure_keeps_original_diagnostic() {
     settled_component_failure(2);
+}
+
+#[test]
+fn assemble_with_built_matches_listed_assembly_bit_for_bit() {
+    for (base_n, levels, disks, rings) in [
+        (
+            8usize,
+            1usize,
+            &[(102.7_f64, 25.0_f64, 10.0_f64, 1usize)][..],
+            3usize,
+        ),
+        (
+            8usize,
+            2usize,
+            &[(102.7_f64, 25.0_f64, 8.0_f64, 2usize)][..],
+            5usize,
+        ),
+    ] {
+        let fine_n = base_n << levels;
+        let base = MotherGrid::generate(base_n).unwrap();
+        let demand_faces = base
+            .mesh
+            .active_triangle_slots()
+            .filter(|&face| {
+                base.mesh.triangles()[face].iter().any(|&site| {
+                    let point = base.mesh.vertices()[site];
+                    disks.iter().any(|&(lon, lat, radius, _)| {
+                        let (lon, lat) = (lon.to_radians(), lat.to_radians());
+                        let center = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+                        let cosine =
+                            point.x * center[0] + point.y * center[1] + point.z * center[2];
+                        cosine.clamp(-1.0, 1.0).acos() <= radius.to_radians()
+                    })
+                })
+            })
+            .map(|face| base.triangle_addresses[face].unwrap())
+            .collect::<BTreeSet<_>>();
+        let certified = grown(&base, &demand_faces, rings);
+        let built = grown(&base, &certified, 2);
+        let settled = SettledRegion::new(&base, &built).unwrap();
+        assert!(!settled.is_empty());
+        let region = MotherGrid::generate_faces(
+            fine_n,
+            descendant_faces(built.iter().copied(), fine_n).unwrap(),
+        )
+        .unwrap();
+        let source_levels = SourceLevelField::from_active_voronoi_cells(
+            &region.mesh,
+            vec![0; region.mesh.vertex_count()],
+        )
+        .unwrap();
+        let required = vec![0; region.mesh.vertices().len()];
+        let scope = RegionScope::new(&region, &certified, base_n).unwrap();
+        let outcome = run_region_component_epochs(
+            &region,
+            &region.mesh,
+            &source_levels,
+            &required,
+            &config(levels),
+            &RegionEpochs {
+                built_bases: built.clone(),
+                settled: settled.clone(),
+                scope,
+            },
+        );
+        let ElasticCmrcOutcome::Completed(result) = outcome else {
+            panic!("region must complete: {outcome:?}");
+        };
+        let listed = assemble_region_sphere(&region, &result.state, &settled, base_n, 0).unwrap();
+        let by_built =
+            assemble_region_sphere_with_built(&region, &result.state, &built, base_n, base_n, 0)
+                .unwrap();
+        assert_eq!(listed, by_built);
+    }
 }
