@@ -160,3 +160,19 @@ Run `codex-c883625dcd534005ae76e99ca467e102` (`7920l`, 16 CPUs) validated:
   - Closed-sphere `quality_parent`: **PASS** (`aspect=3.8233` clearing `610->0`, `cv=0.3500` clearing `4,223->0`, `adj=1.9900`, `tw=0`, `dev=30.37°`, `non_pass=[]`).
   - `phase4_dual_repair` accepted `70` (up from `59` in `v19`), `post_epoch_dual_repair` took `92.61 s` (`101,670` accepted moves), `certified_construction` `178.80 s`, `product_outcome="certified_adaptive"` with zero balance/physical/remap/Delaunay/Voronoi errors.
   - `final_quality/refinement/quality_summary.json` on the landmask-clipped mesh (`77,014` cells) cleared all CV and aspect warnings (`asp=3.8233`, `cv=0.3500`, `adj=1.9900`), leaving only `4` landmask-edge `isolated_refined_cell_count` warnings (`verdict="warn"`).
+
+## 10. On-Demand Sub-Kilometer Regional Validation (`v21` on `7920l`)
+
+Validated EarthMesh's on-demand regional reverse-coarsening path (`build_region_certified_construction`) at **~0.87 km (`subdivision = 8192`)** and **~435 m (`subdivision = 16384`)** while fixing two sub-km blockers exposed by the first `7920l` run (`codex-13db9562db304635874c32dd8ac119f0`):
+- **`earthmesh_delivery/src/mpas_unstructured_mesh_builders/full.rs`**: Preserved legacy integer division `(7680 / nxp / 2^(step - 1))` when `subdivision <= 7680` and fell back to exact float `7680.0 / (nxp * 2^(step - 1))` when `subdivision > 7680`, fixing `nominal_min_dc = 0` (`MPAS nominalMinDc is not positive`) at `8192` / `16384` (+ regression test `mpas_full_builder_nominal_min_dc_uses_float_fallback_for_sub_km_subdivisions` in `mpas_full_builder.rs`).
+- **`earthmesh_cli/src/refine_pipeline/certified_pipeline.rs`**: Short-circuited `required_levels[row_offset + i] >= requested` before polygon point-in-polygon checks in `requirement_planning`, cutting `pearl_*` planning time on `7200 x 3600` rasters from **`~378.7 s` -> `30.0–32.4 s`** (`>11x` faster).
+
+Run `codex-a74d09247b9c4aca9a69127f14a6ff99` (`7920l`, 32 CPUs / 256 GiB) validated all 4 cases cleanly (`rc=0`, zero balance/physical/remap/Delaunay/Voronoi/topology residuals, `le0=0` on all MPAS exports):
+- **`pearl_1km_n1024_l3`** (`NXP=1024 + L3`, `subdivision=8192`, `built=482,176 / 1,342,177,280` = **`0.036%`** of whole sphere, `wall=52.42 s`, `peak_rss=1.31 GiB`):
+  - `final_quality` (`12,001` cells): **PASS** (`non_pass=[]`, `aspect=3.1673`, `cv=0.3490`, `adj=1.8158`, `tw=0`, `L3` mean cell area `0.734 km²`); `MPAS`: `dcEdge=0.590/0.929/2.327 km`, `(dv/dc)_min=0.2269`.
+- **`prd_1km_n512_l4`** (`NXP=512 + L4`, `subdivision=8192`, 4-level cascade, `built=2,501,120 / 1.34B` = **`0.186%`**, `wall=77.25 s`, `peak_rss=3.50 GiB`):
+  - `final_quality` (`18,542` cells) & `quality_parent` (`22,518` cells, `L4` mean `0.731 km²`): all shape/topology/transition gates pass (`aspect=3.1545`, `cv=0.3437`, `adj=1.9272`, `tw=0`); only multi-level `cell_area_cv` warns; `MPAS`: `dcEdge=0.621/1.775/18.203 km`, `(dv/dc)_min=0.2488`.
+- **`southchina_1km_n1024_l3`** (`NXP=1024 + L3`, `subdivision=8192`, `built=2,911,232 / 1.34B` = **`0.217%`**, `wall=131.43 s`, `peak_rss=3.91 GiB`):
+  - `final_quality` (`192,867` cells) & `quality_parent` (`196,436` cells, `L3` `113,982` cells mean `0.736 km²`): all shape/topology/transition gates pass (`aspect=3.9291`, `cv=0.3500`, `adj=1.9455`, `tw=0`); only multi-level `cell_area_cv` warns; `MPAS`: `dcEdge=0.591/0.948/9.413 km`, `(dv/dc)_min=0.1853`.
+- **`pearl_500m_n2048_l3`** (`NXP=2048 + L3`, `subdivision=16384`, equiv. `5,368,709,120` global triangles, `built=776,192` = **`0.014%`**, `wall=66.83 s`, `peak_rss=1.55 GiB`):
+  - `final_quality` (`46,433` cells): **PASS** (`non_pass=[]`, `aspect=3.1503`, `cv=0.3489`, `adj=1.8827`, `tw=0`, `L3` `47,368` cells mean `0.184 km²`); `MPAS`: `dcEdge=0.307/0.465/1.133 km`, `(dv/dc)_min=0.2674`.

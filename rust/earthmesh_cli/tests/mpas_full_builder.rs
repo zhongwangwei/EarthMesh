@@ -190,3 +190,23 @@ fn mpas_full_builder_nominal_min_dc_uses_canonical_integer_nxp_division() {
         (7680 / 112 / 2_usize.pow(3)) as f64 / earthmesh_core::EARTH_RADIUS_METERS * 1000.0;
     assert_eq!(mpas.nominal_min_dc, expected);
 }
+
+#[test]
+fn mpas_full_builder_nominal_min_dc_uses_float_fallback_for_sub_km_subdivisions() {
+    let mesh = closed_fixture_mesh();
+    let cellwidth = vec![1.0; mesh.w_points.len()];
+
+    for (nxp, step) in [(1024, 4), (512, 5), (2048, 4)] {
+        let mpas =
+            earthmesh_cli::mpas_unstructured_mesh_builders::build_mpas_mesh_from_unstructured_one_based(
+                &mesh, &cellwidth, nxp, step,
+            )
+            .expect("build MPAS for sub-km subdivision");
+
+        let expected = (7680.0 / (nxp as f64 * 2.0_f64.powi((step - 1) as i32)))
+            / earthmesh_core::EARTH_RADIUS_METERS
+            * 1000.0;
+        assert!(mpas.nominal_min_dc.is_finite() && mpas.nominal_min_dc > 0.0);
+        assert_eq!(mpas.nominal_min_dc, expected);
+    }
+}

@@ -770,11 +770,14 @@ pub(super) fn refine_with_certified(
                 continue;
             }
             let sampled = (0..requirement_nlat).any(|j| {
+                let row_offset = j * requirement_nlon;
                 let lat = -90.0 + (j as f64 + 0.5) * 180.0 / requirement_nlat as f64;
                 (0..requirement_nlon).any(|i| {
-                    let lon = -180.0 + (i as f64 + 0.5) * 360.0 / requirement_nlon as f64;
-                    region.contains_lonlat_canonical(earthmesh_mesh::LonLatDegrees::new(lon, lat))
-                        && required_levels[j * requirement_nlon + i] >= requested
+                    required_levels[row_offset + i] >= requested
+                        && region.contains_lonlat_canonical(earthmesh_mesh::LonLatDegrees::new(
+                            -180.0 + (i as f64 + 0.5) * 360.0 / requirement_nlon as f64,
+                            lat,
+                        ))
                 })
             });
             if !sampled {
