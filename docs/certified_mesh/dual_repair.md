@@ -146,3 +146,17 @@ Run `codex-0cd458765fa14eff8d66f91271f3d6a4` (`7920l`, 16 CPUs) validated:
 - **`global_land_n24` (`gradation_rings_per_level=2`, 21,512 closed-sphere / 12,049 land cells)**: **PASS** (`aspect=3.4423`, `cv=0.3498`, `adj=1.9669`, `tw=0`, `non_pass=[]`, `32.70 s`, `366,684 KB`).
 - **`global_land_n64` (`gradation_rings_per_level=2`, 72,073 closed-sphere / 36,158 land cells)**: upgraded **`warn -> PASS`**: component `6` selected the `adj=1.8894` (`adj_warnings=0`) alternate topology, `post_epoch_phase3_components` accepted `1/2`, and `post_epoch_dual_repair` (`63.98 s`, `81,536` moves) finished at `aspect=3.9113` (`443->0`), `cv=0.3500` (`3,573->0`), `adj=1.9900`, `tw=0`, `non_pass=[]`, wall `136.46 s`, peak RSS `1,632,592 KB` (`1.56 GiB`).
 - **`global_land_n128` (`gradation_rings_per_level=2`, 197,719 closed-sphere / 77,014 land cells, 15 components, `191.31 s`, `5.59 GiB`)**: closed-sphere certification and `post_epoch_dual_repair` (`90.01 s`, `101,659` moves, `phase3=7/9`) eliminated all `ratio` and `adj` warnings (`aspect=5.9886->3.8233`, `610->0`; `max_adj=1.9457->1.9900`, `adj_warnings=0`) and reduced `cv_warnings` from `4,223` to `9` (`max_cv=0.5374->0.4128`); `final_quality/refinement/quality_summary.json` reported `verdict="warn"` with `cell_edge_length_cv_max=0.4128` and `4` landmask-edge isolated refined cells (and `0` `orphan_cell_count`).
+
+## 9. Phase 4 4-Ring Escalation & Surviving-Cluster L-BFGS (`v20` on `7920l`)
+
+Eliminated the residual 9-cell Honshu CV cluster on `global_land_n128` without affecting any mesh cleared in earlier rounds:
+- **`coarsen/dual_repair.rs`**: Extended Phase 4's per-site round schedule with `(4, 0.85, 200)` and `(4, 0.95, 240)` rounds (with `rings >= 4 && round_accepted == 0` early break) and added up to 2 surviving-cluster joint L-BFGS passes (4-hop neighborhood expansion partitioned via `partition_movable_components(..., 3)` with damped `0.5 / 0.25 / 0.125` certification fallback). Because cleared meshes exit at the top of rounds 1–4, healthy runs stay bit-exact with zero extra cost.
+
+Run `codex-c883625dcd534005ae76e99ca467e102` (`7920l`, 16 CPUs) validated:
+- **Exact parity vs `v19`**:
+  - `global_land_n64`: closed-sphere `quality_summary.json` (except `mesh_name`) and `certified_certificate.json` matched `v19` bit-for-bit (`PASS`, `asp=3.9113`, `cv=0.3500`, `adj=1.9900`, `tw=0`, `non_pass=[]`, `139.05 s`, `1.59 GiB`).
+  - `a3_n256_5ring`: `quality_summary.json` (except `mesh_name`), `mpas_metrics.json`, and `certified_certificate.json` matched `v19` bit-for-bit (`PASS`, `asp=3.4269`, `cv=0.3493`, `adj=1.9080`, `tw=0`, `294.09 s`, `21.00 GiB`).
+- **`global_land_n128` (`gradation_rings_per_level=2`, 197,719 closed-sphere / 77,014 land cells, 15 components, `193.50 s`, `5,826,480 KB` = `5.56 GiB`)**:
+  - Closed-sphere `quality_parent`: **PASS** (`aspect=3.8233` clearing `610->0`, `cv=0.3500` clearing `4,223->0`, `adj=1.9900`, `tw=0`, `dev=30.37°`, `non_pass=[]`).
+  - `phase4_dual_repair` accepted `70` (up from `59` in `v19`), `post_epoch_dual_repair` took `92.61 s` (`101,670` accepted moves), `certified_construction` `178.80 s`, `product_outcome="certified_adaptive"` with zero balance/physical/remap/Delaunay/Voronoi errors.
+  - `final_quality/refinement/quality_summary.json` on the landmask-clipped mesh (`77,014` cells) cleared all CV and aspect warnings (`asp=3.8233`, `cv=0.3500`, `adj=1.9900`), leaving only `4` landmask-edge `isolated_refined_cell_count` warnings (`verdict="warn"`).

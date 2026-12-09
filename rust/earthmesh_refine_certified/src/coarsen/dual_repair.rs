@@ -2846,6 +2846,8 @@ pub(super) fn repair_dual_edges_whole_mesh(
             (2, 0.65, 120),
             (3, 0.65, 160),
             (3, 0.70, 160),
+            (4, 0.85, 200),
+            (4, 0.95, 240),
         ] {
             let phase4_warnings = collect_warnings_with_adj(
                 mesh.vertices(),
@@ -2881,7 +2883,185 @@ pub(super) fn repair_dual_edges_whole_mesh(
             );
             phase4_accepted += round_accepted;
             total_accepted += round_accepted;
-            if rings >= 3 && round_accepted == 0 {
+            if rings >= 4 && round_accepted == 0 {
+                break;
+            }
+        }
+        let window = AngleContract::for_id(contract).internal;
+        for _cluster_pass in 0..2 {
+            let surviving = collect_warnings_with_adj(
+                mesh.vertices(),
+                &cache,
+                &scan_sites,
+                &vertex_neighbors,
+                edge_sites,
+                ratio_limit,
+                cv_limit,
+                adj_warn_limit,
+            );
+            if surviving.is_empty() {
+                break;
+            }
+            let mut cluster_mov_set: BTreeSet<usize> = surviving
+                .iter()
+                .map(|&(_, _, _, target_site)| target_site)
+                .collect();
+            for _ in 0..4 {
+                let mut next = cluster_mov_set.clone();
+                for &u in &cluster_mov_set {
+                    for &nb in &vertex_neighbors[u] {
+                        if all_non_edge_movable.contains(&nb) {
+                            next.insert(nb);
+                        }
+                    }
+                }
+                cluster_mov_set = next;
+            }
+            cluster_mov_set.retain(|u| all_non_edge_movable.contains(u));
+            if cluster_mov_set.is_empty() {
+                break;
+            }
+            let cluster_mov: Vec<usize> = cluster_mov_set.into_iter().collect();
+            let cluster_components =
+                partition_movable_components(&cluster_mov, &vertex_neighbors, 3);
+            let mut pass_accepted = 0usize;
+            for comp_mov in cluster_components {
+                let comp_faces = collect_changed_faces(&comp_mov, &vertex_faces);
+                let comp_seeds = collect_changed_seeds(mesh, &comp_faces, &site_seed, edge_sites);
+                if comp_faces.is_empty() || comp_seeds.is_empty() {
+                    continue;
+                }
+                let before_adj = local_adj_stats(
+                    mesh,
+                    &comp_seeds,
+                    &vertex_neighbors,
+                    &site_seed,
+                    edge_sites,
+                    adj_warn_limit,
+                )
+                .unwrap_or((1.0, 0));
+                let comp_adj_limit = before_adj.0.max(adj_target);
+                let Some(before_score) =
+                    score_dual_cells(mesh, &comp_seeds, thresholds, true, DualLossMode::Polish)
+                else {
+                    continue;
+                };
+                let comp_orig: Vec<CartesianPoint> =
+                    comp_mov.iter().map(|&u| mesh.vertices()[u]).collect();
+                if run_dual_lbfgs_patch(
+                    mesh,
+                    &cache,
+                    &mut scratch,
+                    &comp_mov,
+                    &comp_faces,
+                    &comp_seeds,
+                    &vertex_faces,
+                    &vertex_neighbors,
+                    comp_adj_limit,
+                    &initial_positions,
+                    &initial_scales,
+                    0.95,
+                    contract,
+                    thresholds,
+                    240,
+                    DualLossMode::Polish,
+                ) {
+                    if local_adjacent_resolution_ok(
+                        mesh,
+                        &comp_seeds,
+                        &vertex_neighbors,
+                        &site_seed,
+                        edge_sites,
+                        comp_adj_limit,
+                    ) && certify(mesh, &comp_faces).is_ok()
+                    {
+                        pass_accepted += 1;
+                        phase4_accepted += 1;
+                        total_accepted += 1;
+                        extend_scan_sites_from_faces(
+                            mesh,
+                            &comp_faces,
+                            edge_sites,
+                            &mut scan_sites,
+                        );
+                        continue;
+                    }
+                    let comp_final: Vec<CartesianPoint> =
+                        comp_mov.iter().map(|&u| mesh.vertices()[u]).collect();
+                    let mut damped_ok = false;
+                    for &t in &[0.5_f64, 0.25, 0.125] {
+                        for ((&u, &orig_p), &final_p) in
+                            comp_mov.iter().zip(&comp_orig).zip(&comp_final)
+                        {
+                            if let Some(interp) = normalized_point(add_points(
+                                scale_point(orig_p, 1.0 - t),
+                                scale_point(final_p, t),
+                            )) {
+                                mesh.move_vertex(u, interp);
+                            }
+                        }
+                        let after_adj = local_adj_stats(
+                            mesh,
+                            &comp_seeds,
+                            &vertex_neighbors,
+                            &site_seed,
+                            edge_sites,
+                            adj_warn_limit,
+                        );
+                        let after_score = score_dual_cells(
+                            mesh,
+                            &comp_seeds,
+                            thresholds,
+                            true,
+                            DualLossMode::Polish,
+                        );
+                        let improved = matches!(
+                            (after_adj, after_score),
+                            (Some((adj_a, adj_wa)), Some(after))
+                                if adj_a <= comp_adj_limit
+                                    && adj_wa <= before_adj.1
+                                    && ((adj_wa < before_adj.1
+                                        || (before_adj.1 > 0 && adj_a < before_adj.0 - 1.0e-4))
+                                        && after.ratio_warnings <= before_score.ratio_warnings
+                                        && after.cv_warnings <= before_score.cv_warnings
+                                        && after.peak <= before_score.peak.max(ratio_limit)
+                                        && after.max_cv <= before_score.max_cv.max(cv_limit)
+                                        || after.improves(
+                                            &before_score,
+                                            true,
+                                            ratio_limit,
+                                            cv_limit,
+                                        ))
+                        );
+                        if angles_strictly_inside(
+                            mesh,
+                            &comp_faces,
+                            window.minimum_degrees,
+                            window.maximum_degrees,
+                        ) && improved
+                            && certify(mesh, &comp_faces).is_ok()
+                        {
+                            pass_accepted += 1;
+                            phase4_accepted += 1;
+                            total_accepted += 1;
+                            extend_scan_sites_from_faces(
+                                mesh,
+                                &comp_faces,
+                                edge_sites,
+                                &mut scan_sites,
+                            );
+                            damped_ok = true;
+                            break;
+                        }
+                    }
+                    if !damped_ok {
+                        for (&u, &p) in comp_mov.iter().zip(&comp_orig) {
+                            mesh.move_vertex(u, p);
+                        }
+                    }
+                }
+            }
+            if pass_accepted == 0 {
                 break;
             }
         }
@@ -4350,5 +4530,107 @@ mod tests {
         );
         assert!(!with_adj.is_empty());
         assert!(with_adj.iter().any(|&(_, _, _, wsite)| wsite == site));
+    }
+
+    #[test]
+    fn phase4_cluster_escalation_preserves_certification_and_reduces_cv() {
+        let mut grid = MotherGrid::generate(8).unwrap();
+        let topo = build_test_topology(&grid.mesh);
+        let s1 = grid
+            .mesh
+            .active_vertex_slots()
+            .find(|&v| topo.vertex_neighbors[v].len() == 6)
+            .unwrap();
+        let s2 = topo.vertex_neighbors[s1]
+            .iter()
+            .copied()
+            .find(|&nb| topo.vertex_neighbors[nb].len() == 6)
+            .unwrap();
+
+        let contract = AngleContractId::DomainQuality38To82V1;
+        let window = AngleContract::for_id(contract).internal;
+        let thresholds = QualityThresholds::default();
+
+        // Stretch `s1` and `s2` asymmetrically within angle bounds to create a small cluster
+        // of shape warnings, freeze their outer neighborhoods so Phase 4 cluster unfreeze runs.
+        for &s in &[s1, s2] {
+            let nbs: Vec<usize> = topo.vertex_neighbors[s].clone();
+            let nb = nbs[0];
+            let scale = local_vertex_edge_scale(&grid.mesh, nb, &topo.vertex_faces[nb]).unwrap();
+            let dir = add_points(
+                grid.mesh.vertices()[s],
+                scale_point(grid.mesh.vertices()[nb], -1.0),
+            );
+            let dir_len = magnitude(dir);
+            let shifted = exponential_map(
+                grid.mesh.vertices()[nb],
+                scale_point(dir, (0.28 * scale) / dir_len),
+            )
+            .unwrap();
+            grid.mesh.move_vertex(nb, shifted);
+        }
+
+        let cv_before = dual_edge_metrics(
+            &grid
+                .mesh
+                .voronoi_cell_from(s1, topo.site_seed[s1].unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+        .1
+        .max(
+            dual_edge_metrics(
+                &grid
+                    .mesh
+                    .voronoi_cell_from(s2, topo.site_seed[s2].unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+            .1,
+        );
+        assert!(cv_before > 0.25);
+
+        let edge_sites = BTreeSet::new();
+        let fixed_sites: BTreeSet<usize> = grid
+            .mesh
+            .active_vertex_slots()
+            .filter(|&v| v != s1 && v != s2)
+            .collect();
+        let mut certify = |candidate: &MeshState, changed_faces: &[usize]| -> Result<(), String> {
+            let Some((min_deg, max_deg)) = angle_range(candidate, changed_faces.iter().copied())
+            else {
+                return Err("invalid triangle".into());
+            };
+            if min_deg < window.minimum_degrees || max_deg > window.maximum_degrees {
+                return Err(format!("angle out of window: [{min_deg}, {max_deg}]"));
+            }
+            Ok(())
+        };
+
+        let accepted = repair_dual_edges_whole_mesh(
+            &mut grid.mesh,
+            &edge_sites,
+            &fixed_sites,
+            contract,
+            &thresholds,
+            false,
+            &mut certify,
+        );
+        assert!(accepted >= 1);
+
+        let all_faces: Vec<usize> = grid.mesh.active_triangle_slots().collect();
+        let (min_deg, max_deg) = angle_range(&grid.mesh, all_faces).unwrap();
+        assert!(min_deg >= window.minimum_degrees);
+        assert!(max_deg <= window.maximum_degrees);
+        for &s in &[s1, s2] {
+            let (_, cv_after) = dual_edge_metrics(
+                &grid
+                    .mesh
+                    .voronoi_cell_from(s, topo.site_seed[s].unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(cv_after <= thresholds.cell_edge_cv_warn);
+        }
     }
 }
