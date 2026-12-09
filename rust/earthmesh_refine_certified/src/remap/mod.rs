@@ -240,17 +240,15 @@ impl ConservativeRemap {
             return Err("spherical remap needs non-empty source and target cells".into());
         }
         let sources = prepare_cells(source_cells)?;
-        let targets = prepare_cells(target_cells)?;
         let (source_rings, sources): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
         let index = SphericalCapIndex::new(&source_rings)?;
         drop(source_rings);
         Self::overlap_prepared(
-            source_cells,
+            Some(source_cells),
             &sources,
             None,
             &index,
             target_cells,
-            targets,
             None,
         )
     }
@@ -260,20 +258,25 @@ impl ConservativeRemap {
     /// cell its number among the meshes' cells (ascending, so rows keep the
     /// order they have among all cells).
     fn overlap_prepared(
-        source_cells: &[Vec<(f64, f64)>],
+        source_cells: Option<&[Vec<(f64, f64)>]>,
         sources: &[PreparedSphericalPolygon],
         source_ids: Option<&[usize]>,
         index: &SphericalCapIndex,
         target_cells: &[Vec<(f64, f64)>],
-        targets: Vec<(Vec<Point>, PreparedSphericalPolygon)>,
         target_ids: Option<&[usize]>,
     ) -> Result<Self, String> {
-        let rows = targets
-            // Consume each target after its row: its lazily prepared clipping
-            // planes need not accumulate across the entire global mesh.
-            .into_par_iter()
+        let rows = target_cells
+            // Prepare and consume each target on the fly so clipping planes
+            // and intermediate Point rings need not accumulate globally.
+            .par_iter()
             .enumerate()
-            .map(|(target, (target_ring, polygon))| {
+            .map(|(target, ring)| {
+                let target_ring = ring
+                    .iter()
+                    .map(|&(lon, lat)| Point::new(lon, lat))
+                    .collect::<Vec<_>>();
+                let polygon = PreparedSphericalPolygon::new(&target_ring)
+                    .map_err(|error| format!("invalid spherical cell {target}: {error}"))?;
                 let target_cap = SphericalCap::for_rings(std::slice::from_ref(&target_ring))
                     .ok_or_else(|| format!("target cell {target} has no spherical cap"))?;
                 let mut overlaps = Vec::new();
@@ -283,10 +286,17 @@ impl ConservativeRemap {
                     }
                     let fraction = polygon.overlap_fraction(&sources[source])
                         .map_err(|error| {
-                            format!(
-                                "source {source} {:?} and target {target} {:?} overlap failed: {error}",
-                                source_cells[source], target_cells[target]
-                            )
+                            if let Some(cells) = source_cells {
+                                format!(
+                                    "source {source} {:?} and target {target} {:?} overlap failed: {error}",
+                                    cells[source], target_cells[target]
+                                )
+                            } else {
+                                format!(
+                                    "source {source} and target {target} {:?} overlap failed: {error}",
+                                    target_cells[target]
+                                )
+                            }
                         })?;
                     if fraction > 1.0e-14 {
                         overlaps.push((source_ids.map_or(source, |ids| ids[source]), fraction));
@@ -337,17 +347,15 @@ impl ConservativeRemap {
             return Err("spherical remap needs non-empty source and target cells".into());
         }
         let sources = prepare_cells(source_cells)?;
-        let targets = prepare_cells(target_cells)?;
         let (source_rings, sources): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
         let index = SphericalCapIndex::new(&source_rings)?;
         drop(source_rings);
         let mut remap = Self::overlap_prepared(
-            source_cells,
+            Some(source_cells),
             &sources,
             source_ids,
             &index,
             target_cells,
-            targets,
             Some(&target_ids),
         )?;
         remap.covered_targets = Some(PartialCoverage {
@@ -679,7 +687,6 @@ pub(crate) struct VoronoiRemapSource<'a> {
 }
 
 struct PreparedRemapSource {
-    cells: Vec<Vec<(f64, f64)>>,
     /// Each cell's number among all the mesh's cells, when some have none.
     ids: Option<Vec<usize>>,
     polygons: Vec<PreparedSphericalPolygon>,
@@ -736,9 +743,9 @@ impl<'a> VoronoiRemapSource<'a> {
                 }
                 let (rings, polygons): (Vec<_>, Vec<_>) =
                     prepare_cells(&cells)?.into_iter().unzip();
+                drop(cells);
                 let index = SphericalCapIndex::new(&rings)?;
                 Ok(PreparedRemapSource {
-                    cells,
                     ids,
                     polygons,
                     index,
@@ -754,14 +761,12 @@ impl<'a> VoronoiRemapSource<'a> {
         if target_cells.is_empty() {
             return Err("spherical remap needs non-empty source and target cells".into());
         }
-        let targets = prepare_cells(&target_cells)?;
         let mut remap = ConservativeRemap::overlap_prepared(
-            &source.cells,
+            None,
             &source.polygons,
             source.ids.as_deref(),
             &source.index,
             &target_cells,
-            targets,
             None,
         )?;
         remap.source_fingerprint = Some(self.source_fingerprint());
@@ -784,14 +789,12 @@ impl<'a> VoronoiRemapSource<'a> {
         if target_cells.is_empty() {
             return Err("spherical remap needs non-empty source and target cells".into());
         }
-        let targets = prepare_cells(&target_cells)?;
         let mut remap = ConservativeRemap::overlap_prepared(
-            &source.cells,
+            None,
             &source.polygons,
             source.ids.as_deref(),
             &source.index,
             &target_cells,
-            targets,
             Some(&target_ids),
         )?;
         remap.source_fingerprint = Some(self.source_fingerprint());
@@ -822,14 +825,12 @@ impl<'a> VoronoiRemapSource<'a> {
         }
         let source = self.prepared()?;
         let target_cells = voronoi_rings_at(target, sites)?;
-        let targets = prepare_cells(&target_cells)?;
         let mut remap = ConservativeRemap::overlap_prepared(
-            &source.cells,
+            None,
             &source.polygons,
             source.ids.as_deref(),
             &source.index,
             &target_cells,
-            targets,
             Some(&ids),
         )?;
         remap.covered_targets = Some(PartialCoverage {
@@ -844,7 +845,7 @@ fn prepare_cells(
     cells: &[Vec<(f64, f64)>],
 ) -> Result<Vec<(Vec<Point>, PreparedSphericalPolygon)>, String> {
     cells
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(cell, ring)| {
             let points = ring
@@ -1084,7 +1085,7 @@ impl CapTiling {
 impl SphericalCapIndex {
     fn new(rings: &[Vec<Point>]) -> Result<Self, String> {
         let caps = rings
-            .iter()
+            .par_iter()
             .enumerate()
             .map(|(cell, ring)| {
                 SphericalCap::for_rings(std::slice::from_ref(ring))

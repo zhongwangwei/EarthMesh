@@ -6,7 +6,7 @@
 
 use super::{HierarchyComponent, HierarchyLeafMesh, HierarchyLeafSet};
 use crate::certificate::spherical_triangle_angles;
-use crate::mother_grid::{AddressSet, MotherGrid, TriangleAddress, VertexAddress};
+use crate::mother_grid::{AddressMap, AddressSet, MotherGrid, TriangleAddress, VertexAddress};
 use earthmesh_mesh::{
     orientation_on_sphere, CartesianPoint, MeshState, RetirementPostconditionOutcome,
     RetirementSearchOutcome, Sign,
@@ -85,13 +85,13 @@ impl SearchWindow {
         // with every layout.
         let half = source.mesh.triangles().len() / 2;
         let mut faces = Vec::new();
-        let mut parents = core.union(transition).copied().collect::<BTreeSet<_>>();
-        for &parent in &parents {
+        for &parent in core.iter().chain(transition) {
             push_faces_under(source, parent, &mut faces)?;
             if faces.len() > half {
                 return Ok(None);
             }
         }
+        let mut parents = core.union(transition).copied().collect::<BTreeSet<_>>();
         let mut frontier = parents.iter().copied().collect::<Vec<_>>();
         for _ in 0..WINDOW_PARENT_RINGS {
             let mut next = Vec::new();
@@ -512,17 +512,44 @@ fn solve_transition_topology_from_cursor_with_promotion(
             });
         }
 
-        let uncovered = core
-            .iter()
-            .copied()
-            .filter(|&parent| {
-                patches.get(parent).is_ok_and(|patch| {
-                    patch.neighbours.iter().any(|neighbour| {
-                        !in_core(&core, *neighbour) && !transition.contains(neighbour)
+        let uncovered = if core.len() >= 4096 {
+            let core_vec = core.iter().copied().collect::<Vec<_>>();
+            let mut core_set =
+                AddressSet::with_capacity_and_hasher(core_vec.len(), Default::default());
+            core_set.extend(core_vec.iter().copied());
+            let mut transition_set =
+                AddressSet::with_capacity_and_hasher(transition.len(), Default::default());
+            transition_set.extend(transition.iter().copied());
+            let known_guard = patches.known.borrow();
+            let known: &AddressMap<ParentPatch> = &known_guard;
+            core_vec
+                .par_iter()
+                .copied()
+                .filter(|&parent| {
+                    let patch_neighbours = known
+                        .get(&parent)
+                        .map(|p| p.neighbours)
+                        .or_else(|| parent_patch(source, parent).ok().map(|p| p.neighbours));
+                    patch_neighbours.is_some_and(|neighbours| {
+                        neighbours.iter().any(|neighbour| {
+                            !(neighbour.is_outside() || core_set.contains(neighbour))
+                                && !transition_set.contains(neighbour)
+                        })
                     })
                 })
-            })
-            .collect::<BTreeSet<_>>();
+                .collect::<BTreeSet<_>>()
+        } else {
+            core.iter()
+                .copied()
+                .filter(|&parent| {
+                    patches.get(parent).is_ok_and(|patch| {
+                        patch.neighbours.iter().any(|neighbour| {
+                            !in_core(&core, *neighbour) && !transition.contains(neighbour)
+                        })
+                    })
+                })
+                .collect::<BTreeSet<_>>()
+        };
         if uncovered.is_empty() && transition.is_empty() {
             let window = window_of!();
             return in_window(
@@ -1454,7 +1481,7 @@ struct FocusPlan {
 fn focus_variants(
     source: &MotherGrid,
     custom_transition: &BTreeSet<TriangleAddress>,
-    parent_patches: &BTreeMap<TriangleAddress, ParentPatch>,
+    parent_patches: &AddressMap<ParentPatch>,
     variants: &mut [Vec<Vec<[usize; 3]>>],
     focus: &RetryFocus,
 ) -> Result<FocusPlan, String> {
@@ -1542,85 +1569,98 @@ fn solve_once(
     if let Err(reason) = leaf_set.condense_core(&core.iter().copied().collect::<Vec<_>>()) {
         return invalid(states, halo_expansions, reason);
     }
-    let mut parent_patches = BTreeMap::<TriangleAddress, ParentPatch>::new();
-    for &parent in core.iter().chain(&transition) {
-        let patch = match patches.get(parent) {
-            Ok(patch) => patch,
+    let missing_patches = {
+        let known = patches.known.borrow();
+        core.iter()
+            .chain(&transition)
+            .copied()
+            .filter(|parent| !known.contains_key(parent))
+            .collect::<Vec<_>>()
+    };
+    for parent in missing_patches {
+        if let Err(reason) = patches.get(parent) {
+            return invalid(states, halo_expansions, reason);
+        }
+    }
+    let (custom_transition, variants, plan, forecast) = {
+        let parent_patches = patches.known.borrow();
+        let custom_transition = transition
+            .iter()
+            .copied()
+            .filter(|parent| {
+                parent_patches[parent]
+                    .neighbours
+                    .iter()
+                    .any(|neighbour| in_core(&core, *neighbour))
+            })
+            .collect::<BTreeSet<_>>();
+
+        for parent in &custom_transition {
+            let Some(children) = parent.children_2_to_1() else {
+                return invalid(
+                    states,
+                    halo_expansions,
+                    format!("invalid transition parent {parent:?}"),
+                );
+            };
+            for child in children {
+                leaf_set.leaves.remove(&child);
+            }
+        }
+
+        let mut variants = Vec::<Vec<Vec<[usize; 3]>>>::new();
+        for parent in &custom_transition {
+            let patch = &parent_patches[parent];
+            let polygon = transition_polygon(patch, &core);
+            if !(3..=5).contains(&polygon.len()) {
+                return invalid(
+                    states,
+                    halo_expansions,
+                    format!(
+                        "transition parent {:?} produced {} boundary vertices",
+                        parent,
+                        polygon.len()
+                    ),
+                );
+            }
+            let variants_for_parent =
+                ranked_triangulations(source, &polygon, &patch.child_triangles);
+            if variants_for_parent.is_empty() {
+                return TransitionTopologyOutcome::ProvenInfeasible {
+                    states_examined: states,
+                    halo_expansions,
+                    reason: format!(
+                        "transition parent {parent:?} has no positive topology candidate"
+                    ),
+                };
+            }
+            variants.push(variants_for_parent);
+        }
+        let plan = match focus
+            .map(|focus| {
+                focus_variants(
+                    source,
+                    &custom_transition,
+                    &parent_patches,
+                    &mut variants,
+                    focus,
+                )
+            })
+            .transpose()
+        {
+            Ok(plan) => plan,
             Err(reason) => return invalid(states, halo_expansions, reason),
         };
-        parent_patches.insert(parent, patch);
-    }
-    let custom_transition = transition
-        .iter()
-        .copied()
-        .filter(|parent| {
-            parent_patches[parent]
-                .neighbours
-                .iter()
-                .any(|neighbour| in_core(&core, *neighbour))
-        })
-        .collect::<BTreeSet<_>>();
-
-    for parent in &custom_transition {
-        let Some(children) = parent.children_2_to_1() else {
-            return invalid(
-                states,
-                halo_expansions,
-                format!("invalid transition parent {parent:?}"),
-            );
-        };
-        for child in children {
-            leaf_set.leaves.remove(&child);
-        }
-    }
-
-    let mut variants = Vec::<Vec<Vec<[usize; 3]>>>::new();
-    for parent in &custom_transition {
-        let patch = &parent_patches[parent];
-        let polygon = transition_polygon(patch, &core);
-        if !(3..=5).contains(&polygon.len()) {
-            return invalid(
-                states,
-                halo_expansions,
-                format!(
-                    "transition parent {:?} produced {} boundary vertices",
-                    parent,
-                    polygon.len()
-                ),
-            );
-        }
-        let variants_for_parent = ranked_triangulations(source, &polygon, &patch.child_triangles);
-        if variants_for_parent.is_empty() {
-            return TransitionTopologyOutcome::ProvenInfeasible {
-                states_examined: states,
-                halo_expansions,
-                reason: format!("transition parent {parent:?} has no positive topology candidate"),
+        let forecast =
+            match base_degree_forecast(source, &core, &custom_transition, &parent_patches) {
+                Ok(forecast) => forecast,
+                Err(reason) => return invalid(states, halo_expansions, reason),
             };
-        }
-        variants.push(variants_for_parent);
-    }
-    let plan = match focus
-        .map(|focus| {
-            focus_variants(
-                source,
-                &custom_transition,
-                &parent_patches,
-                &mut variants,
-                focus,
-            )
-        })
-        .transpose()
-    {
-        Ok(plan) => plan,
-        Err(reason) => return invalid(states, halo_expansions, reason),
+        (custom_transition, variants, plan, forecast)
     };
 
     let boundary = match boundary(patches, &core, &transition) {
         Ok(boundary) => boundary,
-        Err(reason) => return invalid(states, halo_expansions, reason),
-    };
-    let forecast = match base_degree_forecast(source, &core, &custom_transition, &parent_patches) {
-        Ok(forecast) => forecast,
         Err(reason) => return invalid(states, halo_expansions, reason),
     };
     let mut closed = None;
@@ -3295,36 +3335,38 @@ fn base_degree_forecast(
     source: &MotherGrid,
     core: &BTreeSet<TriangleAddress>,
     custom_transition: &BTreeSet<TriangleAddress>,
-    patches: &BTreeMap<TriangleAddress, ParentPatch>,
+    patches: &AddressMap<ParentPatch>,
 ) -> Result<BTreeMap<usize, isize>, String> {
-    let mut forecast = BTreeMap::new();
+    let mut deltas = vec![i16::MIN; source.mesh.vertices().len()];
+    let mut apply_tris = |tris: &[[usize; 3]], delta: i16| -> Result<(), String> {
+        for &vertex in tris.iter().flat_map(|triangle| triangle.iter()) {
+            let slot = deltas
+                .get_mut(vertex)
+                .ok_or_else(|| format!("source vertex {vertex} has no hierarchy address"))?;
+            if *slot == i16::MIN {
+                *slot = delta;
+            } else {
+                *slot += delta;
+            }
+        }
+        Ok(())
+    };
     for parent in core {
         let patch = &patches[parent];
-        adjust_source_triangles(source, &mut forecast, &patch.child_triangles, -1)?;
-        adjust_source_triangles(source, &mut forecast, &[patch.corners], 1)?;
+        apply_tris(&patch.child_triangles, -1)?;
+        apply_tris(&[patch.corners], 1)?;
     }
     for parent in custom_transition {
-        adjust_source_triangles(source, &mut forecast, &patches[parent].child_triangles, -1)?;
+        apply_tris(&patches[parent].child_triangles, -1)?;
+    }
+    let mut forecast = BTreeMap::new();
+    for (vertex, delta) in deltas.into_iter().enumerate() {
+        if delta != i16::MIN {
+            let base = source_degree(source, vertex)?;
+            forecast.insert(vertex, base + delta as isize);
+        }
     }
     Ok(forecast)
-}
-
-fn adjust_source_triangles(
-    source: &MotherGrid,
-    forecast: &mut BTreeMap<usize, isize>,
-    triangles: &[[usize; 3]],
-    delta: isize,
-) -> Result<(), String> {
-    for vertex in triangles
-        .iter()
-        .flat_map(|triangle| triangle.iter().copied())
-    {
-        let degree = forecast
-            .entry(vertex)
-            .or_insert(source_degree(source, vertex)?);
-        *degree += delta;
-    }
-    Ok(())
 }
 
 fn source_degree(source: &MotherGrid, vertex: usize) -> Result<isize, String> {
@@ -3389,8 +3431,17 @@ fn coarse_boundary_edges(
     core: &BTreeSet<TriangleAddress>,
     transition: &BTreeSet<TriangleAddress>,
 ) -> Result<Vec<(usize, usize)>, String> {
+    let mut adjacent_core = BTreeSet::new();
+    for &t_parent in transition {
+        let patch = patches.get(t_parent)?;
+        for neighbour in patch.neighbours {
+            if core.contains(&neighbour) {
+                adjacent_core.insert(neighbour);
+            }
+        }
+    }
     let mut edges = Vec::new();
-    for &parent in core {
+    for parent in adjacent_core {
         let patch = patches.get(parent)?;
         for side in 0..3 {
             if transition.contains(&patch.neighbours[side]) {

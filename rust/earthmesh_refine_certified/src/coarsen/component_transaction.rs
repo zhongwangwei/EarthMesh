@@ -34,6 +34,7 @@ use crate::{
 };
 use earthmesh_mesh::{CartesianPoint, MeshState};
 use earthmesh_quality::QualityThresholds;
+use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::Instant,
@@ -2654,7 +2655,7 @@ fn validate_level_mapping(
         return Err("level source-slot map does not match level grid vertices".into());
     }
     let expected_parent_n = level_grid.subdivision / 2;
-    for parent in &component.parents {
+    let check_parent = |&parent: &TriangleAddress| -> Result<(), String> {
         if parent.n != expected_parent_n {
             return Err(format!(
                 "component parent {parent:?} is not at level-grid parent subdivision {expected_parent_n}"
@@ -2673,6 +2674,14 @@ fn validate_level_mapping(
                     ));
                 }
             }
+        }
+        Ok(())
+    };
+    if component.parents.len() >= 4096 {
+        component.parents.par_iter().try_for_each(check_parent)?;
+    } else {
+        for parent in &component.parents {
+            check_parent(parent)?;
         }
     }
     Ok(())
@@ -2695,16 +2704,27 @@ fn remap_transition_trial(
         &mut trial.candidate.source_active_vertices,
         level_source_slots,
     )?;
-    let mut degree_forecast = BTreeMap::new();
-    for (level_site, degree) in std::mem::take(&mut trial.candidate.source_degree_forecast) {
-        let source_site = mapped_source_site(level_source_slots, level_site)?;
-        if degree_forecast.insert(source_site, degree).is_some() {
-            return Err(format!(
-                "multiple level sites map to transition source site {source_site}"
-            ));
+    let is_identity = level_source_slots
+        .iter()
+        .enumerate()
+        .all(|(idx, slot)| slot.is_none_or(|s| s == idx));
+    if is_identity {
+        for &level_site in trial.candidate.source_degree_forecast.keys() {
+            let source_site = mapped_source_site(level_source_slots, level_site)?;
+            debug_assert_eq!(source_site, level_site);
         }
+    } else {
+        let mut degree_forecast = BTreeMap::new();
+        for (level_site, degree) in std::mem::take(&mut trial.candidate.source_degree_forecast) {
+            let source_site = mapped_source_site(level_source_slots, level_site)?;
+            if degree_forecast.insert(source_site, degree).is_some() {
+                return Err(format!(
+                    "multiple level sites map to transition source site {source_site}"
+                ));
+            }
+        }
+        trial.candidate.source_degree_forecast = degree_forecast;
     }
-    trial.candidate.source_degree_forecast = degree_forecast;
     for cycle in trial
         .boundary
         .fine_outer_cycles
@@ -2755,12 +2775,23 @@ fn core_promotion_depths(
     region: bool,
     max_depth: usize,
 ) -> Result<BTreeMap<TriangleAddress, usize>, String> {
-    let mut parents = crate::mother_grid::AddressSet::with_capacity_and_hasher(
-        component.parents.len(),
-        Default::default(),
-    );
-    parents.extend(component.parents.iter().copied());
-    let bounded = parents.len() > 65_536;
+    let bounded = component.parents.len() > 65_536;
+    let strictly_sorted = bounded && component.parents.windows(2).all(|w| w[0] < w[1]);
+    let parent_set = (!strictly_sorted).then(|| {
+        let mut set = crate::mother_grid::AddressSet::with_capacity_and_hasher(
+            component.parents.len(),
+            Default::default(),
+        );
+        set.extend(component.parents.iter().copied());
+        set
+    });
+    let is_component_parent = |address: &TriangleAddress| -> bool {
+        if let Some(ref set) = parent_set {
+            set.contains(address)
+        } else {
+            component.parents.binary_search(address).is_ok()
+        }
+    };
     let mut depths = BTreeMap::new();
     let mut queue = VecDeque::new();
     for parent in component.transition_parents.iter().copied() {
@@ -2775,7 +2806,7 @@ fn core_promotion_depths(
             continue;
         }
         for neighbour in hierarchy_parent_neighbours(source, parent)? {
-            if parents.contains(&neighbour) && !depths.contains_key(&neighbour) {
+            if is_component_parent(&neighbour) && !depths.contains_key(&neighbour) {
                 depths.insert(neighbour, next_depth);
                 if !bounded || next_depth < max_depth {
                     queue.push_back(neighbour);
@@ -2786,7 +2817,7 @@ fn core_promotion_depths(
     if !bounded
         && !region
         && !component.transition_parents.is_empty()
-        && depths.len() != parents.len()
+        && depths.len() != component.parents.len()
     {
         return Err("component promotion depths are disconnected".into());
     }
@@ -3103,12 +3134,33 @@ fn validate_preflight(
     {
         return Err("source level field active sites do not match source mesh".into());
     }
-    let parents = component.parents.iter().copied().collect::<BTreeSet<_>>();
-    if parents.len() != component.parents.len() {
-        return Err("component contains duplicate parents".into());
+    let strictly_sorted = component.parents.windows(2).all(|w| w[0] < w[1]);
+    if !strictly_sorted {
+        let mut parents = crate::mother_grid::AddressSet::with_capacity_and_hasher(
+            component.parents.len(),
+            Default::default(),
+        );
+        parents.extend(component.parents.iter().copied());
+        if parents.len() != component.parents.len() {
+            return Err("component contains duplicate parents".into());
+        }
     }
-    if !parents.is_disjoint(&state.claimed_parents) {
-        return Err("component overlaps an already claimed parent".into());
+    if !state.claimed_parents.is_empty() {
+        let overlaps = if strictly_sorted && state.claimed_parents.len() <= component.parents.len()
+        {
+            state
+                .claimed_parents
+                .iter()
+                .any(|p| component.parents.binary_search(p).is_ok())
+        } else {
+            component
+                .parents
+                .iter()
+                .any(|p| state.claimed_parents.contains(p))
+        };
+        if overlaps {
+            return Err("component overlaps an already claimed parent".into());
+        }
     }
     Ok(())
 }
@@ -3119,8 +3171,8 @@ fn validate_physical_eligibility(
     component: &HierarchyComponent,
     coarse_level: usize,
 ) -> Result<(), String> {
-    for parent in &component.parents {
-        visit_source_descendant_faces(source, *parent, &mut |face| {
+    let check_parent = |&parent: &TriangleAddress| -> Result<(), String> {
+        visit_source_descendant_faces(source, parent, &mut |face| {
             for site in source.mesh.triangles()[face] {
                 let required = source_level_at_site(source_levels, site)
                     .ok_or_else(|| format!("source site {site} has no physical requirement"))?;
@@ -3131,7 +3183,14 @@ fn validate_physical_eligibility(
                 }
             }
             Ok(())
-        })?;
+        })
+    };
+    if component.parents.len() >= 4096 {
+        component.parents.par_iter().try_for_each(check_parent)?;
+    } else {
+        for parent in &component.parents {
+            check_parent(parent)?;
+        }
     }
     Ok(())
 }
