@@ -854,7 +854,12 @@ pub(super) fn solve_component_transaction_at_level(
     let mut topology_state_offset = 0usize;
     let mut halo_expansion_offset = 0usize;
     let mut search_component = component.clone();
-    let promotion_depths = match core_promotion_depths(level_grid, component, scope.is_some()) {
+    let promotion_depths = match core_promotion_depths(
+        level_grid,
+        component,
+        scope.is_some(),
+        limits.halo_expansions,
+    ) {
         Ok(depths) => depths,
         Err(reason) => return fail!(InvalidInput, ComponentTransactionStage::Preflight, reason),
     };
@@ -2748,24 +2753,41 @@ fn core_promotion_depths(
     source: &MotherGrid,
     component: &HierarchyComponent,
     region: bool,
+    max_depth: usize,
 ) -> Result<BTreeMap<TriangleAddress, usize>, String> {
-    let parents = component.parents.iter().copied().collect::<BTreeSet<_>>();
+    let mut parents = crate::mother_grid::AddressSet::with_capacity_and_hasher(
+        component.parents.len(),
+        Default::default(),
+    );
+    parents.extend(component.parents.iter().copied());
+    let bounded = parents.len() > 65_536;
     let mut depths = BTreeMap::new();
     let mut queue = VecDeque::new();
     for parent in component.transition_parents.iter().copied() {
         depths.insert(parent, 0);
-        queue.push_back(parent);
+        if !bounded || max_depth > 0 {
+            queue.push_back(parent);
+        }
     }
     while let Some(parent) = queue.pop_front() {
         let next_depth = depths[&parent] + 1;
+        if bounded && next_depth > max_depth {
+            continue;
+        }
         for neighbour in hierarchy_parent_neighbours(source, parent)? {
             if parents.contains(&neighbour) && !depths.contains_key(&neighbour) {
                 depths.insert(neighbour, next_depth);
-                queue.push_back(neighbour);
+                if !bounded || next_depth < max_depth {
+                    queue.push_back(neighbour);
+                }
             }
         }
     }
-    if !region && !component.transition_parents.is_empty() && depths.len() != parents.len() {
+    if !bounded
+        && !region
+        && !component.transition_parents.is_empty()
+        && depths.len() != parents.len()
+    {
         return Err("component promotion depths are disconnected".into());
     }
     Ok(depths)

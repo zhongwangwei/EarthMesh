@@ -37,6 +37,9 @@ pub enum TriangleOrientation {
 pub(crate) type AddressMap<V> =
     std::collections::HashMap<TriangleAddress, V, std::hash::BuildHasherDefault<AddressHasher>>;
 
+pub(crate) type AddressSet =
+    std::collections::HashSet<TriangleAddress, std::hash::BuildHasherDefault<AddressHasher>>;
+
 /// The multiply-rotate (Fx) hash: a lattice address is a few small integers,
 /// and needs no defence against chosen keys.
 #[derive(Debug, Default, Clone, Copy)]

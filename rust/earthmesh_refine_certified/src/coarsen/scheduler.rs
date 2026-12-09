@@ -378,8 +378,18 @@ pub fn run_elastic_component_epochs(
     required_levels: &[usize],
     config: &ElasticCmrcConfig,
 ) -> ElasticCmrcOutcome {
+    run_elastic_component_epochs_ref(&grid, source_mesh, source_levels, required_levels, config)
+}
+
+pub fn run_elastic_component_epochs_ref(
+    grid: &MotherGrid,
+    source_mesh: &MeshState,
+    source_levels: &SourceLevelField,
+    required_levels: &[usize],
+    config: &ElasticCmrcConfig,
+) -> ElasticCmrcOutcome {
     run_elastic_component_epochs_impl(
-        &grid,
+        grid,
         source_mesh,
         source_levels,
         required_levels,

@@ -1746,61 +1746,63 @@ fn build_mixed_certified_construction_impl<R>(
         "initial_geometry_certificate",
         &mut phase_started,
     );
-    let initial_mesh = fine.mesh.clone();
-    let initial_vertices = initial_mesh.vertex_count();
-    let initial_faces = initial_mesh.triangle_count();
-    let initial_levels = crate::TargetLevelField::from_active_voronoi_cells(
-        &initial_mesh,
-        vec![chosen_level; initial_mesh.active_vertex_slots().count()],
-    )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let projected = crate::certify_final_cell_requirements_from_raster(
-        raster_requirements,
-        &initial_mesh,
-        &initial_levels,
-        1,
-    )
-    .map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("CMRC initial raster projection failed: {error}"),
+    let initial_vertices = fine.mesh.vertex_count();
+    let initial_faces = fine.mesh.triangle_count();
+    let (projected, source_levels, graded_by_site) = {
+        let initial_levels = crate::TargetLevelField::from_active_voronoi_cells(
+            &fine.mesh,
+            vec![chosen_level; fine.mesh.active_vertex_slots().count()],
         )
-    })?;
-    log_cmrc_phase(
-        timing_enabled,
-        "initial_requirement_projection",
-        &mut phase_started,
-    );
-    let source_levels = crate::SourceLevelField::from_active_voronoi_cells(
-        &initial_mesh,
-        projected.required_levels().to_vec(),
-    )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let active_sites = initial_mesh.active_vertex_slots().collect::<Vec<_>>();
-    let mut cell_by_site = vec![usize::MAX; initial_mesh.vertices().len()];
-    for (cell, &site) in active_sites.iter().enumerate() {
-        cell_by_site[site] = cell;
-    }
-    let mut adjacency = vec![Vec::new(); active_sites.len()];
-    for (left, right) in crate::requirement::target_site_edges(&initial_mesh) {
-        let left = cell_by_site[left];
-        let right = cell_by_site[right];
-        adjacency[left].push(right);
-        adjacency[right].push(left);
-    }
-    let graded = crate::requirement::graded_envelope(
-        &adjacency,
-        projected.required_levels(),
-        options.gradation_rings_per_level,
-    );
-    let mut graded_by_site = vec![usize::MAX; initial_mesh.vertices().len()];
-    for (&site, level) in active_sites.iter().zip(graded) {
-        graded_by_site[site] = level;
-    }
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let projected = crate::certify_final_cell_requirements_from_raster(
+            raster_requirements,
+            &fine.mesh,
+            &initial_levels,
+            1,
+        )
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CMRC initial raster projection failed: {error}"),
+            )
+        })?;
+        log_cmrc_phase(
+            timing_enabled,
+            "initial_requirement_projection",
+            &mut phase_started,
+        );
+        let source_levels = crate::SourceLevelField::from_active_voronoi_cells(
+            &fine.mesh,
+            projected.required_levels().to_vec(),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let active_sites = fine.mesh.active_vertex_slots().collect::<Vec<_>>();
+        let mut cell_by_site = vec![usize::MAX; fine.mesh.vertices().len()];
+        for (cell, &site) in active_sites.iter().enumerate() {
+            cell_by_site[site] = cell;
+        }
+        let mut adjacency = vec![Vec::new(); active_sites.len()];
+        for (left, right) in crate::requirement::target_site_edges(&fine.mesh) {
+            let left = cell_by_site[left];
+            let right = cell_by_site[right];
+            adjacency[left].push(right);
+            adjacency[right].push(left);
+        }
+        let graded = crate::requirement::graded_envelope(
+            &adjacency,
+            projected.required_levels(),
+            options.gradation_rings_per_level,
+        );
+        let mut graded_by_site = vec![usize::MAX; fine.mesh.vertices().len()];
+        for (&site, level) in active_sites.iter().zip(graded) {
+            graded_by_site[site] = level;
+        }
+        (projected, source_levels, graded_by_site)
+    };
     log_cmrc_phase(timing_enabled, "graded_envelope", &mut phase_started);
-    let epoch = crate::coarsen::run_elastic_component_epochs(
-        fine,
-        &initial_mesh,
+    let epoch = crate::coarsen::run_elastic_component_epochs_ref(
+        &fine,
+        &fine.mesh,
         &source_levels,
         &graded_by_site,
         &crate::coarsen::ElasticCmrcConfig {
@@ -1866,7 +1868,7 @@ fn build_mixed_certified_construction_impl<R>(
         None => (
             finalize_mixed_construction(
                 mesh,
-                &initial_mesh,
+                &fine.mesh,
                 Some(projected),
                 handed_on_remap,
                 &delivered_levels,
@@ -1903,7 +1905,7 @@ fn build_mixed_certified_construction_impl<R>(
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     let control = finish_mixed_control_from_geometry(
                         control_geometry,
-                        &initial_mesh,
+                        &fine.mesh,
                         Some(projected),
                         handed_on_remap,
                         &delivered_levels,
@@ -1924,7 +1926,7 @@ fn build_mixed_certified_construction_impl<R>(
                     if candidate == *control_geometry.primal() {
                         let control = finish_mixed_control_from_geometry(
                             control_geometry,
-                            &initial_mesh,
+                            &fine.mesh,
                             Some(projected),
                             handed_on_remap,
                             &delivered_levels,
@@ -1942,11 +1944,11 @@ fn build_mixed_certified_construction_impl<R>(
                         };
                         let incremental_remap = handed_on_remap
                             .as_ref()
-                            .filter(|remap| remap.joins(&initial_mesh, control_geometry.primal()))
+                            .filter(|remap| remap.joins(&fine.mesh, control_geometry.primal()))
                             .zip(changed_cells.as_deref());
                         match finalize_mixed_construction(
                             candidate,
-                            &initial_mesh,
+                            &fine.mesh,
                             None,
                             None,
                             &delivered_levels,
@@ -1963,7 +1965,7 @@ fn build_mixed_certified_construction_impl<R>(
                             Err(error) => {
                                 let control = finish_mixed_control_from_geometry(
                                     control_geometry,
-                                    &initial_mesh,
+                                    &fine.mesh,
                                     Some(projected),
                                     handed_on_remap,
                                     &delivered_levels,

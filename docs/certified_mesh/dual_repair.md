@@ -103,3 +103,17 @@ Runs `codex-e2764b988cd44b3b93e547588db73712` (parity suite) and `codex-a9c5b177
   - **PASS** (`aspect 4.9250->3.4269` clearing `108->0` warnings, `cv 0.5401->0.3493` clearing `1171->0` warnings, `adj=1.9080`, `tw=0`, `dev=30.28°`, `primal=[38.201°, 81.799°]`, zero certification/Delaunay/Voronoi residuals).
   - Dual repair `34.26 s` (`movable=13,086`, `accepted=16,714`, `phase4=3`), `certified_construction` `340.14 s`, wall `402.69 s`, peak RSS `26,443,200 KB` (`25.22 GiB`).
   - Exported MPAS `mesh.nc4` has `dcEdge_le0 = 0`, `dvEdge_le0 = 0`, `areaCell_le0 = 0`, and `(dv/dc)_min = 0.197242`.
+
+## 6. Scale-Up Optimizations & ~3.6M-Cell `NXP=512` Validation (`v17` on `7920l`)
+
+To scale cleanly past `NXP=256` without excessive peak RSS or `RefCell` / depth-map bottlenecks in `elastic_component_epochs` and `transition_topology`:
+- `build_mixed_from_raster` (`construction/mod.rs`) passes `&fine.mesh` to `run_elastic_component_epochs_ref` (`coarsen/scheduler.rs`) instead of cloning the full initial `fine.mesh` up front, scoping temporary planning arrays before epochs execute.
+- `core_promotion_depths` (`coarsen/component_transaction.rs`) bounds promotion depth propagation to `limits.halo_expansions` when `parents.len() > 65_536` and uses `AddressSet` (`HashSet<TriangleAddress, BuildHasherDefault<AddressHasher>>` in `mother_grid/mod.rs`).
+- `preflight` (`coarsen/transition_topology.rs`) uses `AddressSet` lookups and Rayon parallel prefill (`parents.len() >= 4096`) with a single `patches.known` borrow instead of millions of repeated `RefCell` borrows.
+
+Run `codex-95c1b112c5b54e758a97fac3835bd334` (`7920l`, `--max-tris 100000000`, 16 CPUs) validated:
+- **`a3_n256_5ring` bit-exact parity + speedup/RSS savings vs `v16`**: `quality_summary.json` (except `mesh_name`), `angle_metrics.json`, and `mpas_metrics.json` matched `v16` bit-for-bit, while wall time dropped `402.69 s -> 374.01 s` (`-7.1%`), `certified_construction` dropped `340.14 s -> 311.06 s` (`-8.5%`), and peak RSS dropped `26,443,200 KB (25.22 GiB) -> 23,394,852 KB (22.31 GiB)` (`-11.5%`).
+- **`a3_n512_5ring` (`NXP=512`, `initial_mother_subdivision=2048`, 83,886,080 finest mother triangles -> 3,564,902 cells / 10,694,700 MPAS edges / 7,129,800 primal triangles)**:
+  - **PASS** (`aspect 5.1264->3.4393` clearing `219->0` warnings, `cv 0.5009->0.3491` clearing `2,644->0` warnings, `adj=1.9731`, `tw=0`, `dev=29.30°`, `hex=[98.201°, 141.799°]`, `primal=[38.201°, 81.799°]`, Euler `2`, charge `12`, zero `balance_residuals`/`physical_residuals`/`remap_closure_errors`/Delaunay/Voronoi errors).
+  - Dual repair `82.71 s` (`movable=27,186`, `accepted=38,353`, `phase4=8`), `elastic_component_epochs` `976.22 s`, `certified_construction` `1,229.63 s`, wall `1,506.77 s` (`~25.1 min`), peak RSS `92,083,736 KB` (`87.82 GiB`).
+  - Exported MPAS `mesh.nc4` has `dcEdge_le0 = 0`, `dvEdge_le0 = 0`, `areaCell_le0 = 0`, and `(dv/dc)_min = 0.199686`.

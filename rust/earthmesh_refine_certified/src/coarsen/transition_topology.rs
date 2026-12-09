@@ -6,11 +6,12 @@
 
 use super::{HierarchyComponent, HierarchyLeafMesh, HierarchyLeafSet};
 use crate::certificate::spherical_triangle_angles;
-use crate::mother_grid::{MotherGrid, TriangleAddress, VertexAddress};
+use crate::mother_grid::{AddressSet, MotherGrid, TriangleAddress, VertexAddress};
 use earthmesh_mesh::{
     orientation_on_sphere, CartesianPoint, MeshState, RetirementPostconditionOutcome,
     RetirementSearchOutcome, Sign,
 };
+use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -877,7 +878,9 @@ fn preflight(
         return Err("transition topology requires an even source subdivision >= 2".into());
     }
     let expected_n = source.subdivision / 2;
-    let parents = set(component.parents.iter().copied());
+    let mut parents =
+        AddressSet::with_capacity_and_hasher(component.parents.len(), Default::default());
+    parents.extend(component.parents.iter().copied());
     if parents.is_empty() {
         return Err("transition component has no parents".into());
     }
@@ -890,36 +893,59 @@ fn preflight(
     if !core.is_disjoint(transition) {
         return Err("component core and transition parents overlap".into());
     }
-    let union = core.union(transition).copied().collect::<BTreeSet<_>>();
-    if union != parents {
+    if core.len() + transition.len() != parents.len()
+        || !core.iter().all(|p| parents.contains(p))
+        || !transition.iter().all(|p| parents.contains(p))
+    {
         return Err("component parents must equal core union transition parents".into());
     }
-    for &parent in &parents {
+    for &parent in &component.parents {
         if parent.n != expected_n {
             return Err(format!(
                 "component parent {:?} is not at expected coarse subdivision {expected_n}",
                 parent
             ));
         }
-        patches.get(parent)?;
+    }
+    if component.parents.len() >= 4096 {
+        let built: Vec<(TriangleAddress, ParentPatch)> = component
+            .parents
+            .par_iter()
+            .map(|&parent| parent_patch(source, parent).map(|patch| (parent, patch)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut known = patches.known.borrow_mut();
+        known.reserve(built.len());
+        for (parent, patch) in built {
+            known.insert(parent, patch);
+        }
+    } else {
+        for &parent in &component.parents {
+            patches.get(parent)?;
+        }
     }
     // Parents of a built region that touch the settled region are joined
     // through it: the planner put them in one component through it.
-    let settled_neighbours = parents
+    let known = patches.known.borrow();
+    let settled_neighbours = component
+        .parents
         .iter()
         .copied()
-        .filter(|&parent| {
-            patches
+        .filter(|parent| {
+            known
                 .get(parent)
-                .is_ok_and(|patch| patch.neighbours.iter().any(|p| p.is_outside()))
+                .is_some_and(|patch| patch.neighbours.iter().any(|p| p.is_outside()))
         })
         .collect::<Vec<_>>();
-    let seed = *parents.first().expect("non-empty component");
-    let mut seen = BTreeSet::from([seed]);
+    let seed = component.parents[0];
+    let mut seen = AddressSet::with_capacity_and_hasher(parents.len(), Default::default());
+    seen.insert(seed);
     let mut stack = vec![seed];
     let mut through_settled = false;
     while let Some(parent) = stack.pop() {
-        for neighbour in patches.get(parent)?.neighbours {
+        let patch = known
+            .get(&parent)
+            .ok_or_else(|| format!("missing patch for parent {parent:?}"))?;
+        for neighbour in patch.neighbours {
             if neighbour.is_outside() && !through_settled {
                 through_settled = true;
                 for &joined in &settled_neighbours {
@@ -933,7 +959,7 @@ fn preflight(
             }
         }
     }
-    if seen != parents {
+    if seen.len() != parents.len() {
         return Err("transition component parents are disconnected".into());
     }
     Ok(())
