@@ -1,4 +1,5 @@
 use earthmesh_core::deg_to_rad;
+use rayon::prelude::*;
 
 use crate::coordinates::{cross, dot, magnitude, vector_between};
 use crate::{arc_length_unit_sphere, CartesianPoint};
@@ -59,48 +60,58 @@ pub fn edge_distance_angle_one_based(
     let mut angle_edge = vec![0.0; vertices_on_edge.len()];
     let pi = std::f64::consts::PI;
 
-    for edge_id in 2..vertices_on_edge.len() {
-        let vertex_ids = vertices_on_edge[edge_id];
-        let cell_ids = cells_on_edge[edge_id];
-        let vertex1 = *vertices.get(vertex_ids[0])?;
-        let vertex2 = *vertices.get(vertex_ids[1])?;
-        let cell1 = *cells.get(cell_ids[0])?;
-        let cell2 = *cells.get(cell_ids[1])?;
+    if vertices_on_edge.len() > 2 {
+        dc_edge[2..]
+            .par_iter_mut()
+            .zip(&mut dv_edge[2..])
+            .zip(&mut angle_edge[2..])
+            .enumerate()
+            .try_for_each(|(idx, ((dc_slot, dv_slot), angle_slot))| -> Option<()> {
+                let edge_id = idx + 2;
+                let vertex_ids = vertices_on_edge[edge_id];
+                let cell_ids = cells_on_edge[edge_id];
+                let vertex1 = *vertices.get(vertex_ids[0])?;
+                let vertex2 = *vertices.get(vertex_ids[1])?;
+                let cell1 = *cells.get(cell_ids[0])?;
+                let cell2 = *cells.get(cell_ids[1])?;
 
-        dv_edge[edge_id] = arc_length_unit_sphere(vertex1, vertex2);
-        dc_edge[edge_id] = arc_length_unit_sphere(cell1, cell2);
-        if dv_edge[edge_id] == 0.0 {
-            return None;
-        }
+                let dv = arc_length_unit_sphere(vertex1, vertex2);
+                *dv_slot = dv;
+                *dc_slot = arc_length_unit_sphere(cell1, cell2);
+                if dv == 0.0 {
+                    return None;
+                }
 
-        let mut angle = (deg_to_rad(*lat_vertex_degrees.get(vertex_ids[1])?)
-            - deg_to_rad(*lat_vertex_degrees.get(vertex_ids[0])?))
-            / dv_edge[edge_id];
-        angle = angle.clamp(-1.0, 1.0).acos();
+                let mut angle = (deg_to_rad(*lat_vertex_degrees.get(vertex_ids[1])?)
+                    - deg_to_rad(*lat_vertex_degrees.get(vertex_ids[0])?))
+                    / dv;
+                angle = angle.clamp(-1.0, 1.0).acos();
 
-        let edge_point = *edge_points.get(edge_id)?;
-        let lon_north = deg_to_rad(lon_edge_degrees[edge_id]);
-        let lat_north = deg_to_rad(lat_edge_degrees[edge_id] + 0.05);
-        let north_point = CartesianPoint::new(
-            lat_north.cos() * lon_north.cos(),
-            lat_north.cos() * lon_north.sin(),
-            lat_north.sin(),
-        );
-        let mut sign = plane_angle_signed(edge_point, north_point, vertex2, edge_point)?;
-        if sign.abs() > 1.0e-14 {
-            sign /= sign.abs();
-        } else {
-            sign = 1.0;
-        }
+                let edge_point = *edge_points.get(edge_id)?;
+                let lon_north = deg_to_rad(lon_edge_degrees[edge_id]);
+                let lat_north = deg_to_rad(lat_edge_degrees[edge_id] + 0.05);
+                let north_point = CartesianPoint::new(
+                    lat_north.cos() * lon_north.cos(),
+                    lat_north.cos() * lon_north.sin(),
+                    lat_north.sin(),
+                );
+                let mut sign = plane_angle_signed(edge_point, north_point, vertex2, edge_point)?;
+                if sign.abs() > 1.0e-14 {
+                    sign /= sign.abs();
+                } else {
+                    sign = 1.0;
+                }
 
-        angle *= sign;
-        if angle > pi {
-            angle -= 2.0 * pi;
-        }
-        if angle < -pi {
-            angle += 2.0 * pi;
-        }
-        angle_edge[edge_id] = angle;
+                angle *= sign;
+                if angle > pi {
+                    angle -= 2.0 * pi;
+                }
+                if angle < -pi {
+                    angle += 2.0 * pi;
+                }
+                *angle_slot = angle;
+                Some(())
+            })?;
     }
 
     Some(EdgeDistanceAngleOutput {

@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 
 /// Single-vertex output from `orderVertexArrays`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,17 +93,25 @@ pub fn order_vertex_arrays_one_based(
     let mut ordered_edges = edges_on_vertex.to_vec();
     let mut ordered_cells = vec![[0usize; 3]; vertex_points.len()];
 
-    for vertex_id in 2..vertex_points.len() {
-        let ordered = order_vertex_arrays_for_vertex(
-            vertex_id,
-            vertex_points[vertex_id],
-            ordered_edges[vertex_id],
-            edge_points,
-            vertices_on_edge,
-            cells_on_edge,
-        )?;
-        ordered_edges[vertex_id] = ordered.edges_on_vertex;
-        ordered_cells[vertex_id] = ordered.cells_on_vertex;
+    if vertex_points.len() > 2 {
+        ordered_edges[2..]
+            .par_iter_mut()
+            .zip(&mut ordered_cells[2..])
+            .enumerate()
+            .try_for_each(|(idx, (edges_slot, cells_slot))| -> Option<()> {
+                let vertex_id = idx + 2;
+                let ordered = order_vertex_arrays_for_vertex(
+                    vertex_id,
+                    vertex_points[vertex_id],
+                    *edges_slot,
+                    edge_points,
+                    vertices_on_edge,
+                    cells_on_edge,
+                )?;
+                *edges_slot = ordered.edges_on_vertex;
+                *cells_slot = ordered.cells_on_vertex;
+                Some(())
+            })?;
     }
 
     Some(OrderedVertexArraysOutput {

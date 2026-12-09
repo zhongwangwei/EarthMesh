@@ -36,6 +36,8 @@ pub fn cells_on_edge_from_neighbor_cells(a: [usize; 3], b: [usize; 3]) -> Option
     Some(cells)
 }
 
+use rayon::prelude::*;
+
 /// Port of `MOD_grid_preprocess:set_ngrmm`.
 ///
 /// Builds triangle-neighbor slots from triangle-to-cell membership
@@ -52,44 +54,52 @@ pub fn triangle_neighbors_from_cell_membership_one_based(
     }
 
     let mut triangle_neighbors = vec![[0usize; 3]; cells_on_triangle.len()];
-    for triangle_id in 2..cells_on_triangle.len() {
-        let mut neighbor_count = 0usize;
-        for &cell_id in &cells_on_triangle[triangle_id] {
-            if cell_id == 0 {
-                continue;
-            }
-            let count = *triangle_counts_on_cell.get(cell_id)?;
-            let cell_triangles = triangles_on_cell.get(cell_id)?;
-            if count > cell_triangles.len() {
-                return None;
-            }
-            if neighbor_count == 3 {
-                break;
-            }
-            for &candidate_triangle_id in cell_triangles.iter().take(count) {
-                // Stop as soon as all three neighbor slots are filled; checked
-                // here (not only in the outer loop) so a spurious later match
-                // on malformed input cannot overwrite an already-filled slot.
-                if neighbor_count == 3 {
-                    break;
+    if cells_on_triangle.len() > 2 {
+        triangle_neighbors[2..]
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(idx, neighbors)| -> Option<()> {
+                let triangle_id = idx + 2;
+                let mut neighbor_count = 0usize;
+                for &cell_id in &cells_on_triangle[triangle_id] {
+                    if cell_id == 0 {
+                        continue;
+                    }
+                    let count = *triangle_counts_on_cell.get(cell_id)?;
+                    let cell_triangles = triangles_on_cell.get(cell_id)?;
+                    if count > cell_triangles.len() {
+                        return None;
+                    }
+                    if neighbor_count == 3 {
+                        break;
+                    }
+                    for &candidate_triangle_id in cell_triangles.iter().take(count) {
+                        // Stop as soon as all three neighbor slots are filled; checked
+                        // here (not only in the outer loop) so a spurious later match
+                        // on malformed input cannot overwrite an already-filled slot.
+                        if neighbor_count == 3 {
+                            break;
+                        }
+                        if candidate_triangle_id == 0 || candidate_triangle_id == triangle_id {
+                            continue;
+                        }
+                        let candidate_cells = *cells_on_triangle.get(candidate_triangle_id)?;
+                        let Some(opposite_slot) =
+                            is_ngrmm(cells_on_triangle[triangle_id], candidate_cells)
+                        else {
+                            continue;
+                        };
+                        // Count distinct slot fills, not raw writes: on a valid mesh
+                        // each neighbor is rediscovered via its second shared cell, and
+                        // counting rewrites made the "== 3" early exit unreachable.
+                        if neighbors[opposite_slot - 1] == 0 {
+                            neighbor_count += 1;
+                        }
+                        neighbors[opposite_slot - 1] = candidate_triangle_id;
+                    }
                 }
-                if candidate_triangle_id == 0 || candidate_triangle_id == triangle_id {
-                    continue;
-                }
-                let candidate_cells = *cells_on_triangle.get(candidate_triangle_id)?;
-                let Some(opposite_slot) = is_ngrmm(cells_on_triangle[triangle_id], candidate_cells)
-                else {
-                    continue;
-                };
-                // Count distinct slot fills, not raw writes: on a valid mesh
-                // each neighbor is rediscovered via its second shared cell, and
-                // counting rewrites made the "== 3" early exit unreachable.
-                if triangle_neighbors[triangle_id][opposite_slot - 1] == 0 {
-                    neighbor_count += 1;
-                }
-                triangle_neighbors[triangle_id][opposite_slot - 1] = candidate_triangle_id;
-            }
-        }
+                Some(())
+            })?;
     }
 
     Some(triangle_neighbors)

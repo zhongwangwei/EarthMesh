@@ -1430,12 +1430,12 @@ pub fn compute_with_options(
         }
     }
 
-    let (gates, worst_cells, repair_cells, gate_verdict) =
-        evaluate(input, &geom, &topo, thresholds);
-    let refine_level_groups = refine_groups
+    let refine_level_groups: Vec<RefineLevelQualitySummary> = refine_groups
         .into_iter()
         .map(|(level, acc)| acc.finish(level))
         .collect();
+    let (gates, worst_cells, repair_cells, gate_verdict) =
+        evaluate(input, &geom, &topo, &refine_level_groups, thresholds);
 
     // Run the detailed topology validator and fold its worst severity into the
     // verdict (catastrophic connectivity = Fail; transition degradation = Warn).
@@ -1778,6 +1778,7 @@ fn evaluate(
     input: &QualityMeshInput,
     geom: &GeometryMetrics,
     topo: &TopologyMetrics,
+    refine_level_groups: &[RefineLevelQualitySummary],
     th: &QualityThresholds,
 ) -> (
     Vec<GateResult>,
@@ -1965,17 +1966,36 @@ fn evaluate(
         "max deviation from regular n-gon angle",
     );
 
-    let cv_level = if geom.cell_area.cv > th.area_cv_warn {
-        QualityLevel::Warn
+    let (cv_level, cv_detail) = if refine_level_groups.len() > 1 {
+        let max_within_level_cv = refine_level_groups
+            .iter()
+            .map(|g| g.cell_area.cv)
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max);
+        let level = if max_within_level_cv > th.area_cv_warn {
+            QualityLevel::Warn
+        } else {
+            QualityLevel::Pass
+        };
+        (
+            level,
+            format!(
+                "cross-level area CV (multi-level max within-level CV {max_within_level_cv:.3} vs warn {})",
+                th.area_cv_warn
+            ),
+        )
     } else {
-        QualityLevel::Pass
+        let level = if geom.cell_area.cv > th.area_cv_warn {
+            QualityLevel::Warn
+        } else {
+            QualityLevel::Pass
+        };
+        (
+            level,
+            "cell area coefficient of variation across all refinement levels".to_string(),
+        )
     };
-    push(
-        "cell_area_cv",
-        geom.cell_area.cv,
-        cv_level,
-        "cell area coefficient of variation across all refinement levels",
-    );
+    push("cell_area_cv", geom.cell_area.cv, cv_level, &cv_detail);
     push(
         "cell_area_ratio",
         geom.cell_area_ratio,
@@ -3057,5 +3077,105 @@ mod tests {
             report.gates,
             report.topology_issues
         );
+    }
+
+    #[test]
+    fn multilevel_cell_area_cv_uses_within_level_cv_while_single_level_uses_global_cv() {
+        let quad = |x0: f64, y0: f64, side: f64, vertices: &mut Vec<Point>| {
+            let base = vertices.len();
+            vertices.push(Point::new(x0, y0));
+            vertices.push(Point::new(x0 + side, y0));
+            vertices.push(Point::new(x0 + side, y0 + side));
+            vertices.push(Point::new(x0, y0 + side));
+            vec![base, base + 1, base + 2, base + 3]
+        };
+        let th = QualityThresholds {
+            aspect_ratio_warn: 100.0,
+            aspect_ratio_fail: 100.0,
+            angle_deviation_warn_deg: 180.0,
+            ..QualityThresholds::default()
+        };
+
+        // Multi-level: 2 L0 cells (area=4.0) and 18 L2 cells (area=0.01) =>
+        // global area CV > 2.5 >> 1.5, while within each level areas are
+        // identical (within-level CV == 0.0).
+        let mut mv = Vec::new();
+        let mut mc = Vec::new();
+        for k in 0..2 {
+            mc.push(QualityCell {
+                vertices: quad(k as f64 * 3.0, 0.0, 2.0, &mut mv),
+                neighbors: Vec::new(),
+                refine_level: Some(0),
+            });
+        }
+        for k in 0..18 {
+            mc.push(QualityCell {
+                vertices: quad(20.0 + k as f64 * 0.2, 0.0, 0.1, &mut mv),
+                neighbors: Vec::new(),
+                refine_level: Some(2),
+            });
+        }
+        let multi_report = compute(
+            &QualityMeshInput {
+                vertices: mv.clone(),
+                cells: mc.clone(),
+            },
+            &th,
+        );
+        let multi_gate = multi_report
+            .gates
+            .iter()
+            .find(|g| g.metric == "cell_area_cv")
+            .unwrap();
+        assert!(multi_gate.value > 1.5);
+        assert_eq!(multi_gate.level, QualityLevel::Pass);
+
+        // Multi-level with high within-level CV (> 1.5) still warns.
+        // With n >= 7 cells at L0 (area_cv upper bound is sqrt(n - 1)), one large cell drives L0 CV > 1.5.
+        let mut warn_mv = mv.clone();
+        let mut warn_mc = mc.clone();
+        for i in 0..4 {
+            warn_mc.push(QualityCell {
+                vertices: quad(30.0 + i as f64, 0.0, 0.2, &mut warn_mv),
+                neighbors: Vec::new(),
+                refine_level: Some(0),
+            });
+        }
+        warn_mc.push(QualityCell {
+            vertices: quad(40.0, 0.0, 10.0, &mut warn_mv),
+            neighbors: Vec::new(),
+            refine_level: Some(0),
+        });
+        let multi_warn_report = compute(
+            &QualityMeshInput {
+                vertices: warn_mv,
+                cells: warn_mc,
+            },
+            &th,
+        );
+        let multi_warn_gate = multi_warn_report
+            .gates
+            .iter()
+            .find(|g| g.metric == "cell_area_cv")
+            .unwrap();
+        assert_eq!(multi_warn_gate.level, QualityLevel::Warn);
+
+        // Single-level with same large area spread still warns on global cell_area_cv.
+        for cell in &mut mc {
+            cell.refine_level = Some(0);
+        }
+        let single_report = compute(
+            &QualityMeshInput {
+                vertices: mv,
+                cells: mc,
+            },
+            &th,
+        );
+        let single_gate = single_report
+            .gates
+            .iter()
+            .find(|g| g.metric == "cell_area_cv")
+            .unwrap();
+        assert_eq!(single_gate.level, QualityLevel::Warn);
     }
 }

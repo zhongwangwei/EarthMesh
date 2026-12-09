@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 
 /// Production-facing `GetArea` output with the diagnostic summary printed by
 /// the Canonical routine.
@@ -43,28 +44,31 @@ pub fn area_triangle_reconstruction_error_one_based(
         return None;
     }
 
-    let mut max_relative = 0.0;
-    let mut sum_relative = 0.0;
-    let mut count = 0usize;
-
-    for vertex_id in 2..area_triangle.len() {
-        let cell_ids = cells_on_vertex[vertex_id];
-        if cell_ids.contains(&0) {
-            return None;
-        }
-        let exact = spherical_triangle_area_unit([
-            *cell_points.get(cell_ids[0])?,
-            *cell_points.get(cell_ids[1])?,
-            *cell_points.get(cell_ids[2])?,
-        ]);
-        if exact == 0.0 {
-            return None;
-        }
-        let relative = (area_triangle[vertex_id] - exact).abs() / exact;
-        max_relative = f64::max(max_relative, relative);
-        sum_relative += relative;
-        count += 1;
-    }
+    let (max_relative, sum_relative, count) = (2..area_triangle.len())
+        .into_par_iter()
+        .try_fold(
+            || (0.0_f64, 0.0_f64, 0usize),
+            |(max_rel, sum_rel, count), vertex_id| -> Option<(f64, f64, usize)> {
+                let cell_ids = cells_on_vertex[vertex_id];
+                if cell_ids.contains(&0) {
+                    return None;
+                }
+                let exact = spherical_triangle_area_unit([
+                    *cell_points.get(cell_ids[0])?,
+                    *cell_points.get(cell_ids[1])?,
+                    *cell_points.get(cell_ids[2])?,
+                ]);
+                if exact == 0.0 {
+                    return None;
+                }
+                let relative = (area_triangle[vertex_id] - exact).abs() / exact;
+                Some((f64::max(max_rel, relative), sum_rel + relative, count + 1))
+            },
+        )
+        .try_reduce(
+            || (0.0_f64, 0.0_f64, 0usize),
+            |(m1, s1, c1), (m2, s2, c2)| Some((f64::max(m1, m2), s1 + s2, c1 + c2)),
+        )?;
 
     Some(AreaTriangleReconstructionError {
         max_relative,

@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 
 /// Production-facing `GetEdge` output after the same post-processing sequence
 /// used by the global mesh workflow.
@@ -33,12 +34,12 @@ pub fn get_edge_production_one_based(
     let edge_points =
         edge_midpoints_from_cells_one_based(&connectivity.cells_on_edge, cell_lonlat)?;
     let triangle_points = triangle_lonlat
-        .iter()
+        .par_iter()
         .copied()
         .map(lonlat_degrees_to_unit_xyz)
         .collect::<Vec<_>>();
     let edge_points_cartesian = edge_points
-        .iter()
+        .par_iter()
         .copied()
         .map(lonlat_degrees_to_unit_xyz)
         .collect::<Vec<_>>();
@@ -68,11 +69,17 @@ pub fn edge_midpoints_from_cells_one_based(
     cell_lonlat: &[LonLatDegrees],
 ) -> Option<Vec<LonLatDegrees>> {
     let mut midpoints = vec![LonLatDegrees::new(0.0, 0.0); cells_on_edge.len()];
-    for edge_id in 2..cells_on_edge.len() {
-        let cells = cells_on_edge[edge_id];
-        let cell1 = *cell_lonlat.get(cells[0])?;
-        let cell2 = *cell_lonlat.get(cells[1])?;
-        midpoints[edge_id] = spherical_centroid_degrees(&[cell1, cell2])?;
+    if cells_on_edge.len() > 2 {
+        midpoints[2..]
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(idx, slot)| -> Option<()> {
+                let cells = cells_on_edge[idx + 2];
+                let cell1 = *cell_lonlat.get(cells[0])?;
+                let cell2 = *cell_lonlat.get(cells[1])?;
+                *slot = spherical_centroid_degrees(&[cell1, cell2])?;
+                Some(())
+            })?;
     }
     Some(midpoints)
 }

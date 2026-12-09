@@ -1,5 +1,7 @@
 use std::io;
 
+use rayon::prelude::*;
+
 use crate::coordinates::{magnitude, require_grid_coordinate_len};
 use crate::spherical_circumcenter_mesh::circumcenter_is_local_enough;
 use crate::{spherical_circumcenter_from_barycenter_with_radius, CartesianPoint, VoronoiGridState};
@@ -22,48 +24,66 @@ pub fn pcvt_adjust_voronoi_grid_state(state: &mut VoronoiGridState) -> io::Resul
     require_grid_coordinate_len("tabs.m", state.tabs.m.len(), state.grid.nma + 1)?;
     let earth_radius = active_voronoi_grid_radius(state)?;
 
-    for im in 2..=state.grid.nma {
-        let vertex_ids = state.tabs.m[im].iw;
-        if vertex_ids.iter().any(|&iw| iw < 2) {
-            continue;
-        }
-        let vertex_ids = [
-            usize::try_from(vertex_ids[0])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative W vertex id"))?,
-            usize::try_from(vertex_ids[1])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative W vertex id"))?,
-            usize::try_from(vertex_ids[2])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative W vertex id"))?,
-        ];
-        if vertex_ids.iter().any(|&iw| iw > state.grid.nwa) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("M point {im} references a W vertex beyond nwa"),
-            ));
-        }
+    let nma = state.grid.nma;
+    if nma >= 2 {
+        let tabs_m = &state.tabs.m;
+        let xew = &state.grid.xew;
+        let yew = &state.grid.yew;
+        let zew = &state.grid.zew;
+        let nwa = state.grid.nwa;
+        state.grid.xem[2..=nma]
+            .par_iter_mut()
+            .zip(&mut state.grid.yem[2..=nma])
+            .zip(&mut state.grid.zem[2..=nma])
+            .enumerate()
+            .try_for_each(|(idx, ((x_slot, y_slot), z_slot))| -> io::Result<()> {
+                let im = idx + 2;
+                let vertex_ids = tabs_m[im].iw;
+                if vertex_ids.iter().any(|&iw| iw < 2) {
+                    return Ok(());
+                }
+                let vertex_ids = [
+                    usize::try_from(vertex_ids[0]).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative W vertex id")
+                    })?,
+                    usize::try_from(vertex_ids[1]).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative W vertex id")
+                    })?,
+                    usize::try_from(vertex_ids[2]).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative W vertex id")
+                    })?,
+                ];
+                if vertex_ids.iter().any(|&iw| iw > nwa) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("M point {im} references a W vertex beyond nwa"),
+                    ));
+                }
 
-        let barycenter =
-            CartesianPoint::new(state.grid.xem[im], state.grid.yem[im], state.grid.zem[im]);
-        let vertices = vertex_ids.map(|iw| {
-            CartesianPoint::new(state.grid.xew[iw], state.grid.yew[iw], state.grid.zew[iw])
-        });
-        let circumcenter =
-            spherical_circumcenter_from_barycenter_with_radius(barycenter, vertices, earth_radius)
+                let barycenter = CartesianPoint::new(*x_slot, *y_slot, *z_slot);
+                let vertices = vertex_ids.map(|iw| CartesianPoint::new(xew[iw], yew[iw], zew[iw]));
+                let circumcenter = spherical_circumcenter_from_barycenter_with_radius(
+                    barycenter,
+                    vertices,
+                    earth_radius,
+                )
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("M point {im} has degenerate spherical circumcenter"),
                     )
                 })?;
-        if !circumcenter_is_local_enough(barycenter, circumcenter, vertices) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("M point {im} has a non-local spherical circumcenter"),
-            ));
-        }
-        state.grid.xem[im] = circumcenter.x;
-        state.grid.yem[im] = circumcenter.y;
-        state.grid.zem[im] = circumcenter.z;
+                if !circumcenter_is_local_enough(barycenter, circumcenter, vertices) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("M point {im} has a non-local spherical circumcenter"),
+                    ));
+                }
+                *x_slot = circumcenter.x;
+                *y_slot = circumcenter.y;
+                *z_slot = circumcenter.z;
+                Ok(())
+            })?;
     }
 
     Ok(())

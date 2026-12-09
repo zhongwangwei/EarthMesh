@@ -40,6 +40,8 @@ pub fn should_swap_vertices_on_edge(
 /// that edge ids start at `2`. Each edge is swapped when the current
 /// cross-product predicate indicates Canonical would exchange
 /// `verticesOnEdge(1:2, i)`.
+use rayon::prelude::*;
+
 pub fn order_vertices_on_edge_one_based(
     point_lonlat: &[LonLatDegrees],
     cell_lonlat: &[LonLatDegrees],
@@ -51,17 +53,23 @@ pub fn order_vertices_on_edge_one_based(
     }
 
     let mut ordered = vertices_on_edge.to_vec();
-    for edge_id in 2..vertices_on_edge.len() {
-        let cells = cells_on_edge[edge_id];
-        let vertices = ordered[edge_id];
-        let cell1 = *cell_lonlat.get(cells[0])?;
-        let cell2 = *cell_lonlat.get(cells[1])?;
-        let vertex1 = *point_lonlat.get(vertices[0])?;
-        let vertex2 = *point_lonlat.get(vertices[1])?;
+    if ordered.len() > 2 {
+        ordered[2..]
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(idx, vertices)| -> Option<()> {
+                let edge_id = idx + 2;
+                let cells = cells_on_edge[edge_id];
+                let cell1 = *cell_lonlat.get(cells[0])?;
+                let cell2 = *cell_lonlat.get(cells[1])?;
+                let vertex1 = *point_lonlat.get(vertices[0])?;
+                let vertex2 = *point_lonlat.get(vertices[1])?;
 
-        if should_swap_vertices_on_edge(cell1, cell2, vertex1, vertex2) {
-            ordered[edge_id].swap(0, 1);
-        }
+                if should_swap_vertices_on_edge(cell1, cell2, vertex1, vertex2) {
+                    vertices.swap(0, 1);
+                }
+                Some(())
+            })?;
     }
 
     Some(ordered)
