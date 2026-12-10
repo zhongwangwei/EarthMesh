@@ -19,6 +19,7 @@ use crate::read_method_c_specified_refinement_regions;
 use crate::GridRegion;
 use crate::GridfileMetadataSlices;
 use crate::RefinePipelineRunReport;
+use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -1856,18 +1857,32 @@ pub(super) fn build_open_cmrc_gridfile(
     ))
 }
 
+fn sort_and_dedup_stack(slice: &mut [usize]) -> usize {
+    slice.sort_unstable();
+    let mut out = 0usize;
+    for i in 0..slice.len() {
+        if out == 0 || slice[i] != slice[out - 1] {
+            slice[out] = slice[i];
+            out += 1;
+        }
+    }
+    out
+}
+
 pub(super) fn build_certified_cmrc_gridfile(
     primal: &MeshState,
     state: &earthmesh_mesh::VoronoiGridState,
 ) -> io::Result<crate::UnstructuredMesh> {
     let mut output = gridfile_mesh_from_one_based_state(&state.grid, &state.tabs)?;
+    let active_sites: Vec<usize> = primal.active_vertex_slots().collect();
     let mut site_remap = vec![0usize; primal.vertices().len()];
-    for (compact, site) in primal.active_vertex_slots().enumerate() {
+    for (compact, &site) in active_sites.iter().enumerate() {
         site_remap[site] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
     }
+    let active_faces: Vec<usize> = primal.active_triangle_slots().collect();
     let mut face_remap = vec![0usize; primal.triangles().len()];
     let mut seed_by_site = vec![None; primal.vertices().len()];
-    for (compact, face) in primal.active_triangle_slots().enumerate() {
+    for (compact, &face) in active_faces.iter().enumerate() {
         face_remap[face] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
         for site in primal.triangles()[face] {
             seed_by_site[site].get_or_insert(face);
@@ -1885,120 +1900,172 @@ pub(super) fn build_certified_cmrc_gridfile(
             .sqrt()
                 <= 1.0e-12
     };
-    for site in primal.active_vertex_slots() {
+    if let Some(&first_missing) = active_sites.iter().find(|&&site| {
         let published_site = site_remap[site];
-        if published_site > state.grid.nwa || published_site >= state.tabs.w.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC published dual is missing primal site {site}"),
-            ));
-        }
-        let published = earthmesh_mesh::CartesianPoint::new(
-            state.grid.xew[published_site],
-            state.grid.yew[published_site],
-            state.grid.zew[published_site],
-        );
-        if !same_direction(primal.vertices()[site], published) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC published site {site} differs from the certified primal"),
-            ));
-        }
-        let published_faces = state.tabs.w[published_site]
-            .im
-            .iter()
-            .copied()
-            .filter(|&face| face >= 2)
-            .map(|face| face as usize)
-            .collect::<std::collections::BTreeSet<_>>();
-        if published_faces.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC published Voronoi cell {site} has no incident face"),
-            ));
-        }
-        let seed = seed_by_site[site].ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC certified primal site {site} has no incident face"),
-            )
-        })?;
-        let cell = primal
-            .voronoi_cell_from(site, seed)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let certified_faces = cell
-            .triangles
-            .iter()
-            .map(|&face| face_remap[face])
-            .collect::<std::collections::BTreeSet<_>>();
-        if published_faces != certified_faces {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC published Voronoi cell {site} has incident faces {published_faces:?}, certified {certified_faces:?}"),
-            ));
-        }
-        // The generic state carries incident-face adjacency; native W cells
-        // require the certified cyclic fan, not just the same unordered set.
-        // This conversion emits one placeholder row, so canonical id maps to id-1.
-        let row = published_site - 1;
-        if output.n_w_to_m[row] as usize != cell.degree()
-            || cell.degree() > output.w_to_m[row].len()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC published Voronoi cell {site} has inconsistent degree"),
-            ));
-        }
-        output.w_to_m[row].fill(1);
-        for (slot, face) in cell.triangles.iter().enumerate() {
-            output.w_to_m[row][slot] = i32::try_from(face_remap[*face]).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "CMRC face id exceeds i32")
+        published_site > state.grid.nwa || published_site >= state.tabs.w.len()
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("CMRC published dual is missing primal site {first_missing}"),
+        ));
+    }
+    let site_rows_start = earthmesh_mesh::MESH_STATE_FIRST_ID - 1;
+    let site_rows_end = site_rows_start + active_sites.len();
+    if site_rows_end > output.w_to_m.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CMRC published Voronoi cell table has insufficient rows",
+        ));
+    }
+    active_sites
+        .par_iter()
+        .zip(output.w_to_m[site_rows_start..site_rows_end].par_iter_mut())
+        .try_for_each(|(&site, w_row)| -> io::Result<()> {
+            let published_site = site_remap[site];
+            let published = earthmesh_mesh::CartesianPoint::new(
+                state.grid.xew[published_site],
+                state.grid.yew[published_site],
+                state.grid.zew[published_site],
+            );
+            if !same_direction(primal.vertices()[site], published) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC published site {site} differs from the certified primal"),
+                ));
+            }
+            let raw_im = &state.tabs.w[published_site].im;
+            let mut pub_stack = [0usize; 16];
+            let mut pub_heap = Vec::new();
+            let pub_slice: &[usize] = if raw_im.len() <= 16 {
+                let mut n = 0usize;
+                for &face in raw_im {
+                    if face >= 2 {
+                        pub_stack[n] = face as usize;
+                        n += 1;
+                    }
+                }
+                let dedup = sort_and_dedup_stack(&mut pub_stack[..n]);
+                &pub_stack[..dedup]
+            } else {
+                pub_heap.extend(
+                    raw_im
+                        .iter()
+                        .copied()
+                        .filter(|&face| face >= 2)
+                        .map(|face| face as usize),
+                );
+                pub_heap.sort_unstable();
+                pub_heap.dedup();
+                &pub_heap
+            };
+            if pub_slice.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC published Voronoi cell {site} has no incident face"),
+                ));
+            }
+            let seed = seed_by_site[site].ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC certified primal site {site} has no incident face"),
+                )
             })?;
-        }
-    }
-    for face in primal.active_triangle_slots() {
-        let published_face = face_remap[face];
-        if published_face > state.grid.nma || published_face >= state.tabs.m.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC published dual is missing primal face {face}"),
-            ));
-        }
-        let expected = primal
-            .circumcentre(face)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let published = earthmesh_mesh::CartesianPoint::new(
-            state.grid.xem[published_face],
-            state.grid.yem[published_face],
-            state.grid.zem[published_face],
-        );
-        if !same_direction(expected, published) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "CMRC published dual vertex {face} differs from the certified circumcentre"
-                ),
-            ));
-        }
-        let published_sites = state.tabs.m[published_face]
-            .iw
-            .iter()
-            .copied()
-            .filter(|&site| site >= 2)
-            .map(|site| site as usize)
-            .collect::<std::collections::BTreeSet<_>>();
-        if published_sites
-            != primal.triangles()[face]
-                .map(|site| site_remap[site])
-                .into_iter()
-                .collect()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CMRC published dual vertex {face} has different primal sites"),
-            ));
-        }
-    }
+            let cell = primal
+                .voronoi_cell_from(site, seed)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let mut cert_stack = [0usize; 16];
+            let mut cert_heap = Vec::new();
+            let cert_slice: &[usize] = if cell.triangles.len() <= 16 {
+                for (i, &face) in cell.triangles.iter().enumerate() {
+                    cert_stack[i] = face_remap[face];
+                }
+                let dedup = sort_and_dedup_stack(&mut cert_stack[..cell.triangles.len()]);
+                &cert_stack[..dedup]
+            } else {
+                cert_heap.extend(cell.triangles.iter().map(|&face| face_remap[face]));
+                cert_heap.sort_unstable();
+                cert_heap.dedup();
+                &cert_heap
+            };
+            if pub_slice != cert_slice {
+                let published_faces: BTreeSet<usize> = pub_slice.iter().copied().collect();
+                let certified_faces: BTreeSet<usize> = cert_slice.iter().copied().collect();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC published Voronoi cell {site} has incident faces {published_faces:?}, certified {certified_faces:?}"),
+                ));
+            }
+            // The generic state carries incident-face adjacency; native W cells
+            // require the certified cyclic fan, not just the same unordered set.
+            // This conversion emits one placeholder row, so canonical id maps to id-1.
+            let row = published_site - 1;
+            if output.n_w_to_m[row] as usize != cell.degree() || cell.degree() > w_row.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC published Voronoi cell {site} has inconsistent degree"),
+                ));
+            }
+            w_row.fill(1);
+            for (slot, face) in cell.triangles.iter().enumerate() {
+                w_row[slot] = i32::try_from(face_remap[*face]).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "CMRC face id exceeds i32")
+                })?;
+            }
+            Ok(())
+        })?;
+
+    active_faces
+        .par_iter()
+        .try_for_each(|&face| -> io::Result<()> {
+            let published_face = face_remap[face];
+            if published_face > state.grid.nma || published_face >= state.tabs.m.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC published dual is missing primal face {face}"),
+                ));
+            }
+            let expected = primal
+                .circumcentre(face)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let published = earthmesh_mesh::CartesianPoint::new(
+                state.grid.xem[published_face],
+                state.grid.yem[published_face],
+                state.grid.zem[published_face],
+            );
+            if !same_direction(expected, published) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "CMRC published dual vertex {face} differs from the certified circumcentre"
+                    ),
+                ));
+            }
+            let raw_iw = &state.tabs.m[published_face].iw;
+            let mut pub_stack = [0usize; 8];
+            let mut plen = 0usize;
+            for &site in raw_iw {
+                if site >= 2 {
+                    if plen >= pub_stack.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("CMRC published dual vertex {face} has different primal sites"),
+                        ));
+                    }
+                    pub_stack[plen] = site as usize;
+                    plen += 1;
+                }
+            }
+            let pub_len = sort_and_dedup_stack(&mut pub_stack[..plen]);
+            let mut tri_sites = primal.triangles()[face].map(|site| site_remap[site]);
+            let tri_len = sort_and_dedup_stack(&mut tri_sites);
+            if pub_stack[..pub_len] != tri_sites[..tri_len] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC published dual vertex {face} has different primal sites"),
+                ));
+            }
+            Ok(())
+        })?;
     Ok(output)
 }
 

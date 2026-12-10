@@ -1,6 +1,7 @@
 use std::io;
 
 use earthmesh_core::{GridMemory, IjTabs, ItabM, ItabW};
+use rayon::prelude::*;
 
 use crate::coordinates::normalize_cartesian_to_radius;
 use crate::{CartesianPoint, IcosahedronRelaxedGrid, TriangularMesh};
@@ -72,69 +73,99 @@ fn voronoi_grid_from_triangular_mesh_with_projection(
     grid.allocate_xyzem(grid.nma + 1);
     grid.allocate_xyzew(grid.nwa + 1);
 
-    for iw in 1..=grid.nwa {
-        let point = mesh.m_points[iw];
-        grid.xew[iw] = point.x;
-        grid.yew[iw] = point.y;
-        grid.zew[iw] = point.z;
+    if grid.nwa >= 1 {
+        let nwa_len = grid.nwa + 1;
+        (
+            grid.xew[1..nwa_len].par_iter_mut(),
+            grid.yew[1..nwa_len].par_iter_mut(),
+            grid.zew[1..nwa_len].par_iter_mut(),
+            mesh.m_points[1..nwa_len].par_iter(),
+        )
+            .into_par_iter()
+            .for_each(|(xw, yw, zw, point)| {
+                *xw = point.x;
+                *yw = point.y;
+                *zw = point.z;
+            });
     }
 
-    for im in 2..=grid.nma {
-        let face = &mesh.w_faces[im];
-        if face
-            .im
-            .iter()
-            .any(|&idx| idx < 2 || idx >= mesh.m_points.len())
-        {
-            continue;
-        }
-        let p1 = mesh.m_points[face.im[0]];
-        let p2 = mesh.m_points[face.im[1]];
-        let p3 = mesh.m_points[face.im[2]];
-        let barycenter = CartesianPoint::new(
-            (p1.x + p2.x + p3.x) / 3.0,
-            (p1.y + p2.y + p3.y) / 3.0,
-            (p1.z + p2.z + p3.z) / 3.0,
-        );
-        let point = if project_cell_centers_to_radius {
-            normalize_cartesian_to_radius(barycenter, radius)?
-        } else {
-            barycenter
-        };
-        grid.xem[im] = point.x;
-        grid.yem[im] = point.y;
-        grid.zem[im] = point.z;
+    if grid.nma >= 2 {
+        let nma_len = grid.nma + 1;
+        let m_points = &mesh.m_points;
+        (
+            grid.xem[2..nma_len].par_iter_mut(),
+            grid.yem[2..nma_len].par_iter_mut(),
+            grid.zem[2..nma_len].par_iter_mut(),
+            mesh.w_faces[2..nma_len].par_iter(),
+        )
+            .into_par_iter()
+            .try_for_each(|(xm, ym, zm, face)| -> io::Result<()> {
+                if face.im.iter().any(|&idx| idx < 2 || idx >= m_points.len()) {
+                    return Ok(());
+                }
+                let p1 = m_points[face.im[0]];
+                let p2 = m_points[face.im[1]];
+                let p3 = m_points[face.im[2]];
+                let barycenter = CartesianPoint::new(
+                    (p1.x + p2.x + p3.x) / 3.0,
+                    (p1.y + p2.y + p3.y) / 3.0,
+                    (p1.z + p2.z + p3.z) / 3.0,
+                );
+                let point = if project_cell_centers_to_radius {
+                    normalize_cartesian_to_radius(barycenter, radius)?
+                } else {
+                    barycenter
+                };
+                *xm = point.x;
+                *ym = point.y;
+                *zm = point.z;
+                Ok(())
+            })?;
     }
 
     let mut tabs = IjTabs::allocate(grid.nma + 1, grid.nva + 1, grid.nwa + 1);
-    for iw in 2..=grid.nwa {
-        let neighbor = &mesh.m_neighbors[iw];
-        let metadata = mesh.m_metadata[iw];
-        tabs.w[iw] = ItabW {
-            iwp: iw as i32,
-            iwglobe: iw as i32,
-            npoly: neighbor.npoly as i32,
-            mrlw: metadata.mrlm as i32,
-            mrlw_orig: metadata.mrlm_orig as i32,
-            ngr: metadata.ngr as i32,
-            im: neighbor.iw.map(|value| value as i32),
-            iv: neighbor.iu.map(|value| value as i32),
-            ..ItabW::default()
-        };
+    if grid.nwa >= 2 {
+        let nwa_len = grid.nwa + 1;
+        tabs.w[2..nwa_len]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(offset, tab)| {
+                let iw = offset + 2;
+                let neighbor = &mesh.m_neighbors[iw];
+                let metadata = mesh.m_metadata[iw];
+                *tab = ItabW {
+                    iwp: iw as i32,
+                    iwglobe: iw as i32,
+                    npoly: neighbor.npoly as i32,
+                    mrlw: metadata.mrlm as i32,
+                    mrlw_orig: metadata.mrlm_orig as i32,
+                    ngr: metadata.ngr as i32,
+                    im: neighbor.iw.map(|value| value as i32),
+                    iv: neighbor.iu.map(|value| value as i32),
+                    ..ItabW::default()
+                };
+            });
     }
-    for im in 2..=grid.nma {
-        let face = &mesh.w_faces[im];
-        tabs.m[im] = ItabM {
-            imp: im as i32,
-            imglobe: im as i32,
-            npoly: face.npoly as i32,
-            mrlm: face.mrlw as i32,
-            mrlm_orig: face.mrlw_orig as i32,
-            ngr: face.ngr as i32,
-            iv: face.iu.map(|value| value as i32),
-            iw: face.im.map(|value| value as i32),
-            ..ItabM::default()
-        };
+    if grid.nma >= 2 {
+        let nma_len = grid.nma + 1;
+        tabs.m[2..nma_len]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(offset, tab)| {
+                let im = offset + 2;
+                let face = &mesh.w_faces[im];
+                *tab = ItabM {
+                    imp: im as i32,
+                    imglobe: im as i32,
+                    npoly: face.npoly as i32,
+                    mrlm: face.mrlw as i32,
+                    mrlm_orig: face.mrlw_orig as i32,
+                    ngr: face.ngr as i32,
+                    iv: face.iu.map(|value| value as i32),
+                    iw: face.im.map(|value| value as i32),
+                    ..ItabM::default()
+                };
+            });
     }
 
     Ok(VoronoiGridState {

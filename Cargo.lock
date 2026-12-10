@@ -276,6 +276,7 @@ dependencies = [
  "earthmesh_boundary",
  "earthmesh_core",
  "earthmesh_geometry",
+ "rayon",
 ]
 
 [[package]]

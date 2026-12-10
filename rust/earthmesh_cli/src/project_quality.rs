@@ -4,6 +4,7 @@ use std::{
 };
 
 use earthmesh_project::{MeshCellKind, ProjectConfig};
+use rayon::prelude::*;
 
 /// Which mesh survives comparison of an AutoRefine candidate with its baseline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,77 +229,134 @@ pub fn enforce_project_quality_policy(
     Ok(())
 }
 
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn canonical_cell_footprint(
+    cell: usize,
+    polygon_vertices: &[usize],
+    vertices: &[earthmesh_geometry::Point],
+    cell_kind: MeshCellKind,
+) -> Result<(usize, [[u64; 2]; 7], u64), String> {
+    let edges = polygon_vertices.len();
+    let valid = match cell_kind {
+        MeshCellKind::Hex => (5..=7).contains(&edges),
+        MeshCellKind::Tri => edges == 3,
+    };
+    if !valid {
+        return Err(format!(
+            "physical {cell_kind:?} cell {cell} has {edges} edges; HEX requires 5..=7, TRI requires 3",
+        ));
+    }
+    let mut ring = [[0_u64; 2]; 7];
+    for (key, &vertex) in ring.iter_mut().zip(polygon_vertices) {
+        let point = vertices
+            .get(vertex)
+            .ok_or_else(|| format!("physical cell {cell} references invalid vertex {vertex}"))?;
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(format!(
+                "physical cell {cell} has non-finite vertex {vertex}"
+            ));
+        }
+        let lon = if point.y.abs() == 90.0 {
+            0.0
+        } else if (-180.0..180.0).contains(&point.x) {
+            point.x
+        } else {
+            let wrapped = point.x % 360.0;
+            if wrapped >= 180.0 {
+                wrapped - 360.0
+            } else if wrapped < -180.0 {
+                wrapped + 360.0
+            } else {
+                wrapped
+            }
+        };
+        *key = [
+            if lon == 0.0 { 0 } else { lon.to_bits() },
+            if point.y == 0.0 { 0 } else { point.y.to_bits() },
+        ];
+    }
+    let mut canonical = ring;
+    for start in 0..edges {
+        for reverse in [false, true] {
+            let mut candidate = [[0_u64; 2]; 7];
+            for (offset, key) in candidate.iter_mut().take(edges).enumerate() {
+                let index = if reverse {
+                    (start + edges - offset) % edges
+                } else {
+                    (start + offset) % edges
+                };
+                *key = ring[index];
+            }
+            canonical = canonical.min(candidate);
+        }
+    }
+    let mut h = splitmix64(edges as u64);
+    for pair in &canonical[..edges] {
+        h = splitmix64(h ^ pair[0]);
+        h = splitmix64(h ^ pair[1]);
+    }
+    Ok((edges, canonical, h))
+}
+
 fn final_mesh_contract(
     spec: &FinalAdmissionSpec,
     input: &earthmesh_quality::QualityMeshInput,
     report: &earthmesh_quality::MeshQualityReport,
 ) -> Result<(), String> {
-    let mut footprints = std::collections::HashMap::with_capacity(input.cells.len());
-    for (cell, polygon) in input.cells.iter().enumerate() {
-        let edges = polygon.vertices.len();
-        let valid = match spec.cell_kind {
-            MeshCellKind::Hex => (5..=7).contains(&edges),
-            MeshCellKind::Tri => edges == 3,
-        };
-        if !valid {
-            return Err(format!(
-                "physical {:?} cell {cell} has {edges} edges; HEX requires 5..=7, TRI requires 3",
-                spec.cell_kind
-            ));
+    let per_cell: Vec<Result<(u64, usize), (usize, String)>> = input
+        .cells
+        .par_iter()
+        .enumerate()
+        .map(|(cell, polygon)| {
+            canonical_cell_footprint(cell, &polygon.vertices, &input.vertices, spec.cell_kind)
+                .map(|(_, _, h)| (h, cell))
+                .map_err(|err| (cell, err))
+        })
+        .collect();
+    let mut footprints = Vec::with_capacity(per_cell.len());
+    for entry in per_cell {
+        match entry {
+            Ok(pair) => footprints.push(pair),
+            Err((_, err)) => return Err(err),
         }
-        // IDs may legitimately split boundary vertices. Compare whole physical
-        // rings instead, independent of their starting vertex and winding.
-        // Fixed-size keys avoid a heap allocation per TRI/5..=7-sided HEX cell.
-        let mut ring = [[0_u64; 2]; 7];
-        for (key, &vertex) in ring.iter_mut().zip(&polygon.vertices) {
-            let point = input.vertices.get(vertex).ok_or_else(|| {
-                format!("physical cell {cell} references invalid vertex {vertex}")
-            })?;
-            if !point.x.is_finite() || !point.y.is_finite() {
-                return Err(format!(
-                    "physical cell {cell} has non-finite vertex {vertex}"
-                ));
-            }
-            let lon = if point.y.abs() == 90.0 {
-                0.0
-            } else if (-180.0..180.0).contains(&point.x) {
-                point.x
-            } else {
-                let wrapped = point.x % 360.0;
-                if wrapped >= 180.0 {
-                    wrapped - 360.0
-                } else if wrapped < -180.0 {
-                    wrapped + 360.0
-                } else {
-                    wrapped
-                }
-            };
-            *key = [
-                if lon == 0.0 { 0 } else { lon.to_bits() },
-                if point.y == 0.0 { 0 } else { point.y.to_bits() },
-            ];
+    }
+    footprints.par_sort_unstable_by_key(|&(h, cell)| (h, cell));
+    let mut i = 0usize;
+    while i < footprints.len() {
+        let h = footprints[i].0;
+        let mut j = i + 1;
+        while j < footprints.len() && footprints[j].0 == h {
+            j += 1;
         }
-        let mut canonical = ring;
-        for start in 0..edges {
-            for reverse in [false, true] {
-                let mut candidate = [[0_u64; 2]; 7];
-                for (offset, key) in candidate.iter_mut().take(edges).enumerate() {
-                    let index = if reverse {
-                        (start + edges - offset) % edges
-                    } else {
-                        (start + offset) % edges
-                    };
-                    *key = ring[index];
+        if j - i > 1 {
+            let mut seen = Vec::with_capacity(j - i);
+            for &(_, cell) in &footprints[i..j] {
+                let (edges, canonical, _) = canonical_cell_footprint(
+                    cell,
+                    &input.cells[cell].vertices,
+                    &input.vertices,
+                    spec.cell_kind,
+                )?;
+                if let Some(&(_, _, previous)) = seen
+                    .iter()
+                    .find(|&&(e, ref c, _)| e == edges && *c == canonical)
+                {
+                    return Err(format!(
+                        "duplicate physical {:?} cells {previous} and {cell}",
+                        spec.cell_kind
+                    ));
                 }
-                canonical = canonical.min(candidate);
+                seen.push((edges, canonical, cell));
             }
         }
-        if let Some(previous) = footprints.insert((edges, canonical), cell) {
-            return Err(format!(
-                "duplicate physical {:?} cells {previous} and {cell}",
-                spec.cell_kind
-            ));
-        }
+        i = j;
     }
     let topology = &report.topology;
     if spec.expected_euler_characteristic == Some(2)
@@ -377,9 +435,10 @@ fn write_quality_report_impl(
             None => "unresolved",
         };
         if winding == Some(earthmesh_geometry::SphericalWinding::Clockwise) {
-            for cell in &mut input.cells {
-                cell.vertices.reverse();
-            }
+            input
+                .cells
+                .par_iter_mut()
+                .for_each(|cell| cell.vertices.reverse());
         }
     }
     let target_namelist_text = target_namelist

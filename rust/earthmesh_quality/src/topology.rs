@@ -8,6 +8,7 @@
 //! `Severity::Fail`; refinement/transition degradation is `Severity::Warn`.
 
 use crate::QualityMeshInput;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Per-category cap so a broken mesh cannot emit unbounded issues.
@@ -81,18 +82,275 @@ impl TopologyIssueType {
     }
 }
 
-fn valid_edge_cells(mesh: &QualityMeshInput) -> BTreeMap<(usize, usize), Vec<usize>> {
-    let mut edge_cells = BTreeMap::<(usize, usize), Vec<usize>>::new();
-    for (ci, cell) in mesh.cells.iter().enumerate() {
-        for k in 0..cell.vertices.len() {
-            let a = cell.vertices[k];
-            let b = cell.vertices[(k + 1) % cell.vertices.len()];
-            if a < mesh.vertices.len() && b < mesh.vertices.len() && a != b {
-                edge_cells.entry(edge_key(a, b)).or_default().push(ci);
+#[derive(Clone, Copy, Debug)]
+struct HalfEdgeUse {
+    v0: usize,
+    v1: usize,
+    cell: usize,
+    forward: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EdgeEntry {
+    pub v0: usize,
+    pub v1: usize,
+    pub count: u32,
+    pub first_cell: usize,
+    pub second_cell: usize,
+    pub same_direction: bool,
+    pub overflow_start: u32,
+}
+
+/// Compact sorted edge table with per-`v0` CSR offsets, replacing heap-heavy
+/// `BTreeMap<(usize, usize), Vec<usize>>` and `BTreeMap<EdgeKey, Vec<DirectedEdgeUse>>`.
+pub(crate) struct CompactEdgeTable {
+    pub edges: Vec<EdgeEntry>,
+    pub overflow_cells: Vec<usize>,
+    pub v0_offsets: Vec<usize>,
+}
+
+impl CompactEdgeTable {
+    pub fn build(mesh: &QualityMeshInput) -> Self {
+        let nv = mesh.vertices.len();
+        let mut uses: Vec<HalfEdgeUse> = if mesh.cells.len() >= 1024 {
+            mesh.cells
+                .par_chunks(1024)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    let base = chunk_idx * 1024;
+                    let mut local = Vec::with_capacity(chunk.len() * 6);
+                    for (offset, cell) in chunk.iter().enumerate() {
+                        let ci = base + offset;
+                        let m = cell.vertices.len();
+                        for k in 0..m {
+                            let a = cell.vertices[k];
+                            let b = cell.vertices[(k + 1) % m];
+                            if a < nv && b < nv && a != b {
+                                let (v0, v1) = edge_key(a, b);
+                                local.push(HalfEdgeUse {
+                                    v0,
+                                    v1,
+                                    cell: ci,
+                                    forward: a <= b,
+                                });
+                            }
+                        }
+                    }
+                    local
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            let mut local = Vec::with_capacity(mesh.cells.len() * 6);
+            for (ci, cell) in mesh.cells.iter().enumerate() {
+                let m = cell.vertices.len();
+                for k in 0..m {
+                    let a = cell.vertices[k];
+                    let b = cell.vertices[(k + 1) % m];
+                    if a < nv && b < nv && a != b {
+                        let (v0, v1) = edge_key(a, b);
+                        local.push(HalfEdgeUse {
+                            v0,
+                            v1,
+                            cell: ci,
+                            forward: a <= b,
+                        });
+                    }
+                }
+            }
+            local
+        };
+
+        // Stable sort preserves the exact `(ci, k)` incident order for each `(v0, v1)` key.
+        uses.par_sort_by_key(|u| (u.v0, u.v1));
+
+        let mut edges = Vec::with_capacity(uses.len() / 2 + 1);
+        let mut overflow_cells = Vec::new();
+        let mut i = 0usize;
+        while i < uses.len() {
+            let key = (uses[i].v0, uses[i].v1);
+            let mut end = i + 1;
+            while end < uses.len() && (uses[end].v0, uses[end].v1) == key {
+                end += 1;
+            }
+            let count = end - i;
+            let first_cell = uses[i].cell;
+            let second_cell = if count >= 2 { uses[i + 1].cell } else { 0 };
+            let same_direction = count == 2 && uses[i].forward == uses[i + 1].forward;
+            let overflow_start = if count > 2 {
+                let start = overflow_cells.len() as u32;
+                overflow_cells.extend(uses[i..end].iter().map(|u| u.cell));
+                start
+            } else {
+                0
+            };
+            edges.push(EdgeEntry {
+                v0: key.0,
+                v1: key.1,
+                count: count as u32,
+                first_cell,
+                second_cell,
+                same_direction,
+                overflow_start,
+            });
+            i = end;
+        }
+
+        let mut v0_offsets = vec![0usize; nv + 1];
+        for e in &edges {
+            v0_offsets[e.v0 + 1] += 1;
+        }
+        for v in 0..nv {
+            v0_offsets[v + 1] += v0_offsets[v];
+        }
+
+        Self {
+            edges,
+            overflow_cells,
+            v0_offsets,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    #[inline]
+    pub fn get(&self, a: usize, b: usize) -> Option<&EdgeEntry> {
+        let (lo, hi) = edge_key(a, b);
+        if lo + 1 >= self.v0_offsets.len() {
+            return None;
+        }
+        let slice = &self.edges[self.v0_offsets[lo]..self.v0_offsets[lo + 1]];
+        if slice.len() <= 16 {
+            slice.iter().find(|e| e.v1 == hi)
+        } else {
+            slice
+                .binary_search_by_key(&hi, |e| e.v1)
+                .ok()
+                .map(|idx| &slice[idx])
+        }
+    }
+
+    #[inline]
+    pub fn entry_cells<'a>(
+        &'a self,
+        entry: &'a EdgeEntry,
+        inline_buf: &'a mut [usize; 2],
+    ) -> &'a [usize] {
+        match entry.count {
+            0 => &[],
+            1 => {
+                inline_buf[0] = entry.first_cell;
+                &inline_buf[..1]
+            }
+            2 => {
+                inline_buf[0] = entry.first_cell;
+                inline_buf[1] = entry.second_cell;
+                &inline_buf[..2]
+            }
+            n => {
+                let start = entry.overflow_start as usize;
+                &self.overflow_cells[start..start + n as usize]
             }
         }
     }
-    edge_cells
+
+    #[inline]
+    pub fn entry_has_other_cell(&self, entry: &EdgeEntry, ci: usize) -> bool {
+        match entry.count {
+            0 => false,
+            1 => entry.first_cell != ci,
+            2 => entry.first_cell != ci || entry.second_cell != ci,
+            _ => {
+                let mut tmp = [0usize; 2];
+                self.entry_cells(entry, &mut tmp).iter().any(|&o| o != ci)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn entry_single_other_cell(&self, entry: &EdgeEntry, ci: usize) -> Option<usize> {
+        if entry.count != 2 {
+            return None;
+        }
+        if entry.first_cell != ci {
+            Some(entry.first_cell)
+        } else if entry.second_cell != ci {
+            Some(entry.second_cell)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) struct PrecomputedTopology {
+    pub boundary: BoundaryTopology,
+    pub euler: isize,
+    pub components: usize,
+    pub non_manifold_fans: Vec<(usize, usize)>,
+}
+
+impl PrecomputedTopology {
+    pub fn compute(mesh: &QualityMeshInput, edges: &CompactEdgeTable) -> Self {
+        Self {
+            boundary: boundary_topology_from_edges(edges),
+            euler: euler_characteristic_from_edges(mesh, edges),
+            components: connected_component_count_from_edges(mesh, edges),
+            non_manifold_fans: non_manifold_vertex_fans_from_edges(mesh, edges),
+        }
+    }
+}
+
+fn cell_has_at_least_3_distinct_valid(cell: &crate::QualityCell, nv: usize) -> bool {
+    if cell.vertices.len() < 3 {
+        return false;
+    }
+    if cell.vertices.len() <= 16 {
+        let mut uniq = [usize::MAX; 16];
+        let mut count = 0usize;
+        for &v in &cell.vertices {
+            if v < nv && !uniq[..count].contains(&v) {
+                uniq[count] = v;
+                count += 1;
+                if count >= 3 {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        cell.vertices
+            .iter()
+            .copied()
+            .filter(|&v| v < nv)
+            .collect::<BTreeSet<_>>()
+            .len()
+            >= 3
+    }
+}
+
+fn cell_has_all_distinct_valid(cell: &crate::QualityCell, nv: usize) -> bool {
+    let m = cell.vertices.len();
+    if m < 3 {
+        return false;
+    }
+    if m <= 16 {
+        let mut uniq = [usize::MAX; 16];
+        for (i, &v) in cell.vertices.iter().enumerate() {
+            if v >= nv || uniq[..i].contains(&v) {
+                return false;
+            }
+            uniq[i] = v;
+        }
+        true
+    } else {
+        let distinct = cell.vertices.iter().copied().collect::<BTreeSet<_>>();
+        distinct.len() == m && distinct.iter().all(|&v| v < nv)
+    }
 }
 
 /// Boundary graph derived from edges with exactly one incident cell.
@@ -109,15 +367,14 @@ pub struct BoundaryTopology {
 }
 
 pub fn boundary_topology(mesh: &QualityMeshInput) -> BoundaryTopology {
-    boundary_topology_from_edges(&valid_edge_cells(mesh))
+    boundary_topology_from_edges(&CompactEdgeTable::build(mesh))
 }
 
-pub(crate) fn boundary_topology_from_edges(
-    edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
-) -> BoundaryTopology {
-    let boundary_edges = edge_cells
+pub(crate) fn boundary_topology_from_edges(edges: &CompactEdgeTable) -> BoundaryTopology {
+    let boundary_edges = edges
+        .edges
         .iter()
-        .filter_map(|(&edge, cells)| (cells.len() == 1).then_some(edge))
+        .filter_map(|e| (e.count == 1).then_some((e.v0, e.v1)))
         .collect::<Vec<_>>();
     let mut adjacency = BTreeMap::<usize, Vec<usize>>::new();
     for &(a, b) in &boundary_edges {
@@ -199,29 +456,27 @@ pub fn genus_zero_euler_expectation(
     mesh: &QualityMeshInput,
     boundary: &BoundaryTopology,
 ) -> Option<isize> {
-    genus_zero_euler_expectation_from_edges(mesh, boundary, &valid_edge_cells(mesh))
+    genus_zero_euler_expectation_from_edges(mesh, boundary, &CompactEdgeTable::build(mesh))
 }
 
 fn genus_zero_euler_expectation_from_edges(
     mesh: &QualityMeshInput,
     boundary: &BoundaryTopology,
-    edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+    edges: &CompactEdgeTable,
 ) -> Option<isize> {
     if mesh.cells.is_empty()
         || !boundary.invalid_vertex_degrees.is_empty()
-        || mesh.cells.iter().any(|cell| {
-            let distinct = cell.vertices.iter().copied().collect::<BTreeSet<_>>();
-            cell.vertices.len() < 3
-                || distinct.len() != cell.vertices.len()
-                || distinct.iter().any(|&vertex| vertex >= mesh.vertices.len())
-        })
-        || edge_cells.values().any(|incidents| incidents.len() > 2)
-        || !non_manifold_vertex_fans_from_edges(mesh, edge_cells).is_empty()
+        || mesh
+            .cells
+            .par_iter()
+            .any(|cell| !cell_has_all_distinct_valid(cell, mesh.vertices.len()))
+        || edges.edges.par_iter().any(|e| e.count > 2)
+        || !non_manifold_vertex_fans_from_edges(mesh, edges).is_empty()
     {
         return None;
     }
     Some(
-        2 * connected_component_count_from_edges(mesh, edge_cells) as isize
+        2 * connected_component_count_from_edges(mesh, edges) as isize
             - isize::try_from(boundary.loops.len()).ok()?,
     )
 }
@@ -231,67 +486,96 @@ fn genus_zero_euler_expectation_from_edges(
 /// This is informational because the expected value depends on whether the mesh is
 /// global, regional, holed, or disconnected.
 pub fn euler_characteristic(mesh: &QualityMeshInput) -> isize {
-    euler_characteristic_from_edges(mesh, &valid_edge_cells(mesh))
+    euler_characteristic_from_edges(mesh, &CompactEdgeTable::build(mesh))
 }
 
 pub(crate) fn euler_characteristic_from_edges(
     mesh: &QualityMeshInput,
-    edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+    edges: &CompactEdgeTable,
 ) -> isize {
-    let mut used_vertices = BTreeSet::new();
+    let nv = mesh.vertices.len();
+    let valid_flags: Vec<bool> = mesh
+        .cells
+        .par_iter()
+        .map(|cell| cell_has_at_least_3_distinct_valid(cell, nv))
+        .collect();
+    let mut used = vec![false; nv];
     let mut valid_cells = 0isize;
-    for cell in &mesh.cells {
-        let distinct: BTreeSet<_> = cell
-            .vertices
-            .iter()
-            .copied()
-            .filter(|&v| v < mesh.vertices.len())
-            .collect();
-        if distinct.len() >= 3 {
-            valid_cells += 1;
-            used_vertices.extend(distinct);
+    for (cell, &is_valid) in mesh.cells.iter().zip(&valid_flags) {
+        if !is_valid {
+            continue;
+        }
+        valid_cells += 1;
+        for &v in &cell.vertices {
+            if v < nv {
+                used[v] = true;
+            }
         }
     }
-    used_vertices.len() as isize - edge_cells.len() as isize + valid_cells
+    let used_vertices = used.par_iter().filter(|&&flag| flag).count() as isize;
+    used_vertices - edges.len() as isize + valid_cells
 }
 
 /// Number of edge-connected cell components. Cells touching only at a vertex are
 /// deliberately separate: such a vertex is a non-manifold fan junction.
 pub fn connected_component_count(mesh: &QualityMeshInput) -> usize {
-    connected_component_count_from_edges(mesh, &valid_edge_cells(mesh))
+    connected_component_count_from_edges(mesh, &CompactEdgeTable::build(mesh))
 }
 
 pub(crate) fn connected_component_count_from_edges(
     mesh: &QualityMeshInput,
-    edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+    edges: &CompactEdgeTable,
 ) -> usize {
-    if mesh.cells.is_empty() {
+    let nc = mesh.cells.len();
+    if nc == 0 {
         return 0;
     }
-    let mut adjacency = vec![Vec::<usize>::new(); mesh.cells.len()];
-    for cells in edge_cells.values() {
-        for &a in cells {
-            for &b in cells {
-                if a != b && !adjacency[a].contains(&b) {
-                    adjacency[a].push(b);
-                }
-            }
+    let mut parent: Vec<usize> = (0..nc).collect();
+    let mut rank = vec![0u8; nc];
+    #[inline]
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            let p = parent[x];
+            parent[x] = parent[p];
+            x = p;
         }
+        x
     }
-    let mut seen = vec![false; mesh.cells.len()];
-    let mut components = 0;
-    for start in 0..mesh.cells.len() {
-        if seen[start] {
-            continue;
+    #[inline]
+    fn union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize, components: &mut usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra == rb {
+            return;
         }
-        components += 1;
-        seen[start] = true;
-        let mut queue = VecDeque::from([start]);
-        while let Some(ci) = queue.pop_front() {
-            for &next in &adjacency[ci] {
-                if !seen[next] {
-                    seen[next] = true;
-                    queue.push_back(next);
+        if rank[ra] < rank[rb] {
+            parent[ra] = rb;
+        } else if rank[ra] > rank[rb] {
+            parent[rb] = ra;
+        } else {
+            parent[rb] = ra;
+            rank[ra] += 1;
+        }
+        *components -= 1;
+    }
+
+    let mut components = nc;
+    for e in &edges.edges {
+        match e.count {
+            0 | 1 => {}
+            2 => union(
+                &mut parent,
+                &mut rank,
+                e.first_cell,
+                e.second_cell,
+                &mut components,
+            ),
+            n => {
+                let start = e.overflow_start as usize;
+                let cells = &edges.overflow_cells[start..start + n as usize];
+                let head = cells[0];
+                for &other in &cells[1..] {
+                    union(&mut parent, &mut rank, head, other, &mut components);
                 }
             }
         }
@@ -300,58 +584,179 @@ pub(crate) fn connected_component_count_from_edges(
 }
 
 fn non_manifold_vertex_fans(mesh: &QualityMeshInput) -> Vec<(usize, usize)> {
-    let edge_cells = valid_edge_cells(mesh);
-    non_manifold_vertex_fans_from_edges(mesh, &edge_cells)
+    non_manifold_vertex_fans_from_edges(mesh, &CompactEdgeTable::build(mesh))
 }
 
 pub(crate) fn non_manifold_vertex_fans_from_edges(
     mesh: &QualityMeshInput,
-    edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+    edges: &CompactEdgeTable,
 ) -> Vec<(usize, usize)> {
-    let mut incidents = vec![Vec::<usize>::new(); mesh.vertices.len()];
+    let nv = mesh.vertices.len();
+    if nv == 0 || mesh.cells.is_empty() {
+        return Vec::new();
+    }
+
+    let mut inc_counts = vec![0u32; nv];
+    let mut inc_total = 0usize;
+    for cell in &mesh.cells {
+        if cell.vertices.len() <= 16 {
+            let mut uniq = [usize::MAX; 16];
+            let mut n = 0usize;
+            for &v in &cell.vertices {
+                if v < nv && !uniq[..n].contains(&v) {
+                    uniq[n] = v;
+                    n += 1;
+                    inc_counts[v] += 1;
+                    inc_total += 1;
+                }
+            }
+        } else {
+            let distinct = cell
+                .vertices
+                .iter()
+                .copied()
+                .filter(|&v| v < nv)
+                .collect::<BTreeSet<_>>();
+            for v in distinct {
+                inc_counts[v] += 1;
+                inc_total += 1;
+            }
+        }
+    }
+    let mut inc_offsets = vec![0usize; nv + 1];
+    for v in 0..nv {
+        inc_offsets[v + 1] = inc_offsets[v] + inc_counts[v] as usize;
+    }
+    let mut inc_cursor = inc_offsets[..nv].to_vec();
+    let mut inc_cells = vec![0usize; inc_total];
     for (ci, cell) in mesh.cells.iter().enumerate() {
-        for &vertex in &cell.vertices {
-            if vertex < mesh.vertices.len() && !incidents[vertex].contains(&ci) {
-                incidents[vertex].push(ci);
+        if cell.vertices.len() <= 16 {
+            let mut uniq = [usize::MAX; 16];
+            let mut n = 0usize;
+            for &v in &cell.vertices {
+                if v < nv && !uniq[..n].contains(&v) {
+                    uniq[n] = v;
+                    n += 1;
+                    let slot = inc_cursor[v];
+                    inc_cells[slot] = ci;
+                    inc_cursor[v] = slot + 1;
+                }
+            }
+        } else {
+            let distinct = cell
+                .vertices
+                .iter()
+                .copied()
+                .filter(|&v| v < nv)
+                .collect::<BTreeSet<_>>();
+            for v in distinct {
+                let slot = inc_cursor[v];
+                inc_cells[slot] = ci;
+                inc_cursor[v] = slot + 1;
             }
         }
     }
-    let mut connections = vec![Vec::<(usize, usize)>::new(); mesh.vertices.len()];
-    for (&(a, b), edge_incidents) in edge_cells {
-        for (index, &left) in edge_incidents.iter().enumerate() {
-            for &right in &edge_incidents[index + 1..] {
-                connections[a].push((left, right));
-                connections[b].push((left, right));
-            }
+
+    let mut conn_counts = vec![0u32; nv];
+    let mut conn_total = 0usize;
+    for e in &edges.edges {
+        if e.count >= 2 {
+            let c = e.count as usize;
+            let pairs = c * (c - 1) / 2;
+            conn_counts[e.v0] += pairs as u32;
+            conn_counts[e.v1] += pairs as u32;
+            conn_total += pairs * 2;
         }
     }
-    let mut broken = Vec::new();
-    for (vertex, cells) in incidents.iter().enumerate() {
-        if cells.len() <= 1 {
-            continue;
-        }
-        let start = cells[0];
-        let mut seen = BTreeSet::from([start]);
-        let mut queue = VecDeque::from([start]);
-        while let Some(ci) = queue.pop_front() {
-            for &(left, right) in &connections[vertex] {
-                let next = if left == ci {
-                    right
-                } else if right == ci {
-                    left
-                } else {
-                    continue;
-                };
-                if seen.insert(next) {
-                    queue.push_back(next);
+    let mut conn_offsets = vec![0usize; nv + 1];
+    for v in 0..nv {
+        conn_offsets[v + 1] = conn_offsets[v] + conn_counts[v] as usize;
+    }
+    let mut conn_cursor = conn_offsets[..nv].to_vec();
+    let mut conn_pairs = vec![(0u32, 0u32); conn_total];
+    for e in &edges.edges {
+        match e.count {
+            0 | 1 => {}
+            2 => {
+                let pair = (e.first_cell as u32, e.second_cell as u32);
+                let sa = conn_cursor[e.v0];
+                conn_pairs[sa] = pair;
+                conn_cursor[e.v0] = sa + 1;
+                let sb = conn_cursor[e.v1];
+                conn_pairs[sb] = pair;
+                conn_cursor[e.v1] = sb + 1;
+            }
+            n => {
+                let start = e.overflow_start as usize;
+                let slice = &edges.overflow_cells[start..start + n as usize];
+                for (index, &left) in slice.iter().enumerate() {
+                    for &right in &slice[index + 1..] {
+                        let pair = (left as u32, right as u32);
+                        let sa = conn_cursor[e.v0];
+                        conn_pairs[sa] = pair;
+                        conn_cursor[e.v0] = sa + 1;
+                        let sb = conn_cursor[e.v1];
+                        conn_pairs[sb] = pair;
+                        conn_cursor[e.v1] = sb + 1;
+                    }
                 }
             }
         }
-        if seen.len() != cells.len() {
-            broken.push((vertex, start));
-        }
     }
-    broken
+
+    (0..nv)
+        .into_par_iter()
+        .filter_map(|vertex| {
+            let cells = &inc_cells[inc_offsets[vertex]..inc_offsets[vertex + 1]];
+            if cells.len() <= 1 {
+                return None;
+            }
+            let conns = &conn_pairs[conn_offsets[vertex]..conn_offsets[vertex + 1]];
+            let start = cells[0] as u32;
+            if cells.len() <= 16 {
+                let mut seen = [0u32; 16];
+                let mut seen_len = 1usize;
+                seen[0] = start;
+                let mut q_head = 0usize;
+                while q_head < seen_len {
+                    let ci = seen[q_head];
+                    q_head += 1;
+                    for &(left, right) in conns {
+                        let next = if left == ci {
+                            right
+                        } else if right == ci {
+                            left
+                        } else {
+                            continue;
+                        };
+                        if !seen[..seen_len].contains(&next) && seen_len < 16 {
+                            seen[seen_len] = next;
+                            seen_len += 1;
+                        }
+                    }
+                }
+                (seen_len != cells.len()).then_some((vertex, start as usize))
+            } else {
+                let mut seen = BTreeSet::from([start]);
+                let mut queue = VecDeque::from([start]);
+                while let Some(ci) = queue.pop_front() {
+                    for &(left, right) in conns {
+                        let next = if left == ci {
+                            right
+                        } else if right == ci {
+                            left
+                        } else {
+                            continue;
+                        };
+                        if seen.insert(next) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+                (seen.len() != cells.len()).then_some((vertex, start as usize))
+            }
+        })
+        .collect()
 }
 
 pub fn non_manifold_vertex_fan_count(mesh: &QualityMeshInput) -> usize {
@@ -428,32 +833,40 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_indices(&self) -> Vec<TopologyIssue> {
+        let nv = self.nv();
+        let nc = self.nc();
+        let bad_cells: Vec<usize> = (0..nc)
+            .into_par_iter()
+            .filter(|&ci| {
+                let cell = &self.mesh.cells[ci];
+                cell.vertices.iter().any(|&v| v >= nv) || cell.neighbors.iter().any(|&n| n >= nc)
+            })
+            .collect();
         let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
+        let mut bad_vertex_count = 0usize;
+        for ci in bad_cells {
+            let cell = &self.mesh.cells[ci];
             for &v in &cell.vertices {
-                if v >= self.nv() {
-                    push_capped(
-                        &mut issues,
-                        0,
-                        TopologyIssue::new(
-                            TopologyIssueType::InvalidVertexIndex,
-                            Some(ci),
-                            None,
-                            Some(v),
-                            format!("cell {ci} uses vertex {v} (>= {})", self.nv()),
-                            "drop the cell or remap to a valid vertex index",
-                        ),
-                    );
+                if v >= nv && bad_vertex_count < MAX_ISSUES_PER_TYPE {
+                    bad_vertex_count += 1;
+                    issues.push(TopologyIssue::new(
+                        TopologyIssueType::InvalidVertexIndex,
+                        Some(ci),
+                        None,
+                        Some(v),
+                        format!("cell {ci} uses vertex {v} (>= {nv})"),
+                        "drop the cell or remap to a valid vertex index",
+                    ));
                 }
             }
             for &n in &cell.neighbors {
-                if n >= self.nc() {
+                if n >= nc {
                     issues.push(TopologyIssue::new(
                         TopologyIssueType::InvalidCellIndex,
                         Some(ci),
                         None,
                         None,
-                        format!("cell {ci} lists neighbor {n} (>= {})", self.nc()),
+                        format!("cell {ci} lists neighbor {n} (>= {nc})"),
                         "drop the stale neighbor id",
                     ));
                 }
@@ -468,13 +881,30 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_dangling_edges(&self) -> Vec<TopologyIssue> {
+        let nv = self.nv();
+        let bad_cells: Vec<usize> = (0..self.nc())
+            .into_par_iter()
+            .filter(|&ci| {
+                let cell = &self.mesh.cells[ci];
+                let m = cell.vertices.len();
+                (0..m).any(|k| {
+                    let a = cell.vertices[k];
+                    let b = cell.vertices[(k + 1) % m];
+                    a >= nv || b >= nv || a == b
+                })
+            })
+            .collect();
         let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
+        for ci in bad_cells {
+            if issues.len() >= MAX_ISSUES_PER_TYPE {
+                break;
+            }
+            let cell = &self.mesh.cells[ci];
             let m = cell.vertices.len();
             for k in 0..m {
                 let a = cell.vertices[k];
                 let b = cell.vertices[(k + 1) % m];
-                if a >= self.nv() || b >= self.nv() || a == b {
+                if a >= nv || b >= nv || a == b {
                     push_capped(
                         &mut issues,
                         0,
@@ -494,16 +924,16 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_duplicate_edges(&self) -> Vec<TopologyIssue> {
-        self.validate_duplicate_edges_from_edges(&valid_edge_cells(self.mesh))
+        self.validate_duplicate_edges_from_edges(&CompactEdgeTable::build(self.mesh))
     }
 
-    fn validate_duplicate_edges_from_edges(
-        &self,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
-    ) -> Vec<TopologyIssue> {
+    fn validate_duplicate_edges_from_edges(&self, edges: &CompactEdgeTable) -> Vec<TopologyIssue> {
         let mut issues = Vec::new();
-        for (&edge, cells) in edge_cells {
-            if cells.len() > 2 {
+        for e in &edges.edges {
+            if e.count > 2 {
+                let mut tmp = [0usize; 2];
+                let cells = edges.entry_cells(e, &mut tmp);
+                let edge = (e.v0, e.v1);
                 push_capped(
                     &mut issues,
                     0,
@@ -519,124 +949,193 @@ impl<'a> MeshTopologyValidator<'a> {
                         "split / rebuild the non-manifold edge",
                     ),
                 );
+                if issues.len() >= MAX_ISSUES_PER_TYPE {
+                    break;
+                }
             }
         }
         issues
     }
 
     pub fn validate_shared_edge_orientation(&self) -> Vec<TopologyIssue> {
-        type EdgeKey = (usize, usize);
-        type DirectedEdgeUse = (usize, usize, usize);
-        let mut edge_orientations: BTreeMap<EdgeKey, Vec<DirectedEdgeUse>> = BTreeMap::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
-            let m = cell.vertices.len();
-            for k in 0..m {
-                let a = cell.vertices[k];
-                let b = cell.vertices[(k + 1) % m];
-                if a < self.nv() && b < self.nv() && a != b {
-                    edge_orientations
-                        .entry(edge_key(a, b))
-                        .or_default()
-                        .push((ci, a, b));
-                }
-            }
-        }
+        self.validate_shared_edge_orientation_from_edges(&CompactEdgeTable::build(self.mesh))
+    }
+
+    fn validate_shared_edge_orientation_from_edges(
+        &self,
+        edges: &CompactEdgeTable,
+    ) -> Vec<TopologyIssue> {
         let mut issues = Vec::new();
-        for (edge, occ) in edge_orientations {
-            if occ.len() == 2 && occ[0].1 == occ[1].1 && occ[0].2 == occ[1].2 {
+        for e in &edges.edges {
+            if e.same_direction {
+                let edge = (e.v0, e.v1);
                 push_capped(
                     &mut issues,
                     0,
                     TopologyIssue::new(
                         TopologyIssueType::MisorientedSharedEdge,
-                        Some(occ[0].0),
+                        Some(e.first_cell),
                         Some(edge),
                         None,
                         format!(
                             "edge {edge:?} has the same direction in cells {} and {}",
-                            occ[0].0, occ[1].0
+                            e.first_cell, e.second_cell
                         ),
                         "rewind one incident cell so shared edges are opposite",
                     ),
                 );
+                if issues.len() >= MAX_ISSUES_PER_TYPE {
+                    break;
+                }
             }
         }
         issues
     }
 
     pub fn validate_closed_cell_neighbors(&self) -> Vec<TopologyIssue> {
-        self.validate_closed_cell_neighbors_from_edges(&valid_edge_cells(self.mesh))
+        self.validate_closed_cell_neighbors_from_edges(&CompactEdgeTable::build(self.mesh))
     }
 
     fn validate_closed_cell_neighbors_from_edges(
         &self,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+        edges: &CompactEdgeTable,
     ) -> Vec<TopologyIssue> {
-        let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
-            let m = cell.vertices.len();
-            if m < 3 {
-                continue;
-            }
-            let mut derived = Vec::new();
-            let mut closed = true;
-            for k in 0..m {
-                let a = cell.vertices[k];
-                let b = cell.vertices[(k + 1) % m];
-                let Some(cells) = edge_cells.get(&edge_key(a, b)) else {
-                    closed = false;
-                    break;
-                };
-                if cells.len() != 2 {
-                    closed = false;
-                    break;
+        let nc = self.nc();
+        let bad_cells: Vec<usize> = (0..nc)
+            .into_par_iter()
+            .filter(|&ci| {
+                let cell = &self.mesh.cells[ci];
+                let m = cell.vertices.len();
+                if m < 3 {
+                    return false;
                 }
-                if let Some(&other) = cells.iter().find(|&&other| other != ci) {
+                if m <= 16 {
+                    let mut derived = [0usize; 16];
+                    let mut dlen = 0usize;
+                    for k in 0..m {
+                        let a = cell.vertices[k];
+                        let b = cell.vertices[(k + 1) % m];
+                        let Some(entry) = edges.get(a, b) else {
+                            return false;
+                        };
+                        let Some(other) = edges.entry_single_other_cell(entry, ci) else {
+                            return false;
+                        };
+                        if !derived[..dlen].contains(&other) {
+                            derived[dlen] = other;
+                            dlen += 1;
+                        }
+                    }
+                    derived[..dlen].sort_unstable();
+                    if cell.neighbors.len() <= 16 {
+                        let mut declared = [0usize; 16];
+                        let mut nlen = 0usize;
+                        for &nb in &cell.neighbors {
+                            if nb < nc && nb != ci {
+                                declared[nlen] = nb;
+                                nlen += 1;
+                            }
+                        }
+                        declared[..nlen].sort_unstable();
+                        // Fast dedup compare
+                        let mut dedup_len = 0usize;
+                        for i in 0..nlen {
+                            if dedup_len == 0 || declared[i] != declared[dedup_len - 1] {
+                                declared[dedup_len] = declared[i];
+                                dedup_len += 1;
+                            }
+                        }
+                        return declared[..dedup_len] != derived[..dlen];
+                    }
+                }
+                let mut derived = Vec::with_capacity(m);
+                for k in 0..m {
+                    let a = cell.vertices[k];
+                    let b = cell.vertices[(k + 1) % m];
+                    let Some(entry) = edges.get(a, b) else {
+                        return false;
+                    };
+                    let Some(other) = edges.entry_single_other_cell(entry, ci) else {
+                        return false;
+                    };
                     if !derived.contains(&other) {
                         derived.push(other);
                     }
-                } else {
-                    closed = false;
-                    break;
                 }
-            }
-            if !closed {
-                continue;
+                derived.sort_unstable();
+                let mut declared: Vec<usize> = cell
+                    .neighbors
+                    .iter()
+                    .copied()
+                    .filter(|&nb| nb < nc && nb != ci)
+                    .collect();
+                declared.sort_unstable();
+                declared.dedup();
+                declared != derived
+            })
+            .collect();
+
+        let mut issues = Vec::new();
+        for ci in bad_cells.into_iter().take(MAX_ISSUES_PER_TYPE) {
+            let cell = &self.mesh.cells[ci];
+            let m = cell.vertices.len();
+            let mut derived = Vec::with_capacity(m);
+            for k in 0..m {
+                let a = cell.vertices[k];
+                let b = cell.vertices[(k + 1) % m];
+                if let Some(entry) = edges.get(a, b) {
+                    if let Some(other) = edges.entry_single_other_cell(entry, ci) {
+                        if !derived.contains(&other) {
+                            derived.push(other);
+                        }
+                    }
+                }
             }
             derived.sort_unstable();
             let mut declared: Vec<usize> = cell
                 .neighbors
                 .iter()
                 .copied()
-                .filter(|&nb| nb < self.nc() && nb != ci)
+                .filter(|&nb| nb < nc && nb != ci)
                 .collect();
             declared.sort_unstable();
             declared.dedup();
-            if declared != derived {
-                push_capped(
-                    &mut issues,
-                    0,
-                    TopologyIssue::new(
-                        TopologyIssueType::NeighborDegreeMismatch,
-                        Some(ci),
-                        None,
-                        None,
-                        format!(
-                            "cell {ci} declares neighbors {declared:?} but edge topology gives {derived:?}"
-                        ),
-                        "derive neighbors from shared edges or fix the stale neighbor list",
+            push_capped(
+                &mut issues,
+                0,
+                TopologyIssue::new(
+                    TopologyIssueType::NeighborDegreeMismatch,
+                    Some(ci),
+                    None,
+                    None,
+                    format!(
+                        "cell {ci} declares neighbors {declared:?} but edge topology gives {derived:?}"
                     ),
-                );
-            }
+                    "derive neighbors from shared edges or fix the stale neighbor list",
+                ),
+            );
         }
         issues
     }
 
     pub fn validate_neighbors(&self) -> Vec<TopologyIssue> {
+        let nc = self.nc();
+        let bad_cells: Vec<usize> = (0..nc)
+            .into_par_iter()
+            .filter(|&ci| {
+                self.mesh.cells[ci]
+                    .neighbors
+                    .iter()
+                    .any(|&nb| nb < nc && !self.mesh.cells[nb].neighbors.contains(&ci))
+            })
+            .collect();
         let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
-            for &nb in &cell.neighbors {
-                if nb < self.nc() && !self.mesh.cells[nb].neighbors.contains(&ci) {
+        for ci in bad_cells {
+            if issues.len() >= MAX_ISSUES_PER_TYPE {
+                break;
+            }
+            for &nb in &self.mesh.cells[ci].neighbors {
+                if nb < nc && !self.mesh.cells[nb].neighbors.contains(&ci) {
                     push_capped(
                         &mut issues,
                         0,
@@ -659,95 +1158,102 @@ impl<'a> MeshTopologyValidator<'a> {
 
     /// Each cell must canonical at least 3 distinct, in-range vertices.
     pub fn validate_cell_vertex_incidence(&self) -> Vec<TopologyIssue> {
+        let nv = self.nv();
+        let bad_cells: Vec<usize> = (0..self.nc())
+            .into_par_iter()
+            .filter(|&ci| !cell_has_at_least_3_distinct_valid(&self.mesh.cells[ci], nv))
+            .collect();
         let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
+        for ci in bad_cells.into_iter().take(MAX_ISSUES_PER_TYPE) {
             let mut distinct = Vec::new();
-            for &v in &cell.vertices {
-                if v < self.nv() && !distinct.contains(&v) {
+            for &v in &self.mesh.cells[ci].vertices {
+                if v < nv && !distinct.contains(&v) {
                     distinct.push(v);
                 }
             }
-            if distinct.len() < 3 {
-                push_capped(
-                    &mut issues,
-                    0,
-                    TopologyIssue::new(
-                        TopologyIssueType::CellVertexIncidence,
-                        Some(ci),
-                        None,
-                        None,
-                        format!(
-                            "cell {ci} has only {} distinct valid vertices",
-                            distinct.len()
-                        ),
-                        "drop the degenerate cell",
+            push_capped(
+                &mut issues,
+                0,
+                TopologyIssue::new(
+                    TopologyIssueType::CellVertexIncidence,
+                    Some(ci),
+                    None,
+                    None,
+                    format!(
+                        "cell {ci} has only {} distinct valid vertices",
+                        distinct.len()
                     ),
-                );
-            }
+                    "drop the degenerate cell",
+                ),
+            );
         }
         issues
     }
 
     pub fn validate_polygon_edge_counts(&self) -> Vec<TopologyIssue> {
+        let bad_cells: Vec<usize> = (0..self.nc())
+            .into_par_iter()
+            .filter(|&ci| self.mesh.cells[ci].vertices.len() < 3)
+            .collect();
         let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
-            if cell.vertices.len() < 3 {
-                push_capped(
-                    &mut issues,
-                    0,
-                    TopologyIssue::new(
-                        TopologyIssueType::AbnormalPolygonEdgeCount,
-                        Some(ci),
-                        None,
-                        None,
-                        format!("cell {ci} has {} edges (< 3)", cell.vertices.len()),
-                        "drop or rebuild the polygon",
-                    ),
-                );
-            }
+        for ci in bad_cells.into_iter().take(MAX_ISSUES_PER_TYPE) {
+            let cell = &self.mesh.cells[ci];
+            push_capped(
+                &mut issues,
+                0,
+                TopologyIssue::new(
+                    TopologyIssueType::AbnormalPolygonEdgeCount,
+                    Some(ci),
+                    None,
+                    None,
+                    format!("cell {ci} has {} edges (< 3)", cell.vertices.len()),
+                    "drop or rebuild the polygon",
+                ),
+            );
         }
         issues
     }
 
     pub fn validate_orphan_cells(&self) -> Vec<TopologyIssue> {
-        self.validate_orphan_cells_from_edges(&valid_edge_cells(self.mesh))
+        self.validate_orphan_cells_from_edges(&CompactEdgeTable::build(self.mesh))
     }
 
-    fn validate_orphan_cells_from_edges(
-        &self,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
-    ) -> Vec<TopologyIssue> {
+    fn validate_orphan_cells_from_edges(&self, edges: &CompactEdgeTable) -> Vec<TopologyIssue> {
+        let nv = self.nv();
+        let bad_cells: Vec<usize> = (0..self.nc())
+            .into_par_iter()
+            .filter(|&ci| {
+                let cell = &self.mesh.cells[ci];
+                let m = cell.vertices.len();
+                if m < 3 {
+                    return false;
+                }
+                !(0..m).any(|k| {
+                    let a = cell.vertices[k];
+                    let b = cell.vertices[(k + 1) % m];
+                    a < nv
+                        && b < nv
+                        && a != b
+                        && edges
+                            .get(a, b)
+                            .is_some_and(|e| edges.entry_has_other_cell(e, ci))
+                })
+            })
+            .collect();
         let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
-            if cell.vertices.len() < 3 {
-                continue;
-            }
-            let m = cell.vertices.len();
-            let shares = (0..m).any(|k| {
-                let a = cell.vertices[k];
-                let b = cell.vertices[(k + 1) % m];
-                a < self.nv()
-                    && b < self.nv()
-                    && a != b
-                    && edge_cells
-                        .get(&edge_key(a, b))
-                        .map(|cs| cs.iter().any(|&o| o != ci))
-                        .unwrap_or(false)
-            });
-            if !shares {
-                push_capped(
-                    &mut issues,
-                    0,
-                    TopologyIssue::new(
-                        TopologyIssueType::OrphanCell,
-                        Some(ci),
-                        None,
-                        None,
-                        format!("cell {ci} shares no edge with any other cell"),
-                        "reconnect or drop the isolated cell",
-                    ),
-                );
-            }
+        for ci in bad_cells.into_iter().take(MAX_ISSUES_PER_TYPE) {
+            push_capped(
+                &mut issues,
+                0,
+                TopologyIssue::new(
+                    TopologyIssueType::OrphanCell,
+                    Some(ci),
+                    None,
+                    None,
+                    format!("cell {ci} shares no edge with any other cell"),
+                    "reconnect or drop the isolated cell",
+                ),
+            );
         }
         issues
     }
@@ -757,7 +1263,7 @@ impl<'a> MeshTopologyValidator<'a> {
         let with = self
             .mesh
             .cells
-            .iter()
+            .par_iter()
             .filter(|c| c.refine_level.is_some())
             .count();
         let mut issues = Vec::new();
@@ -778,19 +1284,36 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_transition_continuity(&self) -> Vec<TopologyIssue> {
+        let max_jump = self.max_adjacent_level_jump;
+        let bad_cells: Vec<usize> = (0..self.nc())
+            .into_par_iter()
+            .filter(|&ci| {
+                let cell = &self.mesh.cells[ci];
+                let Some(la) = cell.refine_level else {
+                    return false;
+                };
+                cell.neighbors.iter().any(|&nb| {
+                    self.mesh
+                        .cells
+                        .get(nb)
+                        .and_then(|o| o.refine_level)
+                        .is_some_and(|lb| la.abs_diff(lb) > max_jump)
+                })
+            })
+            .collect();
         let mut issues = Vec::new();
-        for (ci, cell) in self.mesh.cells.iter().enumerate() {
-            let Some(la) = cell.refine_level else {
+        for ci in bad_cells {
+            if issues.len() >= MAX_ISSUES_PER_TYPE {
+                break;
+            }
+            let Some(la) = self.mesh.cells[ci].refine_level else {
                 continue;
             };
-            for &nb in &cell.neighbors {
-                let Some(other) = self.mesh.cells.get(nb) else {
+            for &nb in &self.mesh.cells[ci].neighbors {
+                let Some(lb) = self.mesh.cells.get(nb).and_then(|o| o.refine_level) else {
                     continue;
                 };
-                let Some(lb) = other.refine_level else {
-                    continue;
-                };
-                if la.abs_diff(lb) > self.max_adjacent_level_jump {
+                if la.abs_diff(lb) > max_jump {
                     push_capped(
                         &mut issues,
                         0,
@@ -800,9 +1323,8 @@ impl<'a> MeshTopologyValidator<'a> {
                             None,
                             None,
                             format!(
-                                "cells {ci}/{nb} differ by {} refinement levels (> {})",
-                                la.abs_diff(lb),
-                                self.max_adjacent_level_jump
+                                "cells {ci}/{nb} differ by {} refinement levels (> {max_jump})",
+                                la.abs_diff(lb)
                             ),
                             "insert transition cells or smooth target levels",
                         ),
@@ -814,14 +1336,13 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_connected_components(&self) -> Vec<TopologyIssue> {
-        self.validate_connected_components_from_edges(&valid_edge_cells(self.mesh))
+        let edges = CompactEdgeTable::build(self.mesh);
+        self.validate_connected_components_count(connected_component_count_from_edges(
+            self.mesh, &edges,
+        ))
     }
 
-    fn validate_connected_components_from_edges(
-        &self,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
-    ) -> Vec<TopologyIssue> {
-        let count = connected_component_count_from_edges(self.mesh, edge_cells);
+    fn validate_connected_components_count(&self, count: usize) -> Vec<TopologyIssue> {
         if count <= 1 {
             return Vec::new();
         }
@@ -836,15 +1357,18 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_non_manifold_vertex_fans(&self) -> Vec<TopologyIssue> {
-        self.validate_non_manifold_vertex_fans_from_edges(&valid_edge_cells(self.mesh))
+        let edges = CompactEdgeTable::build(self.mesh);
+        self.validate_non_manifold_vertex_fans_list(&non_manifold_vertex_fans_from_edges(
+            self.mesh, &edges,
+        ))
     }
 
-    fn validate_non_manifold_vertex_fans_from_edges(
+    fn validate_non_manifold_vertex_fans_list(
         &self,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+        fans: &[(usize, usize)],
     ) -> Vec<TopologyIssue> {
-        non_manifold_vertex_fans_from_edges(self.mesh, edge_cells)
-            .into_iter()
+        fans.iter()
+            .copied()
             .take(MAX_ISSUES_PER_TYPE)
             .map(|(vertex, cell)| {
                 TopologyIssue::new(
@@ -883,22 +1407,21 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_genus_zero_euler(&self) -> Vec<TopologyIssue> {
-        let edge_cells = valid_edge_cells(self.mesh);
-        let boundary = boundary_topology_from_edges(&edge_cells);
-        self.genus_zero_euler_issues(&boundary, &edge_cells)
+        let edges = CompactEdgeTable::build(self.mesh);
+        let boundary = boundary_topology_from_edges(&edges);
+        self.genus_zero_euler_issues(&boundary, &edges)
     }
 
     fn genus_zero_euler_issues(
         &self,
         boundary: &BoundaryTopology,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+        edges: &CompactEdgeTable,
     ) -> Vec<TopologyIssue> {
-        let Some(expected) =
-            genus_zero_euler_expectation_from_edges(self.mesh, boundary, edge_cells)
+        let Some(expected) = genus_zero_euler_expectation_from_edges(self.mesh, boundary, edges)
         else {
             return Vec::new();
         };
-        let actual = euler_characteristic_from_edges(self.mesh, edge_cells);
+        let actual = euler_characteristic_from_edges(self.mesh, edges);
         if actual == expected {
             return Vec::new();
         }
@@ -909,7 +1432,7 @@ impl<'a> MeshTopologyValidator<'a> {
             None,
             format!(
                 "Euler characteristic {actual} differs from genus-zero boundary expectation {expected} (components={}, boundary_loops={})",
-                connected_component_count_from_edges(self.mesh, edge_cells),
+                connected_component_count_from_edges(self.mesh, edges),
                 boundary.loops.len()
             ),
             "repair missing/duplicate cells or boundary connectivity",
@@ -917,44 +1440,82 @@ impl<'a> MeshTopologyValidator<'a> {
     }
 
     pub fn validate_boundary_contract(&self) -> Vec<TopologyIssue> {
-        self.validate_boundary_contract_from_edges(&valid_edge_cells(self.mesh))
+        self.validate_boundary_contract_from_edges(&CompactEdgeTable::build(self.mesh))
     }
 
     fn validate_boundary_contract_from_edges(
         &self,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+        edges: &CompactEdgeTable,
     ) -> Vec<TopologyIssue> {
-        let boundary = boundary_topology_from_edges(edge_cells);
-        let mut issues = self.boundary_degree_issues(&boundary);
-        issues.extend(self.genus_zero_euler_issues(&boundary, edge_cells));
+        let pre = PrecomputedTopology::compute(self.mesh, edges);
+        self.validate_boundary_contract_from_precomputed(edges, &pre)
+    }
+
+    fn validate_boundary_contract_from_precomputed(
+        &self,
+        edges: &CompactEdgeTable,
+        pre: &PrecomputedTopology,
+    ) -> Vec<TopologyIssue> {
+        let mut issues = self.boundary_degree_issues(&pre.boundary);
+        if !self.mesh.cells.is_empty()
+            && pre.boundary.invalid_vertex_degrees.is_empty()
+            && !self
+                .mesh
+                .cells
+                .par_iter()
+                .any(|cell| !cell_has_all_distinct_valid(cell, self.nv()))
+            && !edges.edges.par_iter().any(|e| e.count > 2)
+            && pre.non_manifold_fans.is_empty()
+        {
+            if let Ok(loops) = isize::try_from(pre.boundary.loops.len()) {
+                let expected = 2 * pre.components as isize - loops;
+                if pre.euler != expected {
+                    issues.push(TopologyIssue::new(
+                        TopologyIssueType::EulerCharacteristicMismatch,
+                        None,
+                        None,
+                        None,
+                        format!(
+                            "Euler characteristic {} differs from genus-zero boundary expectation {expected} (components={}, boundary_loops={})",
+                            pre.euler,
+                            pre.components,
+                            pre.boundary.loops.len()
+                        ),
+                        "repair missing/duplicate cells or boundary connectivity",
+                    ));
+                }
+            }
+        }
         issues
     }
 
     /// Run every validator. Issues are capped per type ([`MAX_ISSUES_PER_TYPE`]).
     pub fn validate_all(&self) -> Vec<TopologyIssue> {
-        self.validate_all_from_edges(&valid_edge_cells(self.mesh))
+        let edges = CompactEdgeTable::build(self.mesh);
+        let pre = PrecomputedTopology::compute(self.mesh, &edges);
+        self.validate_all_from_precomputed(&edges, &pre)
     }
 
-    // Incidences must use valid, non-degenerate edges in cell/ring traversal order.
-    pub(crate) fn validate_all_from_edges(
+    pub(crate) fn validate_all_from_precomputed(
         &self,
-        edge_cells: &BTreeMap<(usize, usize), Vec<usize>>,
+        edges: &CompactEdgeTable,
+        pre: &PrecomputedTopology,
     ) -> Vec<TopologyIssue> {
         let mut all = Vec::new();
         all.extend(self.validate_indices());
         all.extend(self.validate_dangling_edges());
-        all.extend(self.validate_duplicate_edges_from_edges(edge_cells));
-        all.extend(self.validate_shared_edge_orientation());
-        all.extend(self.validate_closed_cell_neighbors_from_edges(edge_cells));
+        all.extend(self.validate_duplicate_edges_from_edges(edges));
+        all.extend(self.validate_shared_edge_orientation_from_edges(edges));
+        all.extend(self.validate_closed_cell_neighbors_from_edges(edges));
         all.extend(self.validate_neighbors());
         all.extend(self.validate_cell_vertex_incidence());
         all.extend(self.validate_polygon_edge_counts());
-        all.extend(self.validate_orphan_cells_from_edges(edge_cells));
+        all.extend(self.validate_orphan_cells_from_edges(edges));
         all.extend(self.validate_refinement_levels());
         all.extend(self.validate_transition_continuity());
-        all.extend(self.validate_connected_components_from_edges(edge_cells));
-        all.extend(self.validate_non_manifold_vertex_fans_from_edges(edge_cells));
-        all.extend(self.validate_boundary_contract_from_edges(edge_cells));
+        all.extend(self.validate_connected_components_count(pre.components));
+        all.extend(self.validate_non_manifold_vertex_fans_list(&pre.non_manifold_fans));
+        all.extend(self.validate_boundary_contract_from_precomputed(edges, pre));
         all
     }
 }
@@ -1551,5 +2112,59 @@ mod tests {
         assert!(json.contains("earthmesh_repair_report"));
         assert!(json.contains("enforce_max_adjacent_level_jump"));
         assert!(report.to_md().contains("Repair report"));
+    }
+
+    #[test]
+    fn compact_edge_table_matches_manifold_boundary_nonmanifold_and_fan_cases() {
+        let two = two_square_mesh();
+        let table = CompactEdgeTable::build(&two);
+        assert_eq!(table.len(), 7);
+        let shared = table.get(1, 2).expect("shared edge");
+        assert_eq!(shared.count, 2);
+        assert!(!shared.same_direction);
+        let mut reversed = two.clone();
+        reversed.cells[1].vertices.reverse();
+        let rev_table = CompactEdgeTable::build(&reversed);
+        assert!(rev_table.get(1, 2).expect("shared edge").same_direction);
+        let boundary = boundary_topology_from_edges(&table);
+        assert_eq!(boundary.edge_count, 6);
+        assert_eq!(boundary.loops.len(), 1);
+        assert_eq!(connected_component_count_from_edges(&two, &table), 1);
+
+        let nonmanifold = QualityMeshInput {
+            vertices: vec![
+                Point::new(0.0, 0.0),
+                Point::new(1.0, 0.0),
+                Point::new(0.5, 1.0),
+                Point::new(0.5, -1.0),
+                Point::new(0.5, 2.0),
+            ],
+            cells: vec![
+                QualityCell {
+                    vertices: vec![0, 1, 2],
+                    refine_level: Some(0),
+                    neighbors: vec![],
+                },
+                QualityCell {
+                    vertices: vec![0, 1, 3],
+                    refine_level: Some(0),
+                    neighbors: vec![],
+                },
+                QualityCell {
+                    vertices: vec![0, 1, 4],
+                    refine_level: Some(0),
+                    neighbors: vec![],
+                },
+            ],
+        };
+        let nm_table = CompactEdgeTable::build(&nonmanifold);
+        let tri_edge = nm_table.get(0, 1).expect("edge 0-1");
+        assert_eq!(tri_edge.count, 3);
+        let mut buf = [0usize; 2];
+        assert_eq!(nm_table.entry_cells(tri_edge, &mut buf), &[0, 1, 2]);
+        assert!(MeshTopologyValidator::new(&nonmanifold)
+            .validate_all()
+            .iter()
+            .any(|i| i.issue_type == TopologyIssueType::DuplicateEdge));
     }
 }

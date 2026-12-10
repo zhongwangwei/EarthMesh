@@ -14,6 +14,7 @@ use earthmesh_geometry::{
     haversine_km, try_spherical_polygon_area, Point, SphericalArea, SphericalPolygonError,
     SphericalWinding, EARTH_RADIUS_KM,
 };
+use rayon::prelude::*;
 
 pub mod coupling;
 pub mod domain;
@@ -1018,15 +1019,6 @@ fn supports_local_shape_metrics(ring: &[Point]) -> bool {
         })
 }
 
-/// Sorted, deduplicated edge key for a vertex pair.
-fn edge_key(a: usize, b: usize) -> (usize, usize) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
 fn triangle_quality(lens: &[f64]) -> Option<(f64, f64)> {
     if lens.len() != 3 || lens.iter().any(|v| *v <= 0.0) {
         return None;
@@ -1074,6 +1066,56 @@ pub fn compute(input: &QualityMeshInput, thresholds: &QualityThresholds) -> Mesh
     compute_with_options(input, thresholds, QualityComputationOptions::default())
 }
 
+struct CellEvalResult {
+    refine_level: Option<u32>,
+    unique_vertices: u16,
+    invalid_vertex_indices: u32,
+    dangling_edges: u32,
+    invalid_cell_indices: u32,
+    edge_len_count: u32,
+    edge_len_min: f64,
+    edge_len_max: f64,
+    edge_len_sum: f64,
+    non_finite: bool,
+    self_intersection: bool,
+    invalid_polygon: bool,
+    zero_area: bool,
+    negative_area: bool,
+    area_km2: Option<f64>,
+    aspect_ratio: Option<f64>,
+    edge_cv: Option<f64>,
+    compactness: Option<f64>,
+    angle_deviation_deg: Option<f64>,
+    min_angle_deg: f64,
+    max_angle_deg: f64,
+    eta: Option<f64>,
+    nsr: Option<f64>,
+    local_shape_sample: bool,
+    local_shape_excluded: bool,
+}
+
+fn unique_vertex_count_fast(vertices: &[usize]) -> usize {
+    if vertices.len() <= 16 {
+        let mut uniq = [usize::MAX; 16];
+        let mut n = 0usize;
+        for &v in vertices {
+            if !uniq[..n].contains(&v) {
+                uniq[n] = v;
+                n += 1;
+            }
+        }
+        n
+    } else {
+        let mut seen = Vec::new();
+        for &v in vertices {
+            if !seen.contains(&v) {
+                seen.push(v);
+            }
+        }
+        seen.len()
+    }
+}
+
 /// Compute the full quality report with explicit domain topology context.
 pub fn compute_with_options(
     input: &QualityMeshInput,
@@ -1087,45 +1129,198 @@ pub fn compute_with_options(
     };
     let mut topo = TopologyMetrics::default();
 
-    let mut areas = Vec::new();
-    let mut edge_lengths = Vec::new();
-    let mut cell_edge_cvs = Vec::new();
-    let mut angle_deviations = Vec::new();
-    let mut triangle_etas = Vec::new();
-    let mut triangle_nsrs = Vec::new();
-    let mut aspects = Vec::new();
-    let mut compactnesses = Vec::new();
-    let mut cell_scales = vec![None; input.cells.len()];
-    let mut min_angle = f64::INFINITY;
-    let mut max_angle = f64::NEG_INFINITY;
-
-    // edge -> count of incident cells; track degenerate / invalid edges.
-    use std::collections::BTreeMap;
-    type EdgeKey = (usize, usize);
-    type DirectedEdgeUse = (usize, usize, usize);
-    let mut edge_cells: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-    let mut edge_orientations: BTreeMap<EdgeKey, Vec<DirectedEdgeUse>> = BTreeMap::new();
-    let mut refine_groups: BTreeMap<Option<u32>, RefineLevelAccumulator> = BTreeMap::new();
     let nv = input.vertices.len();
+    let nc = input.cells.len();
 
-    for (ci, cell) in input.cells.iter().enumerate() {
-        refine_groups
-            .entry(cell.refine_level)
-            .or_default()
-            .cell_count += 1;
-        let unique_idx: Vec<usize> = {
-            let mut seen = Vec::new();
+    let per_cell: Vec<CellEvalResult> = input
+        .cells
+        .par_iter()
+        .enumerate()
+        .map(|(ci, cell)| {
+            let unique_vertices =
+                unique_vertex_count_fast(&cell.vertices).min(u16::MAX as usize) as u16;
+            let mut invalid_vertex_indices = 0u32;
             for &i in &cell.vertices {
-                if !seen.contains(&i) {
-                    seen.push(i);
+                if i >= nv {
+                    invalid_vertex_indices += 1;
                 }
             }
-            seen
-        };
-        if unique_idx.len() < 3 {
+
+            let m = cell.vertices.len();
+            let mut dangling_edges = 0u32;
+            let mut edge_len_count = 0u32;
+            let mut edge_len_min = f64::INFINITY;
+            let mut edge_len_max = f64::NEG_INFINITY;
+            let mut edge_len_sum = 0.0f64;
+            for k in 0..m {
+                let a = cell.vertices[k];
+                let b = cell.vertices[(k + 1) % m];
+                if a >= nv || b >= nv || a == b {
+                    dangling_edges += 1;
+                    continue;
+                }
+                let (pa, pb) = (input.vertices[a], input.vertices[b]);
+                if pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite() {
+                    let len = haversine_km(pa, pb);
+                    edge_len_count += 1;
+                    edge_len_min = edge_len_min.min(len);
+                    edge_len_max = edge_len_max.max(len);
+                    edge_len_sum += len;
+                }
+            }
+
+            let mut invalid_cell_indices = 0u32;
+            for &n in &cell.neighbors {
+                if n >= nc || n == ci {
+                    invalid_cell_indices += 1;
+                }
+            }
+
+            let mut res = CellEvalResult {
+                refine_level: cell.refine_level,
+                unique_vertices,
+                invalid_vertex_indices,
+                dangling_edges,
+                invalid_cell_indices,
+                edge_len_count,
+                edge_len_min,
+                edge_len_max,
+                edge_len_sum,
+                non_finite: false,
+                self_intersection: false,
+                invalid_polygon: false,
+                zero_area: false,
+                negative_area: false,
+                area_km2: None,
+                aspect_ratio: None,
+                edge_cv: None,
+                compactness: None,
+                angle_deviation_deg: None,
+                min_angle_deg: f64::INFINITY,
+                max_angle_deg: f64::NEG_INFINITY,
+                eta: None,
+                nsr: None,
+                local_shape_sample: false,
+                local_shape_excluded: false,
+            };
+
+            let Some(ring) = cell_ring(input, cell) else {
+                return res;
+            };
+            let spherical = match try_spherical_polygon_area(&ring) {
+                Ok(area) => area,
+                Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => {
+                    res.non_finite = true;
+                    return res;
+                }
+                Err(SphericalPolygonError::SelfIntersection { .. }) => {
+                    res.self_intersection = true;
+                    res.invalid_polygon = true;
+                    return res;
+                }
+                Err(SphericalPolygonError::DegenerateArea) => {
+                    res.zero_area = true;
+                    return res;
+                }
+                Err(_) => {
+                    res.invalid_polygon = true;
+                    return res;
+                }
+            };
+            if spherical.winding == SphericalWinding::Clockwise {
+                res.negative_area = true;
+            }
+            let area = spherical.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM;
+            if !area.is_finite() || area <= 1.0e-12 {
+                res.zero_area = true;
+                return res;
+            }
+
+            res.area_km2 = Some(area);
+            let mut km_stack = [0.0f64; 16];
+            let mut km_heap = Vec::new();
+            let km_lens: &[f64] = if ring.len() <= 16 {
+                for k in 0..ring.len() {
+                    km_stack[k] = haversine_km(ring[k], ring[(k + 1) % ring.len()]);
+                }
+                &km_stack[..ring.len()]
+            } else {
+                km_heap.reserve(ring.len());
+                for k in 0..ring.len() {
+                    km_heap.push(haversine_km(ring[k], ring[(k + 1) % ring.len()]));
+                }
+                &km_heap
+            };
+            let emin = km_lens.iter().cloned().fold(f64::INFINITY, f64::min);
+            let emax = km_lens.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            if emin > 0.0 {
+                res.aspect_ratio = Some(emax / emin);
+            }
+            let edge_cv = Stat5::from_slice(km_lens).cv;
+            res.edge_cv = Some(edge_cv);
+            let area_sr = area / (EARTH_RADIUS_KM * EARTH_RADIUS_KM);
+            let perimeter_rad = km_lens.iter().sum::<f64>() / EARTH_RADIUS_KM;
+            if perimeter_rad > 0.0 {
+                res.compactness = Some(
+                    (area_sr * (4.0 * std::f64::consts::PI - area_sr) / perimeter_rad.powi(2))
+                        .clamp(0.0, 1.0),
+                );
+            }
+
+            let angles = interior_angles_deg(&ring, spherical.winding);
+            if !angles.is_empty() {
+                let ideal = (((ring.len() as f64 - 2.0) * std::f64::consts::PI + area_sr)
+                    / ring.len() as f64)
+                    .to_degrees();
+                let angle_deviation = angles
+                    .iter()
+                    .map(|ang| (ang - ideal).abs())
+                    .fold(0.0, f64::max);
+                res.angle_deviation_deg = Some(angle_deviation);
+                for angle in angles {
+                    res.min_angle_deg = res.min_angle_deg.min(angle);
+                    res.max_angle_deg = res.max_angle_deg.max(angle);
+                }
+            }
+
+            if supports_local_shape_metrics(&ring) {
+                if let Some((eta, nsr)) = triangle_quality(km_lens) {
+                    res.local_shape_sample = true;
+                    res.eta = Some(eta);
+                    res.nsr = Some(nsr);
+                }
+            } else {
+                res.local_shape_excluded = true;
+            }
+            res
+        })
+        .collect();
+
+    let mut areas = Vec::with_capacity(nc);
+    let mut cell_edge_cvs = Vec::with_capacity(nc);
+    let mut angle_deviations = Vec::with_capacity(nc);
+    let mut triangle_etas = Vec::new();
+    let mut triangle_nsrs = Vec::new();
+    let mut aspects = Vec::with_capacity(nc);
+    let mut compactnesses = Vec::with_capacity(nc);
+    let mut cell_scales = vec![None; nc];
+    let mut min_angle = f64::INFINITY;
+    let mut max_angle = f64::NEG_INFINITY;
+    let mut elen_count = 0usize;
+    let mut elen_min = f64::INFINITY;
+    let mut elen_max = f64::NEG_INFINITY;
+    let mut elen_sum = 0.0f64;
+
+    use std::collections::BTreeMap;
+    let mut refine_groups: BTreeMap<Option<u32>, RefineLevelAccumulator> = BTreeMap::new();
+
+    for (ci, r) in per_cell.iter().enumerate() {
+        let group = refine_groups.entry(r.refine_level).or_default();
+        group.cell_count += 1;
+        if r.unique_vertices < 3 {
             topo.abnormal_polygon_edge_count += 1;
         } else {
-            match unique_idx.len() {
+            match r.unique_vertices {
                 3 => topo.triangle_cell_count += 1,
                 4 => topo.quadrilateral_cell_count += 1,
                 5 => topo.pentagon_cell_count += 1,
@@ -1134,150 +1329,117 @@ pub fn compute_with_options(
                 _ => topo.other_polygon_cell_count += 1,
             }
         }
-        for &i in &cell.vertices {
-            if i >= nv {
-                topo.invalid_vertex_index_count += 1;
-            }
+        topo.invalid_vertex_index_count += r.invalid_vertex_indices as usize;
+        topo.dangling_edge_count += r.dangling_edges as usize;
+        topo.invalid_cell_index_count += r.invalid_cell_indices as usize;
+        if r.edge_len_count > 0 {
+            elen_count += r.edge_len_count as usize;
+            elen_min = elen_min.min(r.edge_len_min);
+            elen_max = elen_max.max(r.edge_len_max);
+            elen_sum += r.edge_len_sum;
         }
-        // edges
-        let m = cell.vertices.len();
-        for k in 0..m {
-            let a = cell.vertices[k];
-            let b = cell.vertices[(k + 1) % m];
-            if a >= nv || b >= nv {
-                topo.dangling_edge_count += 1;
-                continue;
-            }
-            if a == b {
-                topo.dangling_edge_count += 1;
-                continue;
-            }
-            let key = edge_key(a, b);
-            edge_cells.entry(key).or_default().push(ci);
-            edge_orientations.entry(key).or_default().push((ci, a, b));
-            // great-circle length; skip non-finite endpoints so one bad vertex
-            // cannot poison the edge-length mean/std with NaN.
-            let (pa, pb) = (input.vertices[a], input.vertices[b]);
-            if pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite() {
-                edge_lengths.push(haversine_km(pa, pb));
-            }
+        if r.non_finite {
+            geom.non_finite_cell_count += 1;
         }
-
-        // neighbor index validity (kept before the geometry block: that block
-        // may `continue` on non-finite cells and must not skip this check)
-        for &n in &cell.neighbors {
-            if n >= input.cells.len() || n == ci {
-                topo.invalid_cell_index_count += 1;
-            }
+        if r.self_intersection {
+            geom.self_intersection_count += 1;
         }
-
-        // per-cell geometry (only when ring is resolvable)
-        if let Some(ring) = cell_ring(input, cell) {
-            let spherical = match try_spherical_polygon_area(&ring) {
-                Ok(area) => area,
-                Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => {
-                    geom.non_finite_cell_count += 1;
-                    continue;
-                }
-                Err(SphericalPolygonError::SelfIntersection { .. }) => {
-                    geom.self_intersection_count += 1;
-                    geom.invalid_polygon_count += 1;
-                    continue;
-                }
-                Err(SphericalPolygonError::DegenerateArea) => {
-                    geom.zero_area_cell_count += 1;
-                    continue;
-                }
-                Err(_) => {
-                    geom.invalid_polygon_count += 1;
-                    continue;
-                }
-            };
-            if spherical.winding == SphericalWinding::Clockwise {
-                geom.negative_area_cell_count += 1;
+        if r.invalid_polygon {
+            geom.invalid_polygon_count += 1;
+        }
+        if r.zero_area {
+            geom.zero_area_cell_count += 1;
+        }
+        if r.negative_area {
+            geom.negative_area_cell_count += 1;
+        }
+        if let Some(area) = r.area_km2 {
+            cell_scales[ci] = Some(area.sqrt());
+            areas.push(area);
+            group.areas.push(area);
+            if let Some(aspect) = r.aspect_ratio {
+                aspects.push(aspect);
             }
-            let area = spherical.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM;
-            if !area.is_finite() || area <= 1.0e-12 {
-                geom.zero_area_cell_count += 1;
-            } else {
-                cell_scales[ci] = Some(area.sqrt());
-                areas.push(area);
-                let group = refine_groups.entry(cell.refine_level).or_default();
-                group.areas.push(area);
-                // aspect ratio = longest/shortest edge in great-circle km (the ratio is
-                // unit-free and, unlike planar lon/lat lengths, dateline/pole-safe).
-                let mut km_lens = Vec::new();
-                for k in 0..ring.len() {
-                    let p = ring[k];
-                    let q = ring[(k + 1) % ring.len()];
-                    km_lens.push(haversine_km(p, q));
+            if let Some(ecv) = r.edge_cv {
+                cell_edge_cvs.push(ecv);
+                group.edge_cvs.push(ecv);
+            }
+            if let Some(comp) = r.compactness {
+                compactnesses.push(comp);
+            }
+            if let Some(ang_dev) = r.angle_deviation_deg {
+                angle_deviations.push(ang_dev);
+                group.angle_deviations.push(ang_dev);
+            }
+            min_angle = min_angle.min(r.min_angle_deg);
+            max_angle = max_angle.max(r.max_angle_deg);
+            if r.local_shape_sample {
+                geom.local_shape_metric_sample_count += 1;
+                if let (Some(eta), Some(nsr)) = (r.eta, r.nsr) {
+                    triangle_etas.push(eta);
+                    triangle_nsrs.push(nsr);
+                    group.triangle_etas.push(eta);
+                    group.triangle_nsrs.push(nsr);
                 }
-                let emin = km_lens.iter().cloned().fold(f64::INFINITY, f64::min);
-                let emax = km_lens.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                if emin > 0.0 {
-                    aspects.push(emax / emin);
-                }
-                let edge_cv = Stat5::from_slice(&km_lens).cv;
-                cell_edge_cvs.push(edge_cv);
-                group.edge_cvs.push(edge_cv);
-                let area_sr = area / (EARTH_RADIUS_KM * EARTH_RADIUS_KM);
-                let perimeter_rad = km_lens.iter().sum::<f64>() / EARTH_RADIUS_KM;
-                if perimeter_rad > 0.0 {
-                    compactnesses.push(
-                        (area_sr * (4.0 * std::f64::consts::PI - area_sr) / perimeter_rad.powi(2))
-                            .clamp(0.0, 1.0),
-                    );
-                }
-
-                let angles = interior_angles_deg(&ring, spherical.winding);
-                if !angles.is_empty() {
-                    let ideal = (((ring.len() as f64 - 2.0) * std::f64::consts::PI + area_sr)
-                        / ring.len() as f64)
-                        .to_degrees();
-                    let angle_deviation = angles
-                        .iter()
-                        .map(|ang| (ang - ideal).abs())
-                        .fold(0.0, f64::max);
-                    angle_deviations.push(angle_deviation);
-                    group.angle_deviations.push(angle_deviation);
-                    for angle in angles {
-                        min_angle = min_angle.min(angle);
-                        max_angle = max_angle.max(angle);
-                    }
-                }
-
-                if supports_local_shape_metrics(&ring) {
-                    // Eta/NSR use Euclidean Heron/inradius/circumradius formulas.
-                    // Keep those two compatibility metrics local and explicitly
-                    // exclude coarse cells rather than claiming a unique spherical
-                    // extension that the literature does not define.
-                    //
-                    // Count a sample only when one is actually produced: a hex
-                    // (or other non-triangular) cell has short enough edges to
-                    // be "eligible" but can never contribute eta/NSR, and used
-                    // to inflate the sample count while both metrics stayed null.
-                    if let Some((eta, nsr)) = triangle_quality(&km_lens) {
-                        geom.local_shape_metric_sample_count += 1;
-                        triangle_etas.push(eta);
-                        triangle_nsrs.push(nsr);
-                        group.triangle_etas.push(eta);
-                        group.triangle_nsrs.push(nsr);
-                    }
-                } else {
-                    geom.local_shape_metric_excluded_cell_count += 1;
-                }
+            }
+            if r.local_shape_excluded {
+                geom.local_shape_metric_excluded_cell_count += 1;
             }
         }
     }
 
-    geom.edge_count = edge_cells.len();
+    let edge_table = topology::CompactEdgeTable::build(input);
+
+    geom.edge_count = edge_table.len();
     geom.cell_area = Stat5::from_slice(&areas);
     geom.cell_area_ratio = if geom.cell_area.min > 0.0 {
         geom.cell_area.max / geom.cell_area.min
     } else {
         0.0
     };
-    geom.edge_length_km = Stat5::from_slice(&edge_lengths);
+    geom.edge_length_km = if elen_count == 0 {
+        Stat5::default()
+    } else {
+        let mean = elen_sum / elen_count as f64;
+        let sq_diffs: Vec<f64> = input
+            .cells
+            .par_chunks(1024)
+            .map(|chunk| {
+                let mut acc = 0.0f64;
+                for cell in chunk {
+                    let m = cell.vertices.len();
+                    for k in 0..m {
+                        let a = cell.vertices[k];
+                        let b = cell.vertices[(k + 1) % m];
+                        if a < nv && b < nv && a != b {
+                            let (pa, pb) = (input.vertices[a], input.vertices[b]);
+                            if pa.x.is_finite()
+                                && pa.y.is_finite()
+                                && pb.x.is_finite()
+                                && pb.y.is_finite()
+                            {
+                                acc += (haversine_km(pa, pb) - mean).powi(2);
+                            }
+                        }
+                    }
+                }
+                acc
+            })
+            .collect();
+        let var = sq_diffs.iter().sum::<f64>() / elen_count as f64;
+        let std = var.sqrt();
+        Stat5 {
+            min: elen_min,
+            max: elen_max,
+            mean,
+            std,
+            cv: if mean.abs() > 0.0 {
+                std / mean.abs()
+            } else {
+                0.0
+            },
+        }
+    };
     geom.cell_edge_length_cv = Stat5::from_slice(&cell_edge_cvs);
     geom.angle_deviation_deg = Stat5::from_slice_or_nan(&angle_deviations);
     geom.triangle_eta = Stat5::from_slice_or_nan(&triangle_etas);
@@ -1295,140 +1457,206 @@ pub fn compute_with_options(
         f64::NAN
     };
 
-    // non-manifold edges (shared by > 2 cells)
-    topo.duplicate_edge_count = edge_cells.values().filter(|c| c.len() > 2).count();
-    topo.boundary_edge_count = edge_cells.values().filter(|c| c.len() == 1).count();
-    let boundary = topology::boundary_topology_from_edges(&edge_cells);
-    topo.boundary_loop_count = boundary.loops.len();
-    topo.boundary_vertex_degree_violation_count = boundary.invalid_vertex_degrees.len();
-    topo.misoriented_shared_edge_count = edge_orientations
-        .values()
-        .filter(|occ| occ.len() == 2 && occ[0].1 == occ[1].1 && occ[0].2 == occ[1].2)
+    let pre = topology::PrecomputedTopology::compute(input, &edge_table);
+
+    topo.duplicate_edge_count = edge_table.edges.par_iter().filter(|e| e.count > 2).count();
+    topo.boundary_edge_count = edge_table.edges.par_iter().filter(|e| e.count == 1).count();
+    topo.boundary_loop_count = pre.boundary.loops.len();
+    topo.boundary_vertex_degree_violation_count = pre.boundary.invalid_vertex_degrees.len();
+    topo.misoriented_shared_edge_count = edge_table
+        .edges
+        .par_iter()
+        .filter(|e| e.same_direction)
         .count();
-    topo.euler_characteristic = topology::euler_characteristic_from_edges(input, &edge_cells);
+    topo.euler_characteristic = pre.euler;
     topo.expected_euler_characteristic = options.expected_euler_characteristic;
     topo.euler_characteristic_mismatch_count = usize::from(
         options
             .expected_euler_characteristic
             .is_some_and(|expected| expected != topo.euler_characteristic),
     );
-    topo.connected_component_count =
-        topology::connected_component_count_from_edges(input, &edge_cells);
-    topo.non_manifold_vertex_fan_count =
-        topology::non_manifold_vertex_fans_from_edges(input, &edge_cells).len();
+    topo.connected_component_count = pre.components;
+    topo.non_manifold_vertex_fan_count = pre.non_manifold_fans.len();
 
-    // orphan cells: share no edge with any other cell
-    for (ci, cell) in input.cells.iter().enumerate() {
-        let m = cell.vertices.len();
-        let mut shares = false;
-        for k in 0..m {
-            let a = cell.vertices[k];
-            let b = cell.vertices[(k + 1) % m];
-            if a >= nv || b >= nv || a == b {
-                continue;
-            }
-            if let Some(cells) = edge_cells.get(&edge_key(a, b)) {
-                if cells.iter().any(|&other| other != ci) {
-                    shares = true;
-                    break;
-                }
-            }
-        }
-        if !shares && m >= 3 {
-            topo.orphan_cell_count += 1;
-        }
-    }
+    let (
+        orphan_cell_count,
+        neighbor_degree_mismatch_count,
+        neighbor_reciprocity_failure_count,
+        max_adj_ratio,
+        transition_continuity_warning_count,
+        isolated_refined_cell_count,
+    ) = (0..nc)
+        .into_par_iter()
+        .fold(
+            || (0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
+            |mut acc, ci| {
+                let cell = &input.cells[ci];
+                let m = cell.vertices.len();
 
-    // Closed-cell adjacency sanity: if every valid edge has exactly one opposite
-    // cell, the declared neighbor set should match the edge-derived one. Boundary
-    // cells are intentionally skipped because regional/filter meshes are valid.
-    for (ci, cell) in input.cells.iter().enumerate() {
-        let m = cell.vertices.len();
-        if m < 3 {
-            continue;
-        }
-        let mut derived_neighbors = Vec::new();
-        let mut closed = true;
-        for k in 0..m {
-            let a = cell.vertices[k];
-            let b = cell.vertices[(k + 1) % m];
-            if a >= nv || b >= nv || a == b {
-                closed = false;
-                break;
-            }
-            let Some(cells) = edge_cells.get(&edge_key(a, b)) else {
-                closed = false;
-                break;
-            };
-            if cells.len() != 2 {
-                closed = false;
-                break;
-            }
-            if let Some(&other) = cells.iter().find(|&&other| other != ci) {
-                if !derived_neighbors.contains(&other) {
-                    derived_neighbors.push(other);
+                // orphan cells: share no edge with any other cell
+                if m >= 3 {
+                    let shares = (0..m).any(|k| {
+                        let a = cell.vertices[k];
+                        let b = cell.vertices[(k + 1) % m];
+                        a < nv
+                            && b < nv
+                            && a != b
+                            && edge_table
+                                .get(a, b)
+                                .is_some_and(|e| edge_table.entry_has_other_cell(e, ci))
+                    });
+                    if !shares {
+                        acc.0 += 1;
+                    }
                 }
-            } else {
-                closed = false;
-                break;
-            }
-        }
-        if !closed {
-            continue;
-        }
-        derived_neighbors.sort_unstable();
-        let mut declared_neighbors: Vec<usize> = cell
-            .neighbors
-            .iter()
-            .copied()
-            .filter(|&nb| nb < input.cells.len() && nb != ci)
-            .collect();
-        declared_neighbors.sort_unstable();
-        declared_neighbors.dedup();
-        if declared_neighbors != derived_neighbors {
-            topo.neighbor_degree_mismatch_count += 1;
-        }
-    }
 
-    // Neighbor reciprocity plus the physical resolution jump across each
-    // shared edge. Refinement generations are provenance, not a length scale:
-    // refinement levels cannot substitute for physical edge lengths.
-    for (ci, cell) in input.cells.iter().enumerate() {
-        for &nb in &cell.neighbors {
-            if nb >= input.cells.len() {
-                continue;
-            }
-            if !input.cells[nb].neighbors.contains(&ci) {
-                topo.neighbor_reciprocity_failure_count += 1;
-            }
-            if nb > ci {
-                let (Some(here), Some(there)) = (cell_scales[ci], cell_scales[nb]) else {
-                    continue;
-                };
-                let ratio = here.max(there) / here.min(there);
-                topo.max_adjacent_resolution_ratio = topo.max_adjacent_resolution_ratio.max(ratio);
-                if ratio > thresholds.max_adjacent_resolution_ratio_warn {
-                    topo.transition_continuity_warning_count += 1;
+                // Closed-cell adjacency sanity
+                if m >= 3 {
+                    let mismatch = if m <= 16 && cell.neighbors.len() <= 16 {
+                        let mut derived = [0usize; 16];
+                        let mut dlen = 0usize;
+                        let mut closed = true;
+                        for k in 0..m {
+                            let a = cell.vertices[k];
+                            let b = cell.vertices[(k + 1) % m];
+                            if a >= nv || b >= nv || a == b {
+                                closed = false;
+                                break;
+                            }
+                            let Some(entry) = edge_table.get(a, b) else {
+                                closed = false;
+                                break;
+                            };
+                            let Some(other) = edge_table.entry_single_other_cell(entry, ci) else {
+                                closed = false;
+                                break;
+                            };
+                            if !derived[..dlen].contains(&other) {
+                                derived[dlen] = other;
+                                dlen += 1;
+                            }
+                        }
+                        if closed {
+                            derived[..dlen].sort_unstable();
+                            let mut declared = [0usize; 16];
+                            let mut nlen = 0usize;
+                            for &nb in &cell.neighbors {
+                                if nb < nc && nb != ci {
+                                    declared[nlen] = nb;
+                                    nlen += 1;
+                                }
+                            }
+                            declared[..nlen].sort_unstable();
+                            let mut dedup_len = 0usize;
+                            for i in 0..nlen {
+                                if dedup_len == 0 || declared[i] != declared[dedup_len - 1] {
+                                    declared[dedup_len] = declared[i];
+                                    dedup_len += 1;
+                                }
+                            }
+                            declared[..dedup_len] != derived[..dlen]
+                        } else {
+                            false
+                        }
+                    } else {
+                        let mut derived = Vec::new();
+                        let mut closed = true;
+                        for k in 0..m {
+                            let a = cell.vertices[k];
+                            let b = cell.vertices[(k + 1) % m];
+                            if a >= nv || b >= nv || a == b {
+                                closed = false;
+                                break;
+                            }
+                            let Some(entry) = edge_table.get(a, b) else {
+                                closed = false;
+                                break;
+                            };
+                            let Some(other) = edge_table.entry_single_other_cell(entry, ci) else {
+                                closed = false;
+                                break;
+                            };
+                            if !derived.contains(&other) {
+                                derived.push(other);
+                            }
+                        }
+                        if closed {
+                            derived.sort_unstable();
+                            let mut declared: Vec<usize> = cell
+                                .neighbors
+                                .iter()
+                                .copied()
+                                .filter(|&nb| nb < nc && nb != ci)
+                                .collect();
+                            declared.sort_unstable();
+                            declared.dedup();
+                            declared != derived
+                        } else {
+                            false
+                        }
+                    };
+                    if mismatch {
+                        acc.1 += 1;
+                    }
                 }
-            }
-        }
-        // isolated refined: refined cell whose every neighbor is strictly coarser
-        if let Some(la) = cell.refine_level {
-            if la > 0
-                && !cell.neighbors.is_empty()
-                && cell.neighbors.iter().all(|&nb| {
-                    input
-                        .cells
-                        .get(nb)
-                        .and_then(|c| c.refine_level)
-                        .map(|lb| lb < la)
-                        .unwrap_or(false)
-                })
-            {
-                topo.isolated_refined_cell_count += 1;
-            }
-        }
-    }
+
+                // Neighbor reciprocity plus the physical resolution jump across each shared edge.
+                for &nb in &cell.neighbors {
+                    if nb >= nc {
+                        continue;
+                    }
+                    if !input.cells[nb].neighbors.contains(&ci) {
+                        acc.2 += 1;
+                    }
+                    if nb > ci {
+                        if let (Some(here), Some(there)) = (cell_scales[ci], cell_scales[nb]) {
+                            let ratio = here.max(there) / here.min(there);
+                            acc.3 = acc.3.max(ratio);
+                            if ratio > thresholds.max_adjacent_resolution_ratio_warn {
+                                acc.4 += 1;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(la) = cell.refine_level {
+                    if la > 0
+                        && !cell.neighbors.is_empty()
+                        && cell.neighbors.iter().all(|&nb| {
+                            input
+                                .cells
+                                .get(nb)
+                                .and_then(|c| c.refine_level)
+                                .map(|lb| lb < la)
+                                .unwrap_or(false)
+                        })
+                    {
+                        acc.5 += 1;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || (0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
+            |a, b| {
+                (
+                    a.0 + b.0,
+                    a.1 + b.1,
+                    a.2 + b.2,
+                    a.3.max(b.3),
+                    a.4 + b.4,
+                    a.5 + b.5,
+                )
+            },
+        );
+
+    topo.orphan_cell_count = orphan_cell_count;
+    topo.neighbor_degree_mismatch_count = neighbor_degree_mismatch_count;
+    topo.neighbor_reciprocity_failure_count = neighbor_reciprocity_failure_count;
+    topo.max_adjacent_resolution_ratio = max_adj_ratio;
+    topo.transition_continuity_warning_count = transition_continuity_warning_count;
+    topo.isolated_refined_cell_count = isolated_refined_cell_count;
 
     let refine_level_groups: Vec<RefineLevelQualitySummary> = refine_groups
         .into_iter()
@@ -1439,8 +1667,8 @@ pub fn compute_with_options(
 
     // Run the detailed topology validator and fold its worst severity into the
     // verdict (catastrophic connectivity = Fail; transition degradation = Warn).
-    let topology_issues =
-        topology::MeshTopologyValidator::new(input).validate_all_from_edges(&edge_cells);
+    let topology_issues = topology::MeshTopologyValidator::new(input)
+        .validate_all_from_precomputed(&edge_table, &pre);
     let validator_level = match topology::worst_severity(&topology_issues) {
         Some(topology::Severity::Fail) => QualityLevel::Fail,
         Some(topology::Severity::Warn) => QualityLevel::Warn,
@@ -2056,38 +2284,37 @@ fn collect_worst_cells(
 ) -> (Vec<WorstCell>, Vec<WorstCell>) {
     let triangle_mesh =
         !input.cells.is_empty() && input.cells.iter().all(|cell| cell.vertices.len() == 3);
-    let mut scored: Vec<WorstCell> = Vec::new();
-    for (ci, cell) in input.cells.iter().enumerate() {
-        let Some(ring) = cell_ring(input, cell) else {
-            continue;
-        };
-        let (metric, value, level) = match try_spherical_polygon_area(&ring) {
-            Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => continue,
-            Err(SphericalPolygonError::SelfIntersection { .. }) => {
-                ("self_intersection".to_string(), 1.0, QualityLevel::Fail)
-            }
-            Err(SphericalPolygonError::DegenerateArea) => {
-                ("zero_area".to_string(), 0.0, QualityLevel::Fail)
-            }
-            Err(_) => ("invalid_polygon".to_string(), 0.0, QualityLevel::Fail),
-            Ok(area) if area.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM <= 1.0e-12 => {
-                ("zero_area".to_string(), 0.0, QualityLevel::Fail)
-            }
-            Ok(area) => match worst_local_shape_defect(&ring, area, th, triangle_mesh) {
-                Some(defect) => defect,
-                None => continue,
-            },
-        };
-        scored.push(WorstCell {
-            cell_index: ci,
-            refine_level: cell.refine_level,
-            centroid: centroid(&ring),
-            ring,
-            metric,
-            value,
-            level,
-        });
-    }
+    let mut scored: Vec<WorstCell> = input
+        .cells
+        .par_iter()
+        .enumerate()
+        .filter_map(|(ci, cell)| {
+            let ring = cell_ring(input, cell)?;
+            let (metric, value, level) = match try_spherical_polygon_area(&ring) {
+                Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => return None,
+                Err(SphericalPolygonError::SelfIntersection { .. }) => {
+                    ("self_intersection".to_string(), 1.0, QualityLevel::Fail)
+                }
+                Err(SphericalPolygonError::DegenerateArea) => {
+                    ("zero_area".to_string(), 0.0, QualityLevel::Fail)
+                }
+                Err(_) => ("invalid_polygon".to_string(), 0.0, QualityLevel::Fail),
+                Ok(area) if area.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM <= 1.0e-12 => {
+                    ("zero_area".to_string(), 0.0, QualityLevel::Fail)
+                }
+                Ok(area) => worst_local_shape_defect(&ring, area, th, triangle_mesh)?,
+            };
+            Some(WorstCell {
+                cell_index: ci,
+                refine_level: cell.refine_level,
+                centroid: centroid(&ring),
+                ring,
+                metric,
+                value,
+                level,
+            })
+        })
+        .collect();
     // Fail before Warn; within a level, compare threshold-normalized severity
     // so values with different units remain attributable.
     scored.sort_by(|a, b| {

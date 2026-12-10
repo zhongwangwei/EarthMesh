@@ -6,7 +6,8 @@ use crate::grid_quality_inputs::quality_input_from_gridfile_hex_native;
 use crate::regional_gridfile_writers::lineage::same_cycle;
 use crate::regional_gridfile_writers::verify_whole_cell_lineage;
 use crate::{gridfile_w_row_layout, GridRegion};
-use earthmesh_quality::topology::{self, MeshTopologyValidator, Severity, TopologyIssueType};
+use earthmesh_quality::topology::{Severity, TopologyIssueType};
+use rayon::prelude::*;
 use std::{fs, io, path::Path};
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -44,12 +45,13 @@ pub(super) fn publish_regional_hex(
     let grid = crate::read_gridfile_mesh_points(output)?;
     let input = quality_input_from_gridfile_hex_native(&grid)?;
     let prepared = region.prepared();
-    for row in gridfile_w_row_layout(&grid).first_physical_row..grid.w_lon.len() {
-        if !prepared.contains(grid.w_lon[row], grid.w_lat[row]) {
-            return Err(invalid(
-                "CMRC published regional cell centre lies outside the region",
-            ));
-        }
+    let outside_region = (gridfile_w_row_layout(&grid).first_physical_row..grid.w_lon.len())
+        .into_par_iter()
+        .any(|row| !prepared.contains(grid.w_lon[row], grid.w_lat[row]));
+    if outside_region {
+        return Err(invalid(
+            "CMRC published regional cell centre lies outside the region",
+        ));
     }
     verify_whole_cell_lineage(source, output, &grid)?;
     let (mut topology, quality_topology, mut geometry) = audit_regional_dual(&input)?;
@@ -86,7 +88,8 @@ type RegionalAudit = (
 );
 
 fn audit_regional_dual(input: &earthmesh_quality::QualityMeshInput) -> io::Result<RegionalAudit> {
-    let mut issues = MeshTopologyValidator::new(input).validate_all();
+    let report = earthmesh_quality::compute(input, &Default::default());
+    let mut issues = report.topology_issues;
     for issue in &mut issues {
         // Regional islands, including one-cell islands, are valid separate components.
         // Retain their diagnostics; never suppress winding or manifold failures.
@@ -108,15 +111,48 @@ fn audit_regional_dual(input: &earthmesh_quality::QualityMeshInput) -> io::Resul
             hard.join("; ")
         )));
     }
-    let boundary = topology::boundary_topology(input);
-    let euler = topology::euler_characteristic(input);
-    let expected = topology::genus_zero_euler_expectation(input, &boundary);
+    let topo = &report.topology;
+    let has_invalid_cell_ring = input.cells.par_iter().any(|cell| {
+        let m = cell.vertices.len();
+        if m < 3 {
+            return true;
+        }
+        if m <= 16 {
+            let mut uniq = [usize::MAX; 16];
+            for (i, &v) in cell.vertices.iter().enumerate() {
+                if v >= input.vertices.len() || uniq[..i].contains(&v) {
+                    return true;
+                }
+                uniq[i] = v;
+            }
+            false
+        } else {
+            let distinct = cell
+                .vertices
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            distinct.len() != m || distinct.iter().any(|&v| v >= input.vertices.len())
+        }
+    });
+    let euler = topo.euler_characteristic;
+    let expected = (!input.cells.is_empty()
+        && topo.boundary_vertex_degree_violation_count == 0
+        && !has_invalid_cell_ring
+        && topo.duplicate_edge_count == 0
+        && topo.non_manifold_vertex_fan_count == 0)
+        .then(|| {
+            isize::try_from(topo.boundary_loop_count)
+                .ok()
+                .map(|loops| 2 * topo.connected_component_count as isize - loops)
+        })
+        .flatten();
     if expected != Some(euler) {
         return Err(invalid(
             "CMRC published regional dual has no valid regional Euler certificate",
         ));
     }
-    let g = earthmesh_quality::compute(input, &Default::default()).geometry;
+    let g = report.geometry;
     if g.cell_count == 0
         || g.zero_area_cell_count != 0
         || g.negative_area_cell_count != 0
@@ -132,12 +168,12 @@ fn audit_regional_dual(input: &earthmesh_quality::QualityMeshInput) -> io::Resul
     }
     Ok((
         serde_json::json!({
-            "cell_view": "hex", "boundary_loops": boundary.loops.len(),
-            "boundary_vertex_degree_violations": boundary.invalid_vertex_degrees.len(),
+            "cell_view": "hex", "boundary_loops": topo.boundary_loop_count,
+            "boundary_vertex_degree_violations": topo.boundary_vertex_degree_violation_count,
             "euler": euler, "expected_euler": expected, "violations": [],
             "component_policy": "preserve_all_regional_components",
         }),
-        (topology::connected_component_count(input), issues.iter().map(|issue| serde_json::json!({
+        (topo.connected_component_count, issues.iter().map(|issue| serde_json::json!({
             "type": issue.issue_type.as_str(), "severity": issue.severity.as_str(), "message": issue.message,
         })).collect()),
         serde_json::json!({

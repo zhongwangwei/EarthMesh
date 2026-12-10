@@ -1,6 +1,7 @@
 use std::io;
 
 use earthmesh_core::GridMemory;
+use rayon::prelude::*;
 
 use crate::coordinates::{require_grid_coordinate_len, xyz_to_lonlat_degrees, CartesianPoint};
 
@@ -18,24 +19,32 @@ pub fn grid_xyz2lonlat_state(grid: &mut GridMemory) -> io::Result<()> {
     require_grid_coordinate_len("zew", grid.zew.len(), grid.nwa)?;
 
     grid.allocate_grid_lonlatmw(grid.nma, grid.nva, grid.nwa);
-    for im in 0..grid.nma {
-        let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(
-            grid.xem[im],
-            grid.yem[im],
-            grid.zem[im],
-        ));
-        grid.glonm[im] = lonlat.lon_degrees;
-        grid.glatm[im] = lonlat.lat_degrees;
-    }
-    for iw in 0..grid.nwa {
-        let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(
-            grid.xew[iw],
-            grid.yew[iw],
-            grid.zew[iw],
-        ));
-        grid.glonw[iw] = lonlat.lon_degrees;
-        grid.glatw[iw] = lonlat.lat_degrees;
-    }
+    (
+        grid.glonm[..grid.nma].par_iter_mut(),
+        grid.glatm[..grid.nma].par_iter_mut(),
+        grid.xem[..grid.nma].par_iter(),
+        grid.yem[..grid.nma].par_iter(),
+        grid.zem[..grid.nma].par_iter(),
+    )
+        .into_par_iter()
+        .for_each(|(glon, glat, &x, &y, &z)| {
+            let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(x, y, z));
+            *glon = lonlat.lon_degrees;
+            *glat = lonlat.lat_degrees;
+        });
+    (
+        grid.glonw[..grid.nwa].par_iter_mut(),
+        grid.glatw[..grid.nwa].par_iter_mut(),
+        grid.xew[..grid.nwa].par_iter(),
+        grid.yew[..grid.nwa].par_iter(),
+        grid.zew[..grid.nwa].par_iter(),
+    )
+        .into_par_iter()
+        .for_each(|(glon, glat, &x, &y, &z)| {
+            let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(x, y, z));
+            *glon = lonlat.lon_degrees;
+            *glat = lonlat.lat_degrees;
+        });
     Ok(())
 }
 
@@ -51,23 +60,37 @@ pub fn grid_xyz2lonlat_one_based_state(grid: &mut GridMemory) -> io::Result<()> 
     require_grid_coordinate_len("zew", grid.zew.len(), grid.nwa + 1)?;
 
     grid.allocate_grid_lonlatmw(grid.nma + 1, grid.nva + 1, grid.nwa + 1);
-    for im in 1..=grid.nma {
-        let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(
-            grid.xem[im],
-            grid.yem[im],
-            grid.zem[im],
-        ));
-        grid.glonm[im] = lonlat.lon_degrees;
-        grid.glatm[im] = lonlat.lat_degrees;
+    if grid.nma >= 1 {
+        let nma_len = grid.nma + 1;
+        (
+            grid.glonm[1..nma_len].par_iter_mut(),
+            grid.glatm[1..nma_len].par_iter_mut(),
+            grid.xem[1..nma_len].par_iter(),
+            grid.yem[1..nma_len].par_iter(),
+            grid.zem[1..nma_len].par_iter(),
+        )
+            .into_par_iter()
+            .for_each(|(glon, glat, &x, &y, &z)| {
+                let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(x, y, z));
+                *glon = lonlat.lon_degrees;
+                *glat = lonlat.lat_degrees;
+            });
     }
-    for iw in 1..=grid.nwa {
-        let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(
-            grid.xew[iw],
-            grid.yew[iw],
-            grid.zew[iw],
-        ));
-        grid.glonw[iw] = lonlat.lon_degrees;
-        grid.glatw[iw] = lonlat.lat_degrees;
+    if grid.nwa >= 1 {
+        let nwa_len = grid.nwa + 1;
+        (
+            grid.glonw[1..nwa_len].par_iter_mut(),
+            grid.glatw[1..nwa_len].par_iter_mut(),
+            grid.xew[1..nwa_len].par_iter(),
+            grid.yew[1..nwa_len].par_iter(),
+            grid.zew[1..nwa_len].par_iter(),
+        )
+            .into_par_iter()
+            .for_each(|(glon, glat, &x, &y, &z)| {
+                let lonlat = xyz_to_lonlat_degrees(CartesianPoint::new(x, y, z));
+                *glon = lonlat.lon_degrees;
+                *glat = lonlat.lat_degrees;
+            });
     }
     Ok(())
 }
