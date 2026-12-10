@@ -231,16 +231,40 @@ impl Certificate {
         }
         verify_face_orientations(mesh)?;
         let mut topology = topology(mesh);
-        let mut inside_open_edges = 0;
-        for triangle in mesh.active_triangle_slots() {
-            let corners = mesh.triangles()[triangle];
-            for (corner, &other) in mesh.neighbours()[triangle].iter().enumerate() {
-                let edge = [corners[(corner + 1) % 3], corners[(corner + 2) % 3]];
-                if other == 0 && !edge.iter().all(|site| edge_sites.contains(site)) {
-                    inside_open_edges += 1;
-                }
+        let n_verts = mesh.vertices().len();
+        let mut is_edge = vec![false; n_verts];
+        for &site in edge_sites {
+            if site < n_verts {
+                is_edge[site] = true;
             }
         }
+        let inside_open_edges: usize = mesh
+            .triangles()
+            .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+            .enumerate()
+            .map(|(chunk, triangles)| {
+                let start = chunk * PARALLEL_AUDIT_CHUNK_SIZE;
+                let mut count = 0usize;
+                for (offset, &corners) in triangles.iter().enumerate() {
+                    let triangle = start + offset;
+                    if !mesh.is_triangle_live(triangle) {
+                        continue;
+                    }
+                    for (corner, &other) in mesh.neighbours()[triangle].iter().enumerate() {
+                        if other == 0 {
+                            let a = corners[(corner + 1) % 3];
+                            let b = corners[(corner + 2) % 3];
+                            if !(is_edge.get(a).copied().unwrap_or(false)
+                                && is_edge.get(b).copied().unwrap_or(false))
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                count
+            })
+            .sum();
         if inside_open_edges != 0 {
             return Err(CertificateError::OpenEdges(inside_open_edges));
         }
@@ -249,7 +273,7 @@ impl Certificate {
         }
         topology
             .bad_degrees
-            .retain(|(vertex, _)| !edge_sites.contains(vertex));
+            .retain(|(vertex, _)| !is_edge.get(*vertex).copied().unwrap_or(false));
         if let Some((vertex, degree)) = topology.bad_degrees.first().copied() {
             return Err(CertificateError::Degree { vertex, degree });
         }
@@ -257,15 +281,15 @@ impl Certificate {
         if delaunay_violations != 0 {
             return Err(CertificateError::Delaunay(delaunay_violations));
         }
-        let mut seeds = BTreeMap::new();
+        let mut seeds = vec![None; n_verts];
         for triangle in mesh.active_triangle_slots() {
             for site in mesh.triangles()[triangle] {
-                if !edge_sites.contains(&site) {
-                    seeds.entry(site).or_insert(triangle);
+                if !is_edge[site] {
+                    seeds[site].get_or_insert(triangle);
                 }
             }
         }
-        let dual = verify_dual_sites(mesh, &seeds)?;
+        let dual = verify_dual_within(mesh, &seeds)?;
         let report = GeometryCertificateReport {
             schema_version: CERTIFICATE_SCHEMA_VERSION,
             angle_contract_id,
@@ -287,6 +311,40 @@ impl Certificate {
         };
         report.require_geometry_gates()?;
         Ok(report)
+    }
+
+    /// Verifies `self` (internal geometry) once and reuses its topology,
+    /// orientation, Delaunay, and dual checks to also verify `secondary`
+    /// (final delivery) angle bounds on `mesh`.
+    pub(crate) fn verify_geometry_pair(
+        &self,
+        secondary: &Certificate,
+        mesh: &MeshState,
+        within: Option<(&BTreeSet<usize>, isize)>,
+    ) -> Result<(), String> {
+        let report = match within {
+            None => self.verify_geometry(mesh),
+            Some((edge_sites, expected_euler)) => {
+                self.verify_geometry_within(mesh, edge_sites, expected_euler)
+            }
+        }
+        .map_err(|error| format!("internal geometry: {error:?}"))?;
+
+        secondary
+            .angle_contract_id()
+            .and_then(|_| {
+                prove_angle_window_with_outward_intervals(mesh, secondary)?;
+                if report.min_angle_degrees < secondary.min_angle_degrees
+                    || report.max_angle_degrees > secondary.max_angle_degrees
+                {
+                    return Err(CertificateError::AngleOutOfRange {
+                        min_angle: report.min_angle_degrees,
+                        max_angle: report.max_angle_degrees,
+                    });
+                }
+                Ok(())
+            })
+            .map_err(|error| format!("final geometry: {error:?}"))
     }
 
     pub fn verify_geometry_region(
@@ -1182,24 +1240,9 @@ fn verify_dual_sites(
     let mut invalid_cells = 0;
     let mut reciprocal_errors = 0;
     for (&site, &seed) in sites {
-        let cell = mesh
-            .voronoi_cell_from(site, seed)
-            .map_err(|e| CertificateError::Dual(e.to_string()))?;
-        if !(5..=7).contains(&cell.degree())
-            || cell.area_on_unit_sphere().unwrap_or(0.0) <= 0.0
-            || !voronoi_cell_is_convex_and_contains_site(mesh, &cell)
-        {
-            invalid_cells += 1;
-        }
-        for (&triangle, &center) in cell.triangles.iter().zip(&cell.corners) {
-            if !mesh.triangles()[triangle].contains(&site) {
-                reciprocal_errors += 1;
-            }
-            let corners = mesh.triangles()[triangle].map(|p| mesh.vertices()[p]);
-            if !circumcentre_is_equidistant(center, corners) {
-                reciprocal_errors += 1;
-            }
-        }
+        let (invalid, reciprocal) = audit_dual_site(mesh, site, seed)?;
+        invalid_cells += invalid;
+        reciprocal_errors += reciprocal;
     }
     if invalid_cells != 0 || reciprocal_errors != 0 {
         return Err(CertificateError::Dual(format!(
@@ -1211,6 +1254,32 @@ fn verify_dual_sites(
         invalid_cells,
         reciprocal_errors,
     })
+}
+
+fn audit_dual_site(
+    mesh: &MeshState,
+    site: usize,
+    seed: usize,
+) -> Result<(usize, usize), CertificateError> {
+    let cell = mesh
+        .voronoi_cell_from(site, seed)
+        .map_err(|e| CertificateError::Dual(e.to_string()))?;
+    let invalid = usize::from(
+        !(5..=7).contains(&cell.degree())
+            || cell.area_on_unit_sphere().unwrap_or(0.0) <= 0.0
+            || !voronoi_cell_is_convex_and_contains_site(mesh, &cell),
+    );
+    let mut reciprocal = 0usize;
+    for (&triangle, &center) in cell.triangles.iter().zip(&cell.corners) {
+        if !mesh.triangles()[triangle].contains(&site) {
+            reciprocal += 1;
+        }
+        let corners = mesh.triangles()[triangle].map(|p| mesh.vertices()[p]);
+        if !circumcentre_is_equidistant(center, corners) {
+            reciprocal += 1;
+        }
+    }
+    Ok((invalid, reciprocal))
 }
 
 fn delaunay_violations(mesh: &MeshState) -> Result<usize, CertificateError> {
@@ -1311,38 +1380,74 @@ fn verify_dual(mesh: &MeshState) -> Result<DualReport, CertificateError> {
     Ok(report)
 }
 
+fn verify_dual_within(
+    mesh: &MeshState,
+    seeds: &[Option<usize>],
+) -> Result<DualReport, CertificateError> {
+    let chunks: Vec<Result<DualReport, CertificateError>> = mesh
+        .vertices()
+        .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk, vertices)| {
+            dual_report_for_range_opt(
+                mesh,
+                seeds,
+                chunk * PARALLEL_AUDIT_CHUNK_SIZE,
+                vertices.len(),
+                true,
+            )
+        })
+        .collect();
+    let mut report = DualReport::default();
+    for chunk in chunks {
+        let chunk = chunk?;
+        report.cells += chunk.cells;
+        report.invalid_cells += chunk.invalid_cells;
+        report.reciprocal_errors += chunk.reciprocal_errors;
+    }
+    if report.invalid_cells != 0 || report.reciprocal_errors != 0 {
+        return Err(CertificateError::Dual(format!(
+            "invalid Voronoi cells={}, reciprocal errors={}",
+            report.invalid_cells, report.reciprocal_errors
+        )));
+    }
+    Ok(report)
+}
+
 fn dual_report_for_range(
     mesh: &MeshState,
     seeds: &[Option<usize>],
     start: usize,
     len: usize,
 ) -> Result<DualReport, CertificateError> {
+    dual_report_for_range_opt(mesh, seeds, start, len, false)
+}
+
+fn dual_report_for_range_opt(
+    mesh: &MeshState,
+    seeds: &[Option<usize>],
+    start: usize,
+    len: usize,
+    skip_missing_seed: bool,
+) -> Result<DualReport, CertificateError> {
     let mut report = DualReport::default();
     for (site, &seed) in seeds.iter().enumerate().skip(start).take(len) {
         if !mesh.is_vertex_live(site) {
             continue;
         }
-        let seed =
-            seed.ok_or_else(|| CertificateError::Dual(format!("site {site} is in no triangle")))?;
-        let cell = mesh
-            .voronoi_cell_from(site, seed)
-            .map_err(|e| CertificateError::Dual(e.to_string()))?;
+        let seed = match seed {
+            Some(seed) => seed,
+            None if skip_missing_seed => continue,
+            None => {
+                return Err(CertificateError::Dual(format!(
+                    "site {site} is in no triangle"
+                )))
+            }
+        };
+        let (invalid, reciprocal) = audit_dual_site(mesh, site, seed)?;
         report.cells += 1;
-        if !(5..=7).contains(&cell.degree())
-            || cell.area_on_unit_sphere().unwrap_or(0.0) <= 0.0
-            || !voronoi_cell_is_convex_and_contains_site(mesh, &cell)
-        {
-            report.invalid_cells += 1;
-        }
-        for (&triangle, &center) in cell.triangles.iter().zip(&cell.corners) {
-            if !mesh.triangles()[triangle].contains(&site) {
-                report.reciprocal_errors += 1;
-            }
-            let corners = mesh.triangles()[triangle].map(|v| mesh.vertices()[v]);
-            if !circumcentre_is_equidistant(center, corners) {
-                report.reciprocal_errors += 1;
-            }
-        }
+        report.invalid_cells += invalid;
+        report.reciprocal_errors += reciprocal;
     }
     Ok(report)
 }
@@ -1443,14 +1548,31 @@ fn tangent(
 }
 
 fn verify_face_orientations(mesh: &MeshState) -> Result<(), CertificateError> {
+    let chunks: Vec<Result<usize, CertificateError>> = mesh
+        .triangles()
+        .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk, triangles)| {
+            let start = chunk * PARALLEL_AUDIT_CHUNK_SIZE;
+            let mut orientation_errors = 0usize;
+            for (offset, &corners) in triangles.iter().enumerate() {
+                let face = start + offset;
+                if !mesh.is_triangle_live(face) {
+                    continue;
+                }
+                let [a, b, c] = corners.map(|site| mesh.vertices()[site]);
+                match orientation_on_sphere(a, b, c) {
+                    Ok(Sign::Positive) => {}
+                    Ok(Sign::Negative | Sign::Zero) => orientation_errors += 1,
+                    Err(e) => return Err(CertificateError::GeometricPredicate(e.to_string())),
+                }
+            }
+            Ok(orientation_errors)
+        })
+        .collect();
     let mut orientation_errors = 0usize;
-    for face in mesh.active_triangle_slots() {
-        let [a, b, c] = mesh.triangles()[face].map(|site| mesh.vertices()[site]);
-        match orientation_on_sphere(a, b, c) {
-            Ok(Sign::Positive) => {}
-            Ok(Sign::Negative | Sign::Zero) => orientation_errors += 1,
-            Err(e) => return Err(CertificateError::GeometricPredicate(e.to_string())),
-        }
+    for chunk in chunks {
+        orientation_errors += chunk?;
     }
     if orientation_errors > 0 {
         return Err(CertificateError::GeometryGateResiduals(orientation_errors));
@@ -1990,5 +2112,42 @@ mod tests {
             cert.verify_geometry_within(&inverted_mesh, &BTreeSet::new(), 2),
             Err(CertificateError::GeometryGateResiduals(80))
         );
+    }
+
+    #[test]
+    fn verify_geometry_pair_and_within_match_region_and_window_gates() {
+        let whole = MotherGrid::generate(4).unwrap();
+        let internal = Certificate::internal_for(AngleContractId::LegacyStrict40To80);
+        let final_cert = Certificate::final_delivery_for(AngleContractId::LegacyStrict40To80);
+        assert!(internal
+            .verify_geometry_pair(&final_cert, &whole.mesh, None)
+            .is_ok());
+
+        let subset = MotherGrid::generate_faces(
+            4,
+            whole.triangle_addresses.iter().flatten().copied().take(16),
+        )
+        .unwrap();
+        let edge_sites = subset.region.as_ref().unwrap().outer_boundary();
+        let faces = subset.mesh.triangle_count();
+        let edges = (3 * faces + subset.mesh.open_edge_count()) / 2;
+        let euler = subset.mesh.vertex_count() as isize - edges as isize + faces as isize;
+        let report = internal
+            .verify_geometry_within(&subset.mesh, edge_sites, euler)
+            .unwrap();
+        assert_eq!(report.faces, faces);
+        assert_eq!(report.open_edges, 0);
+        assert!(internal
+            .verify_geometry_pair(&final_cert, &subset.mesh, Some((edge_sites, euler)))
+            .is_ok());
+
+        let tight_secondary = Certificate {
+            min_angle_degrees: 59.99,
+            max_angle_degrees: 60.01,
+        };
+        let err = internal
+            .verify_geometry_pair(&tight_secondary, &whole.mesh, None)
+            .unwrap_err();
+        assert!(err.starts_with("final geometry: "), "{err}");
     }
 }

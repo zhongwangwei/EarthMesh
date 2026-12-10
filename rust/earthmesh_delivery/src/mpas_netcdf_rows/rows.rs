@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::io;
 
 fn zero_based_id(name: &str, value: usize) -> io::Result<i32> {
@@ -17,7 +18,7 @@ pub fn zero_based_padded_rows(
     rows: &[Vec<usize>],
     width: usize,
 ) -> io::Result<Vec<Vec<i32>>> {
-    rows.iter()
+    rows.par_iter()
         .enumerate()
         .map(|(row_idx, row)| {
             if row.len() > width {
@@ -26,11 +27,10 @@ pub fn zero_based_padded_rows(
                     format!("{name} row {row_idx} width {} exceeds {width}", row.len()),
                 ));
             }
-            let mut output = row
-                .iter()
-                .copied()
-                .map(|value| zero_based_id(name, value))
-                .collect::<io::Result<Vec<_>>>()?;
+            let mut output = Vec::with_capacity(width);
+            for &value in row {
+                output.push(zero_based_id(name, value)?);
+            }
             output.resize(width, 0);
             Ok(output)
         })
@@ -38,28 +38,34 @@ pub fn zero_based_padded_rows(
 }
 
 pub fn zero_based_triplet_rows(name: &str, rows: &[[usize; 3]]) -> io::Result<Vec<Vec<i32>>> {
-    rows.iter()
+    rows.par_iter()
         .map(|row| {
-            row.iter()
-                .copied()
-                .map(|value| zero_based_id(name, value))
-                .collect()
+            let mut out = Vec::with_capacity(3);
+            for &value in row {
+                out.push(zero_based_id(name, value)?);
+            }
+            Ok(out)
         })
         .collect()
 }
 
 pub fn zero_based_pair_rows(name: &str, rows: &[[usize; 2]]) -> io::Result<Vec<[i32; 2]>> {
-    rows.iter()
+    rows.par_iter()
         .map(|row| Ok([zero_based_id(name, row[0])?, zero_based_id(name, row[1])?]))
         .collect()
 }
 
 pub fn pad_f64_rows(rows: &[Vec<f64>], width: usize) -> Vec<Vec<f64>> {
-    rows.iter()
+    rows.par_iter()
         .map(|row| {
             let mut output = row.clone();
             output.resize(width, 0.0);
             output
         })
         .collect()
+}
+
+pub fn pad_f64_rows_in_place(mut rows: Vec<Vec<f64>>, width: usize) -> Vec<Vec<f64>> {
+    rows.par_iter_mut().for_each(|row| row.resize(width, 0.0));
+    rows
 }

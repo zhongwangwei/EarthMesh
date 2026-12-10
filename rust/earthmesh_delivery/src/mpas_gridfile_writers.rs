@@ -451,7 +451,7 @@ fn validate_final_mpas_topology(
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "MPAS final cells require 5–7 corners",
+            "MPAS final cells require 5..=7 corners",
         ));
     }
     let summary = audit_topology_summary(&input);

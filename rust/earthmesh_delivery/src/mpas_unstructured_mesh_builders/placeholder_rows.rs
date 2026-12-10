@@ -2,6 +2,8 @@ use crate::validate_unstructured_mesh;
 use crate::LonLatPoint;
 use crate::MpasMesh;
 use crate::UnstructuredMesh;
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::io;
 
 pub fn normalize_unstructured_mesh_placeholder_rows(
@@ -120,6 +122,50 @@ pub(super) fn normalize_mpas_placeholder_inputs(
     }
 
     Ok((normalized, normalized_cellwidth))
+}
+
+pub(super) fn normalize_mpas_placeholder_inputs_cow<'a>(
+    mesh: &'a UnstructuredMesh,
+    cellwidth: &'a [f64],
+) -> io::Result<(Cow<'a, UnstructuredMesh>, Cow<'a, [f64]>)> {
+    if cellwidth.len() != mesh.w_points.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cellwidth length {} must match w_points length {}",
+                cellwidth.len(),
+                mesh.w_points.len()
+            ),
+        ));
+    }
+    validate_unstructured_mesh(mesh)?;
+    let max_cell_id = mesh
+        .m_to_w
+        .par_iter()
+        .map(|row| {
+            row.iter()
+                .copied()
+                .filter_map(|value| usize::try_from(value).ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .reduce(|| 0, usize::max);
+    let max_triangle_id = mesh
+        .w_to_m
+        .par_iter()
+        .map(|row| {
+            row.iter()
+                .copied()
+                .filter_map(|value| usize::try_from(value).ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .reduce(|| 0, usize::max);
+    if max_cell_id < mesh.w_points.len() && max_triangle_id < mesh.m_points.len() {
+        return Ok((Cow::Borrowed(mesh), Cow::Borrowed(cellwidth)));
+    }
+    let (normalized, normalized_cellwidth) = normalize_mpas_placeholder_inputs(mesh, cellwidth)?;
+    Ok((Cow::Owned(normalized), Cow::Owned(normalized_cellwidth)))
 }
 
 pub(super) fn trim_mpas_inserted_placeholder_rows(

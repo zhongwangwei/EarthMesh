@@ -3,7 +3,7 @@ use crate::get_edge_from_unstructured_mesh;
 use crate::lonlat_degrees_from_points;
 use crate::mpas_lat_lon_radians;
 use crate::n_edges_on_cell_usize_from_mesh;
-use crate::pad_f64_rows;
+use crate::pad_f64_rows_in_place;
 use crate::split_cartesian_components;
 use crate::triangles_on_cell_one_based_from_mesh;
 use crate::usize_values_to_i32;
@@ -24,10 +24,12 @@ use earthmesh_mesh::order_vertices_on_cell_one_based;
 use earthmesh_mesh::set_weights_on_edge_one_based;
 use earthmesh_mesh::standardize_vertices_on_cell_rotation_one_based;
 use earthmesh_mesh::GetAreaUnitInput;
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::io;
 
 use super::placeholder_rows::{
-    normalize_mpas_placeholder_inputs, normalized_mpas_output_trim_counts,
+    normalize_mpas_placeholder_inputs_cow, normalized_mpas_output_trim_counts,
     trim_mpas_inserted_placeholder_rows,
 };
 
@@ -69,18 +71,18 @@ fn build_mpas_mesh(
     step: usize,
     open: bool,
 ) -> io::Result<MpasMesh> {
-    let (mesh, cellwidth) = normalize_mpas_placeholder_inputs(mesh, cellwidth)?;
-    let mesh = &mesh;
-    let (trim_cell_rows, trim_vertex_rows) = normalized_mpas_output_trim_counts(mesh);
-    let cellwidth = cellwidth.as_slice();
-    validate_unstructured_mesh(mesh)?;
-    if cellwidth.len() != mesh.w_points.len() {
+    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_cow(mesh, cellwidth)?;
+    let (trim_cell_rows, trim_vertex_rows) = normalized_mpas_output_trim_counts(&mesh_cow);
+    if matches!(mesh_cow, Cow::Owned(_)) {
+        validate_unstructured_mesh(&mesh_cow)?;
+    }
+    if cellwidth_cow.len() != mesh_cow.w_points.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "cellwidth length {} must match w_points length {}",
-                cellwidth.len(),
-                mesh.w_points.len()
+                cellwidth_cow.len(),
+                mesh_cow.w_points.len()
             ),
         ));
     }
@@ -90,7 +92,7 @@ fn build_mpas_mesh(
             "nxp and step must be positive for MPAS nominalMinDc",
         ));
     }
-    if cellwidth
+    if cellwidth_cow
         .iter()
         .any(|value| !value.is_finite() || *value <= 0.0)
     {
@@ -100,12 +102,13 @@ fn build_mpas_mesh(
         ));
     }
 
-    let cells_on_triangle = cells_on_triangle_one_based_from_mesh(mesh)?;
-    let vertices_on_cell = triangles_on_cell_one_based_from_mesh(mesh)?;
-    let n_edges_on_cell = n_edges_on_cell_usize_from_mesh(mesh)?;
-    let triangle_lonlat = lonlat_degrees_from_points(&mesh.m_points);
-    let cell_lonlat = lonlat_degrees_from_points(&mesh.w_points);
-    let edge_output = get_edge_from_unstructured_mesh(mesh)?;
+    let cells_on_triangle = cells_on_triangle_one_based_from_mesh(&mesh_cow)?;
+    let vertices_on_cell = triangles_on_cell_one_based_from_mesh(&mesh_cow)?;
+    let n_edges_on_cell = n_edges_on_cell_usize_from_mesh(&mesh_cow)?;
+    let triangle_lonlat = lonlat_degrees_from_points(&mesh_cow.m_points);
+    let cell_lonlat = lonlat_degrees_from_points(&mesh_cow.w_points);
+    let edge_output = get_edge_from_unstructured_mesh(&mesh_cow)?;
+    drop(mesh_cow);
 
     let vertices = lonlat_points_to_unit_xyz(&triangle_lonlat);
     let cells = lonlat_points_to_unit_xyz(&cell_lonlat);
@@ -157,6 +160,7 @@ fn build_mpas_mesh(
             "failed to build MPAS cell connectivity from unstructured mesh",
         )
     })?;
+    drop(vertices_on_cell);
 
     let area_input = GetAreaUnitInput {
         vertices: &vertices,
@@ -212,17 +216,22 @@ fn build_mpas_mesh(
             "failed to compute MPAS edge distance/angle payload",
         )
     })?;
+    drop(lon_edge_degrees);
+    drop(lat_edge_degrees);
+    drop(lat_vertex_degrees);
 
     // An open site has no cell to weigh: its edges are left without weights,
     // as an edge with no second cell is.
-    let weighed_cells_on_edge = if open {
-        edge_output
-            .cells_on_edge
-            .iter()
-            .map(|cells| cells.map(|cell| if n_edges_on_cell[cell] == 0 { 0 } else { cell }))
-            .collect::<Vec<_>>()
+    let weighed_cells_on_edge: Cow<'_, [[usize; 2]]> = if open {
+        Cow::Owned(
+            edge_output
+                .cells_on_edge
+                .iter()
+                .map(|cells| cells.map(|cell| if n_edges_on_cell[cell] == 0 { 0 } else { cell }))
+                .collect::<Vec<_>>(),
+        )
     } else {
-        edge_output.cells_on_edge.clone()
+        Cow::Borrowed(&edge_output.cells_on_edge)
     };
     let weights = set_weights_on_edge_one_based(
         &area.area_cell,
@@ -232,7 +241,7 @@ fn build_mpas_mesh(
         &area.kite_areas_on_vertex,
         &cell_connectivity.edges_on_cell,
         &cells_on_triangle,
-        &weighed_cells_on_edge,
+        weighed_cells_on_edge.as_ref(),
         &ordered_vertices_on_cell,
         &edge_output.vertices_on_edge,
         &n_edges_on_cell,
@@ -243,19 +252,31 @@ fn build_mpas_mesh(
             "failed to compute MPAS weightsOnEdge payload",
         )
     })?;
+    drop(weighed_cells_on_edge);
+    drop(cells_on_triangle);
 
     let (x_vertex, y_vertex, z_vertex) = split_cartesian_components(&vertices);
+    drop(vertices);
     let (x_cell, y_cell, z_cell) = split_cartesian_components(&cells);
+    drop(cells);
     let (x_edge, y_edge, z_edge) = split_cartesian_components(&edge_points);
+    drop(edge_points);
     let (lat_cell, lon_cell) = mpas_lat_lon_radians(&cell_lonlat);
+    drop(cell_lonlat);
     let (lat_vertex, lon_vertex) = mpas_lat_lon_radians(&triangle_lonlat);
+    drop(triangle_lonlat);
     let (lat_edge, lon_edge) = mpas_lat_lon_radians(&edge_output.edge_points);
+    drop(edge_output.edge_points);
 
-    let min_cellwidth = cellwidth.iter().copied().fold(f64::INFINITY, f64::min);
-    let mesh_density = cellwidth
-        .iter()
+    let min_cellwidth = cellwidth_cow
+        .par_iter()
+        .copied()
+        .reduce(|| f64::INFINITY, f64::min);
+    let mesh_density = cellwidth_cow
+        .par_iter()
         .map(|width| (min_cellwidth / width).powi(4))
         .collect::<Vec<_>>();
+    drop(cellwidth_cow);
     let nominal_min_dc_km = match u32::try_from(step - 1)
         .ok()
         .and_then(|shift| 1_usize.checked_shl(shift))
@@ -273,6 +294,35 @@ fn build_mpas_mesh(
     };
     let nominal_min_dc = nominal_min_dc_km / earthmesh_core::EARTH_RADIUS_METERS * 1000.0;
 
+    let n_edges_on_cell_i32 = usize_values_to_i32("n_edges_on_cell", &n_edges_on_cell)?;
+    let cells_on_cell =
+        zero_based_padded_rows("cells_on_cell", &cell_connectivity.cells_on_cell, 10)?;
+    drop(cell_connectivity.cells_on_cell);
+    let vertices_on_cell =
+        zero_based_padded_rows("vertices_on_cell", &ordered_vertices_on_cell, 10)?;
+    drop(ordered_vertices_on_cell);
+    let edges_on_cell =
+        zero_based_padded_rows("edges_on_cell", &cell_connectivity.edges_on_cell, 10)?;
+    drop(cell_connectivity.edges_on_cell);
+    let cells_on_vertex = zero_based_triplet_rows("cells_on_vertex", &edge_output.cells_on_vertex)?;
+    drop(edge_output.cells_on_vertex);
+    let edges_on_vertex = zero_based_triplet_rows("edges_on_vertex", &edge_output.edges_on_vertex)?;
+    drop(edge_output.edges_on_vertex);
+    let cells_on_edge = zero_based_pair_rows("cells_on_edge", &edge_output.cells_on_edge)?;
+    drop(edge_output.cells_on_edge);
+    let vertices_on_edge = zero_based_pair_rows("vertices_on_edge", &edge_output.vertices_on_edge)?;
+    drop(edge_output.vertices_on_edge);
+    let n_edges_on_edge = usize_values_to_i32("n_edges_on_edge", &weights.n_edges_on_edge)?;
+    drop(weights.n_edges_on_edge);
+    let edges_on_edge = zero_based_padded_rows("edges_on_edge", &weights.edges_on_edge, 20)?;
+    drop(weights.edges_on_edge);
+    let weights_on_edge = pad_f64_rows_in_place(weights.weights_on_edge, 20);
+    let kite_areas_on_vertex = area
+        .kite_areas_on_vertex
+        .into_par_iter()
+        .map(|row| row.to_vec())
+        .collect();
+
     let mut mpas = MpasMesh {
         lat_cell,
         lon_cell,
@@ -289,39 +339,23 @@ fn build_mpas_mesh(
         x_edge,
         y_edge,
         z_edge,
-        n_edges_on_cell: usize_values_to_i32("n_edges_on_cell", &n_edges_on_cell)?,
-        cells_on_cell: zero_based_padded_rows(
-            "cells_on_cell",
-            &cell_connectivity.cells_on_cell,
-            10,
-        )?,
-        vertices_on_cell: zero_based_padded_rows(
-            "vertices_on_cell",
-            &ordered_vertices_on_cell,
-            10,
-        )?,
-        edges_on_cell: zero_based_padded_rows(
-            "edges_on_cell",
-            &cell_connectivity.edges_on_cell,
-            10,
-        )?,
-        cells_on_vertex: zero_based_triplet_rows("cells_on_vertex", &edge_output.cells_on_vertex)?,
-        edges_on_vertex: zero_based_triplet_rows("edges_on_vertex", &edge_output.edges_on_vertex)?,
-        cells_on_edge: zero_based_pair_rows("cells_on_edge", &edge_output.cells_on_edge)?,
-        vertices_on_edge: zero_based_pair_rows("vertices_on_edge", &edge_output.vertices_on_edge)?,
-        n_edges_on_edge: usize_values_to_i32("n_edges_on_edge", &weights.n_edges_on_edge)?,
-        edges_on_edge: zero_based_padded_rows("edges_on_edge", &weights.edges_on_edge, 20)?,
+        n_edges_on_cell: n_edges_on_cell_i32,
+        cells_on_cell,
+        vertices_on_cell,
+        edges_on_cell,
+        cells_on_vertex,
+        edges_on_vertex,
+        cells_on_edge,
+        vertices_on_edge,
+        n_edges_on_edge,
+        edges_on_edge,
         area_cell: area.area_cell,
         area_triangle: area.area_triangle,
-        kite_areas_on_vertex: area
-            .kite_areas_on_vertex
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
+        kite_areas_on_vertex,
         dv_edge: edge_metrics.dv_edge,
         dc_edge: edge_metrics.dc_edge,
         angle_edge: edge_metrics.angle_edge,
-        weights_on_edge: pad_f64_rows(&weights.weights_on_edge, 20),
+        weights_on_edge,
         mesh_density,
         nominal_min_dc,
         error_segment: weights.error_segment,

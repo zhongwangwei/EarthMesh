@@ -383,21 +383,29 @@ impl DualMeshCache {
         edge_sites: &BTreeSet<usize>,
     ) -> Option<Self> {
         let n_verts = mesh.vertices().len();
-        let triangles = mesh.triangles().to_vec();
-        let mut cell_faces = vec![Vec::new(); n_verts];
-        for site in 0..n_verts {
-            if edge_sites.contains(&site) {
-                continue;
+        let mut is_edge = vec![false; n_verts];
+        for &site in edge_sites {
+            if site < n_verts {
+                is_edge[site] = true;
             }
-            let Some(seed) = site_seed[site] else {
-                continue;
-            };
-            let mut ring = mesh.triangle_fan_from(site, seed).ok()?;
-            if let Some((start, _)) = ring.iter().enumerate().min_by_key(|(_, &t)| t) {
-                ring.rotate_left(start);
-            }
-            cell_faces[site] = ring;
         }
+        let triangles = mesh.triangles().to_vec();
+        let cell_faces = (0..n_verts)
+            .into_par_iter()
+            .map(|site| {
+                if is_edge[site] {
+                    return Some(Vec::new());
+                }
+                let Some(seed) = site_seed[site] else {
+                    return Some(Vec::new());
+                };
+                let mut ring = mesh.triangle_fan_from(site, seed).ok()?;
+                if let Some((start, _)) = ring.iter().enumerate().min_by_key(|(_, &t)| t) {
+                    ring.rotate_left(start);
+                }
+                Some(ring)
+            })
+            .collect::<Option<Vec<_>>>()?;
 
         Some(Self {
             triangles,
@@ -726,31 +734,50 @@ pub(super) fn max_adjacent_resolution_ratio(
     edge_sites: &BTreeSet<usize>,
 ) -> Option<f64> {
     let n_verts = mesh.vertices().len();
+    let mut is_edge = vec![false; n_verts];
+    for &site in edge_sites {
+        if site < n_verts {
+            is_edge[site] = true;
+        }
+    }
     let mut site_seed: Vec<Option<usize>> = vec![None; n_verts];
     for face in mesh.active_triangle_slots() {
         for site in mesh.triangles()[face] {
             site_seed[site].get_or_insert(face);
         }
     }
-    let mut areas: Vec<Option<f64>> = vec![None; n_verts];
-    for (site, seed) in site_seed.iter().enumerate() {
-        let Some(seed) = *seed else {
-            continue;
-        };
-        if edge_sites.contains(&site) {
-            continue;
-        }
-        areas[site] = Some(voronoi_area(mesh, site, seed)?);
-    }
-    let mut max_ratio = 1.0_f64;
-    for face in mesh.active_triangle_slots() {
-        let [a, b, c] = mesh.triangles()[face];
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            if let (Some(au), Some(av)) = (areas[u], areas[v]) {
-                max_ratio = max_ratio.max((au.max(av) / au.min(av)).sqrt());
+    let areas: Vec<Option<f64>> = (0..n_verts)
+        .into_par_iter()
+        .map(|site| {
+            if is_edge[site] {
+                return Some(None);
             }
-        }
-    }
+            let Some(seed) = site_seed[site] else {
+                return Some(None);
+            };
+            voronoi_area(mesh, site, seed).map(Some)
+        })
+        .collect::<Option<Vec<Option<f64>>>>()?;
+    let max_ratio = mesh
+        .triangles()
+        .par_chunks(4096)
+        .enumerate()
+        .map(|(chunk, triangles)| {
+            let start = chunk * 4096;
+            let mut local_max = 1.0_f64;
+            for (offset, &[a, b, c]) in triangles.iter().enumerate() {
+                if !mesh.is_triangle_live(start + offset) {
+                    continue;
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    if let (Some(au), Some(av)) = (areas[u], areas[v]) {
+                        local_max = local_max.max((au.max(av) / au.min(av)).sqrt());
+                    }
+                }
+            }
+            local_max
+        })
+        .reduce(|| 1.0_f64, f64::max);
     Some(max_ratio)
 }
 
@@ -2260,47 +2287,134 @@ pub(super) fn repair_dual_edges_whole_mesh(
             }
         }
     }
-    for nbrs in &mut vertex_neighbors {
+    vertex_neighbors.par_iter_mut().for_each(|nbrs| {
         nbrs.sort_unstable();
         nbrs.dedup();
+    });
+    let mut is_edge = vec![false; n_verts];
+    for &site in edge_sites {
+        if site < n_verts {
+            is_edge[site] = true;
+        }
     }
     let mut all_interior_seeds: Vec<(usize, usize)> = Vec::new();
     for (site, seed_opt) in site_seed.iter().enumerate() {
         if let Some(seed) = *seed_opt {
-            if !edge_sites.contains(&site) {
+            if !is_edge[site] {
                 all_interior_seeds.push((site, seed));
             }
         }
     }
 
-    let mut near_warning = BTreeSet::new();
-    let mut interior_areas: Vec<Option<f64>> = vec![None; n_verts];
-    for &(site, seed) in &all_interior_seeds {
-        let Ok(cell) = mesh.voronoi_cell_from(site, seed) else {
-            continue;
-        };
-        let Some((ratio, cv)) = dual_edge_metrics(&cell) else {
-            continue;
-        };
-        if ratio > ratio_limit * 0.80 || cv > cv_limit * 0.80 {
-            near_warning.insert(site);
-        }
-        if let Some(p0) = normalized_point(mesh.vertices()[site]) {
-            interior_areas[site] = voronoi_cell_area(p0, &cell);
-        }
+    struct DualShapeSample {
+        site: usize,
+        area: Option<f64>,
+        metrics: Option<(f64, f64)>,
     }
-    for face in mesh.active_triangle_slots() {
-        let [a, b, c] = mesh.triangles()[face];
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            if let (Some(au), Some(av)) = (interior_areas[u], interior_areas[v]) {
-                let adj = (au.max(av) / au.min(av)).sqrt();
-                if adj > adj_warn_limit {
-                    near_warning.insert(u);
-                    near_warning.insert(v);
+    struct DualEdgeChunk {
+        max_adj: f64,
+        adj_warnings: usize,
+        warn_pairs: Vec<(usize, usize)>,
+    }
+    type DualSummaryTuple = (f64, usize, f64, usize, f64, usize);
+    let summarize_parallel = |mesh: &MeshState,
+                              collect_near_warn: bool|
+     -> (DualSummaryTuple, BTreeSet<usize>) {
+        let mut interior_areas: Vec<Option<f64>> = vec![None; n_verts];
+        let shape_results: Vec<DualShapeSample> = all_interior_seeds
+            .par_iter()
+            .map(|&(site, seed)| {
+                let Ok(cell) = mesh.voronoi_cell_from(site, seed) else {
+                    return DualShapeSample {
+                        site,
+                        area: None,
+                        metrics: None,
+                    };
+                };
+                let metrics = dual_edge_metrics(&cell);
+                let area = if !collect_near_warn || metrics.is_some() {
+                    normalized_point(mesh.vertices()[site])
+                        .and_then(|p0| voronoi_cell_area(p0, &cell))
+                } else {
+                    None
+                };
+                DualShapeSample {
+                    site,
+                    area,
+                    metrics,
+                }
+            })
+            .collect();
+        let mut max_r = 0.0_f64;
+        let mut rw = 0usize;
+        let mut max_cv = 0.0_f64;
+        let mut cvw = 0usize;
+        let mut near_warn = BTreeSet::new();
+        for sample in shape_results {
+            interior_areas[sample.site] = sample.area;
+            if let Some((ratio, cv)) = sample.metrics {
+                max_r = max_r.max(ratio);
+                max_cv = max_cv.max(cv);
+                rw += usize::from(ratio > ratio_limit);
+                cvw += usize::from(cv > cv_limit);
+                if collect_near_warn && (ratio > ratio_limit * 0.80 || cv > cv_limit * 0.80) {
+                    near_warn.insert(sample.site);
                 }
             }
         }
-    }
+        let edge_chunks: Vec<DualEdgeChunk> = mesh
+            .triangles()
+            .par_chunks(4096)
+            .enumerate()
+            .map(|(chunk, triangles)| {
+                let start = chunk * 4096;
+                let mut local_max_adj = 1.0_f64;
+                let mut local_adjw = 0usize;
+                let mut warn_pairs = Vec::new();
+                for (offset, &tri) in triangles.iter().enumerate() {
+                    let face = start + offset;
+                    if !mesh.is_triangle_live(face) {
+                        continue;
+                    }
+                    let nbrs = mesh.neighbours()[face];
+                    for (corner, &other) in nbrs.iter().enumerate() {
+                        if other == 0 || !mesh.is_triangle_live(other) || face < other {
+                            let u = tri[(corner + 1) % 3];
+                            let v = tri[(corner + 2) % 3];
+                            if let (Some(au), Some(av)) = (interior_areas[u], interior_areas[v]) {
+                                let adj = (au.max(av) / au.min(av)).sqrt();
+                                local_max_adj = local_max_adj.max(adj);
+                                if adj > adj_warn_limit {
+                                    local_adjw += 1;
+                                    if collect_near_warn {
+                                        warn_pairs.push((u, v));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DualEdgeChunk {
+                    max_adj: local_max_adj,
+                    adj_warnings: local_adjw,
+                    warn_pairs,
+                }
+            })
+            .collect();
+        let mut max_adj = 1.0_f64;
+        let mut adjw = 0usize;
+        for chunk in edge_chunks {
+            max_adj = max_adj.max(chunk.max_adj);
+            adjw += chunk.adj_warnings;
+            for (u, v) in chunk.warn_pairs {
+                near_warn.insert(u);
+                near_warn.insert(v);
+            }
+        }
+        ((max_r, rw, max_cv, cvw, max_adj, adjw), near_warn)
+    };
+
+    let (before_stats, near_warning) = summarize_parallel(mesh, true);
     if near_warning.is_empty() {
         return 0;
     }
@@ -2320,12 +2434,12 @@ pub(super) fn repair_dual_edges_whole_mesh(
     active_set.retain(|u| !fixed_sites.contains(u) && !vertex_faces[*u].is_empty());
     let movable: Vec<usize> = active_set.iter().copied().collect();
     let vertex_seeds: Vec<Vec<(usize, usize)>> = movable
-        .iter()
+        .par_iter()
         .map(|&site| {
             let mut cell_sites = BTreeSet::new();
             for &face in &vertex_faces[site] {
                 for other in mesh.triangles()[face] {
-                    if !edge_sites.contains(&other) {
+                    if !is_edge[other] {
                         cell_sites.insert(other);
                     }
                 }
@@ -2344,48 +2458,10 @@ pub(super) fn repair_dual_edges_whole_mesh(
 
     let initial_positions = mesh.vertices().to_vec();
     let initial_scales: Vec<f64> = (0..n_verts)
+        .into_par_iter()
         .map(|u| local_vertex_edge_scale(mesh, u, &vertex_faces[u]).unwrap_or(0.0))
         .collect();
 
-    let summarize = |mesh: &MeshState| -> (f64, usize, f64, usize, f64, usize) {
-        let mut max_r = 0.0_f64;
-        let mut rw = 0usize;
-        let mut max_cv = 0.0_f64;
-        let mut cvw = 0usize;
-        let mut areas: Vec<Option<f64>> = vec![None; n_verts];
-        for &(site, seed) in &all_interior_seeds {
-            if let Ok(cell) = mesh.voronoi_cell_from(site, seed) {
-                if let Some((ratio, cv)) = dual_edge_metrics(&cell) {
-                    max_r = max_r.max(ratio);
-                    max_cv = max_cv.max(cv);
-                    rw += usize::from(ratio > ratio_limit);
-                    cvw += usize::from(cv > cv_limit);
-                }
-                if let Some(p0) = normalized_point(mesh.vertices()[site]) {
-                    areas[site] = voronoi_cell_area(p0, &cell);
-                }
-            }
-        }
-        let mut max_adj = 1.0_f64;
-        let mut adjw = 0usize;
-        let mut seen_edges = BTreeSet::new();
-        for face in mesh.active_triangle_slots() {
-            let [a, b, c] = mesh.triangles()[face];
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = (u.min(v), u.max(v));
-                if !seen_edges.insert(key) {
-                    continue;
-                }
-                if let (Some(au), Some(av)) = (areas[key.0], areas[key.1]) {
-                    let adj = (au.max(av) / au.min(av)).sqrt();
-                    max_adj = max_adj.max(adj);
-                    adjw += usize::from(adj > adj_warn_limit);
-                }
-            }
-        }
-        (max_r, rw, max_cv, cvw, max_adj, adjw)
-    };
-    let before_stats = summarize(mesh);
     let adj_limit = effective_adj_ratio_limit(Some(before_stats.4), thresholds);
     let Some(cache) = DualMeshCache::build(mesh, &site_seed, edge_sites) else {
         return 0;
@@ -3073,7 +3149,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
     }
 
     if timing_enabled {
-        let after_stats = summarize(mesh);
+        let (after_stats, _) = summarize_parallel(mesh, false);
         eprintln!(
             "earthmesh_cli: cmrc_detail phase=post_epoch_dual_repair movable={} accepted={} \
              max_ratio={:.4}->{:.4} ratio_warnings={}->{} max_cv={:.4}->{:.4} cv_warnings={}->{} \

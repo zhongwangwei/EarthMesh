@@ -1,6 +1,8 @@
 use crate::mother_grid::{push_oriented, MotherGrid, TriangleAddress, VertexAddress};
-use earthmesh_mesh::{CartesianPoint, MeshState};
+use earthmesh_mesh::{orientation_on_sphere, CartesianPoint, MeshState, Sign};
+use rayon::prelude::*;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Exact hierarchy leaves. Each leaf is a source face or one of its ancestors.
@@ -231,52 +233,25 @@ pub(super) fn rebuild_from_leaf_set_with_custom_face_slots(
     rebuild_within(source, leaf_set, custom_face_slots, custom_triangles, None)
 }
 
-/// Which source faces a rebuild covers, as it claims them: every active one
-/// in a table the size of the mesh, or a window's in a set (guide 11.144).
-enum Coverage<'a> {
-    Whole {
-        covered: Vec<bool>,
-        /// The faces to cover, when a window's.
-        within: Option<&'a BTreeSet<usize>>,
-    },
-    Window {
-        faces: &'a BTreeSet<usize>,
-        claimed: std::collections::HashSet<usize>,
-    },
+/// Which source faces a sparse window rebuild covers as it claims them.
+struct WindowCoverage<'a> {
+    faces: &'a BTreeSet<usize>,
+    claimed: std::collections::HashSet<usize>,
 }
 
-impl Coverage<'_> {
-    /// Claims `slot`; whether it was claimed already.
+impl WindowCoverage<'_> {
     fn claim(&mut self, slot: usize) -> Result<bool, String> {
-        match self {
-            Coverage::Whole { covered, .. } => Ok(std::mem::replace(&mut covered[slot], true)),
-            Coverage::Window { faces, claimed } => {
-                if !faces.contains(&slot) {
-                    return Err(format!("source face {slot} lies outside the search window"));
-                }
-                Ok(!claimed.insert(slot))
-            }
+        if !self.faces.contains(&slot) {
+            return Err(format!("source face {slot} lies outside the search window"));
         }
+        Ok(!self.claimed.insert(slot))
     }
 
-    /// The first face to cover that is not.
-    fn first_uncovered(&self, source: &MotherGrid) -> Option<usize> {
-        match self {
-            Coverage::Whole {
-                covered,
-                within: None,
-            } => source
-                .mesh
-                .active_triangle_slots()
-                .find(|&face| !covered[face]),
-            Coverage::Whole {
-                covered,
-                within: Some(faces),
-            } => faces.iter().copied().find(|&face| !covered[face]),
-            Coverage::Window { faces, claimed } => {
-                faces.iter().copied().find(|face| !claimed.contains(face))
-            }
-        }
+    fn first_uncovered(&self) -> Option<usize> {
+        self.faces
+            .iter()
+            .copied()
+            .find(|face| !self.claimed.contains(face))
     }
 }
 
@@ -312,18 +287,180 @@ pub(super) fn rebuild_within(
     // size of the level, as the whole is; a smaller one in sets.
     let sparse =
         within.is_some_and(|faces| faces.len().saturating_mul(16) < source.mesh.triangles().len());
-    let mut covered = match within {
-        Some(faces) if sparse => Coverage::Window {
-            faces,
-            claimed: std::collections::HashSet::with_capacity(faces.len()),
-        },
-        _ => Coverage::Whole {
-            covered: vec![false; source.mesh.triangles().len()],
-            within,
-        },
+    let mut leaf_triangles =
+        Vec::<[usize; 3]>::with_capacity(leaf_set.leaves.len() + custom_triangles.len());
+    let mut leaf_addresses = Vec::<Option<TriangleAddress>>::with_capacity(
+        leaf_set.leaves.len() + custom_triangles.len(),
+    );
+
+    if !sparse {
+        let n_tris = source.mesh.triangles().len();
+        let covered: Vec<AtomicBool> = (0..n_tris).map(|_| AtomicBool::new(false)).collect();
+        for &slot in custom_face_slots {
+            if !source.mesh.is_triangle_live(slot) {
+                return Err(format!("custom source face {slot} is not active"));
+            }
+            if within.is_some_and(|faces| !faces.contains(&slot)) {
+                return Err(format!("source face {slot} lies outside the search window"));
+            }
+            if covered[slot].swap(true, Ordering::Relaxed) {
+                return Err(format!("source face {slot} is covered more than once"));
+            }
+        }
+        let leaves: Vec<TriangleAddress> = leaf_set.leaves.iter().copied().collect();
+        let built_leaves = leaves
+            .par_iter()
+            .map(|&leaf| {
+                if source_has_face(source, leaf) {
+                    let slot = source_face_slot(source, leaf)?;
+                    if within.is_some_and(|faces| !faces.contains(&slot)) {
+                        return Err(format!("source face {slot} lies outside the search window"));
+                    }
+                    if covered[slot].swap(true, Ordering::Relaxed) {
+                        return Err(format!("source face {slot} is covered more than once"));
+                    }
+                    return Ok((source.mesh.triangles()[slot], leaf));
+                }
+                let mut corner_sites = Vec::new();
+                for child in source_faces_under(source, leaf)? {
+                    let slot = source_face_slot(source, child)?;
+                    if within.is_some_and(|faces| !faces.contains(&slot)) {
+                        return Err(format!("source face {slot} lies outside the search window"));
+                    }
+                    if covered[slot].swap(true, Ordering::Relaxed) {
+                        return Err(format!("source face {slot} is covered more than once"));
+                    }
+                    corner_sites.extend_from_slice(&source.mesh.triangles()[slot]);
+                }
+                corner_sites.sort_unstable();
+                let mut single_sites = Vec::with_capacity(3);
+                for run in corner_sites.chunk_by(|a, b| a == b) {
+                    if run.len() == 1 {
+                        single_sites.push(run[0]);
+                    }
+                }
+                if single_sites.len() != 3 {
+                    return Err(format!(
+                        "hierarchy leaf {leaf:?} has {} source corner sites, expected 3",
+                        single_sites.len()
+                    ));
+                }
+                let corners = [
+                    source_corner_site(source, leaf, 0)?,
+                    source_corner_site(source, leaf, 1)?,
+                    source_corner_site(source, leaf, 2)?,
+                ];
+                if corners
+                    .iter()
+                    .any(|site| single_sites.binary_search(site).is_err())
+                {
+                    return Err(format!(
+                        "hierarchy leaf {leaf:?} source corner ordering is inconsistent"
+                    ));
+                }
+                Ok((corners, leaf))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (tri, leaf) in built_leaves {
+            leaf_triangles.push(tri);
+            leaf_addresses.push(Some(leaf));
+        }
+        for &triangle in custom_triangles {
+            leaf_triangles.push(triangle);
+            leaf_addresses.push(None);
+        }
+        let uncovered = match within {
+            None => (0..n_tris).into_par_iter().find_first(|&face| {
+                source.mesh.is_triangle_live(face) && !covered[face].load(Ordering::Relaxed)
+            }),
+            Some(faces) => faces
+                .iter()
+                .copied()
+                .find(|&face| !covered[face].load(Ordering::Relaxed)),
+        };
+        if let Some(face) = uncovered {
+            return Err(format!(
+                "active source face {face} is not covered by the hierarchy leaves"
+            ));
+        }
+        log_detail("coverage");
+
+        if let Some(site) = leaf_triangles
+            .par_iter()
+            .flat_map(|triangle| triangle.par_iter().copied())
+            .find_any(|&site| !source.mesh.is_vertex_live(site))
+        {
+            return Err(format!("hierarchy leaf uses inactive source site {site}"));
+        }
+        let mut vertices = Vec::with_capacity(source.mesh.vertices().len());
+        vertices.resize(2, CartesianPoint::new(0.0, 0.0, 0.0));
+        let mut source_vertex_slots = Vec::with_capacity(source.mesh.vertices().len());
+        source_vertex_slots.resize(2, None);
+        let used_sites: Vec<AtomicBool> = (0..source.mesh.vertices().len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        leaf_triangles.par_chunks(4096).for_each(|tris| {
+            for &tri in tris {
+                used_sites[tri[0]].store(true, Ordering::Relaxed);
+                used_sites[tri[1]].store(true, Ordering::Relaxed);
+                used_sites[tri[2]].store(true, Ordering::Relaxed);
+            }
+        });
+        let mut old_to_new = vec![None; source.mesh.vertices().len()];
+        for old in source.mesh.active_vertex_slots() {
+            if used_sites[old].load(Ordering::Relaxed) {
+                old_to_new[old] = Some(vertices.len());
+                vertices.push(source.mesh.vertices()[old]);
+                source_vertex_slots.push(Some(old));
+            }
+        }
+        log_detail("compact");
+        let oriented = leaf_triangles
+            .into_par_iter()
+            .zip(leaf_addresses)
+            .map(|(triangle, address)| {
+                let mut tri =
+                    triangle.map(|old| old_to_new[old].expect("used source site was compacted"));
+                match orientation_on_sphere(vertices[tri[0]], vertices[tri[1]], vertices[tri[2]]) {
+                    Ok(Sign::Positive) => {}
+                    Ok(Sign::Negative) => tri.swap(1, 2),
+                    Ok(Sign::Zero) => return Err("degenerate mother-grid triangle".into()),
+                    Err(e) => return Err(e.to_string()),
+                }
+                Ok((tri, address))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut triangles = Vec::with_capacity(oriented.len() + 2);
+        triangles.resize(2, [1usize; 3]);
+        let mut triangle_addresses = Vec::with_capacity(oriented.len() + 2);
+        triangle_addresses.resize(2, None);
+        for (tri, address) in oriented {
+            triangles.push(tri);
+            triangle_addresses.push(address);
+        }
+        log_detail("orient");
+
+        let mesh = MeshState::from_parts(vertices, triangles).map_err(|errors| {
+            errors
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+        log_detail("mesh_state");
+        return Ok(HierarchyLeafMesh {
+            mesh,
+            triangle_addresses,
+            source_vertex_slots,
+        });
+    }
+
+    let mut covered = WindowCoverage {
+        faces: within.expect("sparse branch requires within"),
+        claimed: std::collections::HashSet::with_capacity(
+            within.expect("sparse branch requires within").len(),
+        ),
     };
-    let mut leaf_triangles = Vec::<[usize; 3]>::new();
-    let mut leaf_addresses = Vec::<Option<TriangleAddress>>::new();
 
     for &slot in custom_face_slots {
         if !source.mesh.is_triangle_live(slot) {
@@ -382,7 +519,7 @@ pub(super) fn rebuild_within(
         leaf_addresses.push(None);
     }
 
-    if let Some(face) = covered.first_uncovered(source) {
+    if let Some(face) = covered.first_uncovered() {
         return Err(format!(
             "active source face {face} is not covered by the hierarchy leaves"
         ));
@@ -403,29 +540,7 @@ pub(super) fn rebuild_within(
     let new_of = |old: usize, new: &std::collections::HashMap<usize, usize>| new[&old];
     let mut triangles = vec![[1usize; 3]; 2];
     let mut triangle_addresses = vec![None, None];
-    if !sparse {
-        let mut used_sites = vec![false; source.mesh.vertices().len()];
-        for site in leaf_triangles
-            .iter()
-            .flat_map(|triangle| triangle.iter().copied())
-        {
-            used_sites[site] = true;
-        }
-        let mut old_to_new = vec![None; source.mesh.vertices().len()];
-        for old in source.mesh.active_vertex_slots() {
-            if used_sites[old] {
-                old_to_new[old] = Some(vertices.len());
-                vertices.push(source.mesh.vertices()[old]);
-                source_vertex_slots.push(Some(old));
-            }
-        }
-        log_detail("compact");
-        for (triangle, address) in leaf_triangles.into_iter().zip(leaf_addresses) {
-            let tri = triangle.map(|old| old_to_new[old].expect("used source site was compacted"));
-            push_oriented(&mut triangles, &vertices, tri)?;
-            triangle_addresses.push(address);
-        }
-    } else {
+    {
         let used_sites = leaf_triangles
             .iter()
             .flat_map(|triangle| triangle.iter().copied())

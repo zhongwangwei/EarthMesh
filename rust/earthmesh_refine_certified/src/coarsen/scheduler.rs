@@ -17,6 +17,7 @@ use crate::{
 };
 use earthmesh_mesh::MeshState;
 use earthmesh_quality::{domain::QualityZone, QualityThresholds};
+use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -916,6 +917,7 @@ fn run_elastic_component_epochs_impl(
         report.delivered_histogram = delivered_histogram;
     }
 
+    let mut post_repair_remap: Option<ConservativeRemap> = None;
     if committed_any && dual_repair.mode == DualRepairMode::WholeMeshCoupled {
         let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
         let edge_sites = region
@@ -1054,21 +1056,25 @@ fn run_elastic_component_epochs_impl(
                         config.max_adjacent_level_delta,
                         region.map(|region| &region.scope),
                     )
-                    .map(|_| ())
                 })
             } else {
                 Err(format!(
                     "adjacent resolution ratio exceeds limit {adj_limit:.4}"
                 ))
             };
-            if let Err(reason) = global_result {
-                if timing_enabled {
-                    eprintln!(
-                        "earthmesh_cli: cmrc_detail phase=post_epoch_dual_repair_global_rejected reason={reason}"
-                    );
+            match global_result {
+                Ok(remap) => {
+                    post_repair_remap = Some(remap);
                 }
-                if let Err(sync_err) = state.sync_mesh_positions(&pre_repair_positions) {
-                    return ElasticCmrcOutcome::InvalidInput { reason: sync_err };
+                Err(reason) => {
+                    if timing_enabled {
+                        eprintln!(
+                            "earthmesh_cli: cmrc_detail phase=post_epoch_dual_repair_global_rejected reason={reason}"
+                        );
+                    }
+                    if let Err(sync_err) = state.sync_mesh_positions(&pre_repair_positions) {
+                        return ElasticCmrcOutcome::InvalidInput { reason: sync_err };
+                    }
                 }
             }
         }
@@ -1079,7 +1085,9 @@ fn run_elastic_component_epochs_impl(
     // certified the rows and requirements of the cells it changed, and the
     // whole remap is made and certified here, once (guide 11.145). Nothing
     // committed leaves every cell its own.
-    let final_remap = if committed_any {
+    let final_remap = if let Some(remap) = post_repair_remap {
+        Some(remap)
+    } else if committed_any {
         let started = Instant::now();
         let remap = match certify_stage_cells(
             grid,
@@ -1211,41 +1219,44 @@ fn region_parent_requirements(
     level_grid: &MotherGrid,
     required_levels: &[usize],
 ) -> Result<Vec<ExplicitParentRequirement>, String> {
-    let mut requirements = BTreeMap::new();
-    for child in level_grid.triangle_addresses.iter().flatten().copied() {
-        let parent = child
-            .parent_2_to_1()
-            .ok_or_else(|| format!("level child {child:?} has no parent"))?;
-        if requirements.contains_key(&parent) {
-            continue;
-        }
-        let children = parent
-            .children_2_to_1()
-            .ok_or_else(|| format!("invalid hierarchy parent {parent:?}"))?;
-        let available = children
-            .iter()
-            .all(|child| state.leaf_set().leaves.contains(child));
-        let mut maximum_required_level = 0usize;
-        visit_source_descendant_faces(source, parent, &mut |face| {
-            for site in source.mesh.triangles()[face] {
-                maximum_required_level = maximum_required_level.max(
-                    *required_levels
-                        .get(site)
-                        .ok_or_else(|| format!("source site {site} has no required level"))?,
-                );
-            }
-            Ok(())
-        })?;
-        requirements.insert(
-            parent,
-            ExplicitParentRequirement {
+    let mut parents = level_grid
+        .triangle_addresses
+        .iter()
+        .flatten()
+        .map(|&child| {
+            child
+                .parent_2_to_1()
+                .ok_or_else(|| format!("level child {child:?} has no parent"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    parents.par_sort_unstable();
+    parents.dedup();
+    let leaves = &state.leaf_set().leaves;
+    parents
+        .into_par_iter()
+        .map(|parent| {
+            let children = parent
+                .children_2_to_1()
+                .ok_or_else(|| format!("invalid hierarchy parent {parent:?}"))?;
+            let available = children.iter().all(|child| leaves.contains(child));
+            let mut maximum_required_level = 0usize;
+            visit_source_descendant_faces(source, parent, &mut |face| {
+                for site in source.mesh.triangles()[face] {
+                    maximum_required_level = maximum_required_level.max(
+                        *required_levels
+                            .get(site)
+                            .ok_or_else(|| format!("source site {site} has no required level"))?,
+                    );
+                }
+                Ok(())
+            })?;
+            Ok(ExplicitParentRequirement {
                 parent,
                 maximum_required_level,
                 available,
-            },
-        );
-    }
-    Ok(requirements.into_values().collect())
+            })
+        })
+        .collect()
 }
 
 /// `histogram` plus `count` settled cells at `level`.
@@ -1389,17 +1400,15 @@ fn certify_stage_geometry(
     scope: Option<&super::RegionScope>,
 ) -> Result<(), String> {
     let geometry_scope = scope.map(|scope| scope.geometry_scope(source, state.mesh()));
-    let verify = |certificate: Certificate| match &geometry_scope {
-        None => certificate.verify_geometry(&state.mesh().mesh),
-        Some(region) => {
-            certificate.verify_geometry_within(&state.mesh().mesh, &region.edge_sites, region.euler)
-        }
-    };
-    verify(Certificate::internal_for(angle_contract))
-        .map_err(|error| format!("internal geometry: {error:?}"))?;
-    verify(Certificate::final_delivery_for(angle_contract))
-        .map_err(|error| format!("final geometry: {error:?}"))?;
-    Ok(())
+    let internal = Certificate::internal_for(angle_contract);
+    let final_delivery = Certificate::final_delivery_for(angle_contract);
+    internal.verify_geometry_pair(
+        &final_delivery,
+        &state.mesh().mesh,
+        geometry_scope
+            .as_ref()
+            .map(|region| (&region.edge_sites, region.euler)),
+    )
 }
 
 /// The remap from the source mother to the state's mesh and every cell's

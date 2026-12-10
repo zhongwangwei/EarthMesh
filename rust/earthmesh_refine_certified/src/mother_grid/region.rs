@@ -10,11 +10,15 @@
 //! from the whole grid.
 
 use super::{
-    icosahedron_faces, icosahedron_vertices, push_oriented, weighted, AddressMap, MotherGrid,
-    TriangleAddress, TriangleOrientation, VertexAddress,
+    icosahedron_faces, icosahedron_vertices, weighted, AddressMap, MotherGrid, TriangleAddress,
+    TriangleOrientation, VertexAddress,
 };
-use earthmesh_mesh::{normalize_cartesian_to_radius, CartesianPoint, MeshState};
-use std::collections::{BTreeMap, BTreeSet};
+use earthmesh_mesh::{
+    normalize_cartesian_to_radius, orientation_on_sphere, CartesianPoint, MeshState, Sign,
+};
+use rayon::prelude::*;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where `generate` first reaches a lattice vertex: the base face that inserts
 /// it and the vertex's `(i, j)` there. A vertex on an icosahedron edge or
@@ -280,8 +284,10 @@ impl MotherGrid {
         if n == 0 {
             return Err("mother subdivision must be positive".into());
         }
-        let faces = faces.into_iter().collect::<BTreeSet<_>>();
-        if let Some(face) = faces.iter().find(|face| {
+        let mut faces = faces.into_iter().collect::<Vec<_>>();
+        faces.par_sort_unstable();
+        faces.dedup();
+        if let Some(face) = faces.par_iter().find_first(|face| {
             face.n == 0
                 || face.n > n
                 || !n.is_multiple_of(face.n)
@@ -292,45 +298,79 @@ impl MotherGrid {
                 "face {face:?} is not a lattice face dividing level {n}"
             ));
         }
-        let mut origins = BTreeSet::new();
-        let mut face_origins = Vec::with_capacity(faces.len());
-        for &face in &faces {
-            let mut corners = [VertexOrigin {
-                face: 0,
-                i: 0,
-                j: 0,
-            }; 3];
-            let ratio = n / face.n;
-            for (corner, (i, j)) in corners.iter_mut().zip(face_lattice_corners(face)) {
-                *corner = vertex_origin(n, face.base_face, i * ratio, j * ratio)?;
-            }
-            origins.extend(corners);
-            face_origins.push((face, corners));
+        let face_origins = faces
+            .par_iter()
+            .map(|&face| {
+                let mut corners = [VertexOrigin {
+                    face: 0,
+                    i: 0,
+                    j: 0,
+                }; 3];
+                let ratio = n / face.n;
+                for (corner, (i, j)) in corners.iter_mut().zip(face_lattice_corners(face)) {
+                    *corner = vertex_origin(n, face.base_face, i * ratio, j * ratio)?;
+                }
+                Ok((face, corners))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut origins = Vec::with_capacity(face_origins.len() * 3);
+        for &(_, corners) in &face_origins {
+            origins.extend_from_slice(&corners);
         }
+        origins.par_sort_unstable();
+        origins.dedup();
 
         let base = icosahedron_vertices();
-        let mut vertices = vec![CartesianPoint::new(0.0, 0.0, 0.0); 2];
-        let mut addresses = vec![None, None];
-        let mut slot_origins = vec![None, None];
-        let mut slot_of = BTreeMap::new();
-        for origin in origins {
-            slot_of.insert(origin, vertices.len());
-            vertices.push(origin_position_on(n, origin, &base)?);
-            addresses.push(Some(origin_address(n, origin)));
+        let computed = origins
+            .par_iter()
+            .map(|&origin| {
+                let pt = origin_position_on(n, origin, &base)?;
+                let addr = origin_address(n, origin);
+                Ok((pt, addr, origin))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut vertices = Vec::with_capacity(origins.len() + 2);
+        vertices.resize(2, CartesianPoint::new(0.0, 0.0, 0.0));
+        let mut addresses = Vec::with_capacity(origins.len() + 2);
+        addresses.resize(2, None);
+        let mut slot_origins = Vec::with_capacity(origins.len() + 2);
+        slot_origins.resize(2, None);
+        for (pt, addr, origin) in computed {
+            vertices.push(pt);
+            addresses.push(Some(addr));
             slot_origins.push(Some(origin));
         }
 
-        let mut triangles = vec![[1usize; 3]; 2];
-        let mut triangle_addresses = vec![None, None];
+        let oriented = face_origins
+            .par_iter()
+            .map(|&(face, corners)| {
+                let mut tri = corners.map(|origin| {
+                    origins
+                        .binary_search(&origin)
+                        .expect("face origin was collected into origins")
+                        + 2
+                });
+                match orientation_on_sphere(vertices[tri[0]], vertices[tri[1]], vertices[tri[2]]) {
+                    Ok(Sign::Positive) => {}
+                    Ok(Sign::Negative) => tri.swap(1, 2),
+                    Ok(Sign::Zero) => return Err("degenerate mother-grid triangle".into()),
+                    Err(e) => return Err(e.to_string()),
+                }
+                Ok((face, tri))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let mut triangles = Vec::with_capacity(oriented.len() + 2);
+        triangles.resize(2, [1usize; 3]);
+        let mut triangle_addresses = Vec::with_capacity(oriented.len() + 2);
+        triangle_addresses.resize(2, None);
         let mut face_slots = AddressMap::default();
-        face_slots.reserve(face_origins.len());
-        for (face, corners) in face_origins {
+        face_slots.reserve(oriented.len());
+        for (face, tri) in oriented {
             face_slots.insert(face, triangles.len());
-            push_oriented(
-                &mut triangles,
-                &vertices,
-                corners.map(|origin| slot_of[&origin]),
-            )?;
+            triangles.push(tri);
             triangle_addresses.push(Some(face));
         }
         let mesh = MeshState::from_parts(vertices, triangles).map_err(|errors| {
@@ -340,16 +380,34 @@ impl MotherGrid {
                 .collect::<Vec<_>>()
                 .join("; ")
         })?;
-        let mut outer_boundary = BTreeSet::new();
-        for face in mesh.active_triangle_slots() {
-            let corners = mesh.triangles()[face];
-            for (corner, &neighbour) in mesh.neighbours()[face].iter().enumerate() {
-                if neighbour == 0 {
-                    outer_boundary.insert(corners[(corner + 1) % 3]);
-                    outer_boundary.insert(corners[(corner + 2) % 3]);
+        let boundary_flags: Vec<AtomicBool> = (0..mesh.vertices().len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        mesh.triangles()
+            .par_chunks(4096)
+            .enumerate()
+            .for_each(|(chunk, tris)| {
+                let start = chunk * 4096;
+                for (offset, &corners) in tris.iter().enumerate() {
+                    let face = start + offset;
+                    if !mesh.is_triangle_live(face) {
+                        continue;
+                    }
+                    for (corner, &neighbour) in mesh.neighbours()[face].iter().enumerate() {
+                        if neighbour == 0 {
+                            boundary_flags[corners[(corner + 1) % 3]]
+                                .store(true, Ordering::Relaxed);
+                            boundary_flags[corners[(corner + 2) % 3]]
+                                .store(true, Ordering::Relaxed);
+                        }
+                    }
                 }
-            }
-        }
+            });
+        let outer_boundary = boundary_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(site, flag)| flag.load(Ordering::Relaxed).then_some(site))
+            .collect::<BTreeSet<_>>();
         Ok(Self {
             subdivision: n,
             mesh,
@@ -367,6 +425,7 @@ impl MotherGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn every_face(n: usize) -> Vec<TriangleAddress> {
         MotherGrid::generate(n)
