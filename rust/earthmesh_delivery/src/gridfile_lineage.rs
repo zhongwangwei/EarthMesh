@@ -1,13 +1,10 @@
 //! Exact whole-cell binding to an explicit parent; no proximity or filename inference.
 use crate::gridfile_quality_input::{
-    quality_input_from_gridfile_hex_native, read_gridfile_cell_lineages,
+    read_gridfile_cell_lineages, validate_gridfile_hex_native_rings,
 };
 use crate::{gridfile_m_row_layout, gridfile_w_row_layout, GridfileMeshPoints};
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-    path::Path,
-};
+use rayon::prelude::*;
+use std::{io, path::Path};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -33,46 +30,73 @@ pub fn verify_whole_cell_lineage(
     grid: &GridfileMeshPoints,
 ) -> io::Result<Vec<usize>> {
     let original = crate::read_gridfile_mesh_points(source)?;
-    quality_input_from_gridfile_hex_native(&original)?;
-    quality_input_from_gridfile_hex_native(grid)?;
+    validate_gridfile_hex_native_rings(&original)?;
+    validate_gridfile_hex_native_rings(grid)?;
     let m_layout = gridfile_m_row_layout(grid);
     let w_layout = gridfile_w_row_layout(grid);
     let source_m = gridfile_m_row_layout(&original);
     let source_w = gridfile_w_row_layout(&original);
     let mut matched = match_parent_rows(source, output, grid, &original, false)?;
-    for (index, &parent_row) in matched[1].iter().enumerate() {
-        let row = w_layout.first_physical_row + index;
-        let count = grid.n_w[row] as usize; // native adapters validated count/indices
-        if original.n_w[parent_row] != grid.n_w[row] {
-            return Err(invalid(
-                "whole-cell delivery changed a parent's corner count",
-            ));
-        }
-        let source_start = parent_row * original.w_to_m_width;
-        let parent_ring = original.w_to_m[source_start..source_start + count]
-            .iter()
-            .map(|&id| {
-                let row = source_m
-                    .physical_row_for_canonical_id(id, original.m_lon.len())
-                    .ok_or_else(|| invalid("parent corner index is invalid"))?;
-                Ok(row as i64)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let ring = grid.w_to_m[row * grid.w_to_m_width..row * grid.w_to_m_width + count]
-            .iter()
-            .map(|&id| {
-                let row = m_layout
-                    .physical_row_for_canonical_id(id, grid.m_lon.len())
-                    .ok_or_else(|| invalid("selected corner index is invalid"))?;
-                Ok(matched[0][row - m_layout.first_physical_row] as i64)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        if !same_cycle(&ring, &parent_ring) {
-            return Err(invalid(
-                "whole-cell delivery changed a parent's cyclic boundary",
-            ));
-        }
-    }
+    matched[1]
+        .par_iter()
+        .enumerate()
+        .try_for_each(|(index, &parent_row)| -> io::Result<()> {
+            let row = w_layout.first_physical_row + index;
+            let count = grid.n_w[row] as usize; // native adapters validated count/indices
+            if original.n_w[parent_row] != grid.n_w[row] {
+                return Err(invalid(
+                    "whole-cell delivery changed a parent's corner count",
+                ));
+            }
+            let source_start = parent_row * original.w_to_m_width;
+            let row_start = row * grid.w_to_m_width;
+            let ok = if count <= 16 {
+                let mut parent_ring = [0i64; 16];
+                let mut ring = [0i64; 16];
+                for (slot, &id) in original.w_to_m[source_start..source_start + count]
+                    .iter()
+                    .enumerate()
+                {
+                    let r = source_m
+                        .physical_row_for_canonical_id(id, original.m_lon.len())
+                        .ok_or_else(|| invalid("parent corner index is invalid"))?;
+                    parent_ring[slot] = r as i64;
+                }
+                for (slot, &id) in grid.w_to_m[row_start..row_start + count].iter().enumerate() {
+                    let r = m_layout
+                        .physical_row_for_canonical_id(id, grid.m_lon.len())
+                        .ok_or_else(|| invalid("selected corner index is invalid"))?;
+                    ring[slot] = matched[0][r - m_layout.first_physical_row] as i64;
+                }
+                same_cycle(&ring[..count], &parent_ring[..count])
+            } else {
+                let parent_ring = original.w_to_m[source_start..source_start + count]
+                    .iter()
+                    .map(|&id| {
+                        let r = source_m
+                            .physical_row_for_canonical_id(id, original.m_lon.len())
+                            .ok_or_else(|| invalid("parent corner index is invalid"))?;
+                        Ok(r as i64)
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                let ring = grid.w_to_m[row_start..row_start + count]
+                    .iter()
+                    .map(|&id| {
+                        let r = m_layout
+                            .physical_row_for_canonical_id(id, grid.m_lon.len())
+                            .ok_or_else(|| invalid("selected corner index is invalid"))?;
+                        Ok(matched[0][r - m_layout.first_physical_row] as i64)
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                same_cycle(&ring, &parent_ring)
+            };
+            if !ok {
+                return Err(invalid(
+                    "whole-cell delivery changed a parent's cyclic boundary",
+                ));
+            }
+            Ok(())
+        })?;
     Ok(matched
         .pop()
         .unwrap()
@@ -149,31 +173,45 @@ fn match_parent_rows(
                 "whole-cell delivery requires matching complete refinement levels",
             ));
         }
-        let mut parent_rows = HashMap::new();
-        for row in source_layout.first_physical_row..source_lon.len() {
-            let key = lineage_site(source_ids[row], source_lon[row], source_lat[row])?;
-            if parent_rows.insert(key, row).is_some() {
-                return Err(invalid(
-                    "parent M/W ancestry and exact coordinates are ambiguous",
-                ));
-            }
+        let mut parent_entries = (source_layout.first_physical_row..source_lon.len())
+            .into_par_iter()
+            .map(|row| {
+                Ok((
+                    lineage_site(source_ids[row], source_lon[row], source_lat[row])?,
+                    row,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        parent_entries.par_sort_unstable_by_key(|&(key, _)| key);
+        if parent_entries.par_windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(invalid(
+                "parent M/W ancestry and exact coordinates are ambiguous",
+            ));
         }
-        let mut used = HashSet::new();
-        let mut rows = Vec::new();
-        for row in layout.first_physical_row..lon.len() {
-            let key = lineage_site(ids[row], lon[row], lat[row])?;
-            let &parent = parent_rows
-                .get(&key)
-                .ok_or_else(|| invalid("whole-cell lineage points outside explicit parent"))?;
-            let repeated_parent = !used.insert(parent);
-            if (repeated_parent && (part_index == 0 || !allow_split_w_vertices))
-                || (has_levels && levels[row] != source_levels[parent])
-            {
+        let rows = (layout.first_physical_row..lon.len())
+            .into_par_iter()
+            .map(|row| -> io::Result<usize> {
+                let key = lineage_site(ids[row], lon[row], lat[row])?;
+                let pos = parent_entries
+                    .binary_search_by_key(&key, |&(parent_key, _)| parent_key)
+                    .map_err(|_| invalid("whole-cell lineage points outside explicit parent"))?;
+                let parent = parent_entries[pos].1;
+                if has_levels && levels[row] != source_levels[parent] {
+                    return Err(invalid(
+                        "whole-cell delivery changed parent coordinates, levels or identity",
+                    ));
+                }
+                Ok(parent)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut used = vec![false; source_lon.len()];
+        for &parent in &rows {
+            if used[parent] && (part_index == 0 || !allow_split_w_vertices) {
                 return Err(invalid(
                     "whole-cell delivery changed parent coordinates, levels or identity",
                 ));
             }
-            rows.push(parent);
+            used[parent] = true;
         }
         matched.push(rows);
     }

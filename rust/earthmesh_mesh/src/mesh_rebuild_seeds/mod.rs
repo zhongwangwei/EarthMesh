@@ -4,6 +4,45 @@ pub(crate) fn assign_method_c_triangle_seed_w_ids(
     face_seeds: &[MethodCTriangleSeed],
 ) -> io::Result<Vec<usize>> {
     let mut assigned = vec![0usize; face_seeds.len()];
+    let max_target_iw = face_seeds
+        .iter()
+        .filter(|seed| seed.target_iw > 1)
+        .map(|seed| seed.target_iw)
+        .max()
+        .unwrap_or(0);
+    if max_target_iw <= face_seeds.len().saturating_mul(4).saturating_add(16) {
+        let mut occupied = vec![false; max_target_iw.max(face_seeds.len() + 3) + 2];
+        for (idx, seed) in face_seeds.iter().enumerate() {
+            if seed.target_iw <= 1 {
+                continue;
+            }
+            if occupied[seed.target_iw] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate Method-C target W id {}", seed.target_iw),
+                ));
+            }
+            occupied[seed.target_iw] = true;
+            assigned[idx] = seed.target_iw;
+        }
+
+        let mut next_iw = 2usize;
+        for iw in &mut assigned {
+            if *iw > 1 {
+                continue;
+            }
+            while next_iw < occupied.len() && occupied[next_iw] {
+                next_iw += 1;
+            }
+            if next_iw >= occupied.len() {
+                occupied.resize(next_iw + 1, false);
+            }
+            *iw = next_iw;
+            occupied[next_iw] = true;
+        }
+        return Ok(assigned);
+    }
+
     let mut occupied = BTreeSet::<usize>::new();
 
     for (idx, seed) in face_seeds.iter().enumerate() {

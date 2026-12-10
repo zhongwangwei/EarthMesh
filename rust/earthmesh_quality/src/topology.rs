@@ -353,6 +353,50 @@ fn cell_has_all_distinct_valid(cell: &crate::QualityCell, nv: usize) -> bool {
     }
 }
 
+/// Single-pass topology summary for callers that need both scalar metrics and
+/// full validator issues without rebuilding the edge table.
+#[derive(Clone, Debug)]
+pub struct TopologyAuditSummary {
+    pub boundary_edge_count: usize,
+    pub boundary_loop_count: usize,
+    pub boundary_vertex_degree_violation_count: usize,
+    pub euler: isize,
+    pub genus_zero_euler_expectation: Option<isize>,
+    pub components: usize,
+    pub issues: Vec<TopologyIssue>,
+}
+
+pub fn audit_topology_summary(mesh: &QualityMeshInput) -> TopologyAuditSummary {
+    let edges = CompactEdgeTable::build(mesh);
+    let pre = PrecomputedTopology::compute(mesh, &edges);
+    let issues = MeshTopologyValidator::new(mesh).validate_all_from_precomputed(&edges, &pre);
+    let nv = mesh.vertices.len();
+    let genus_zero_euler_expectation = if !mesh.cells.is_empty()
+        && pre.boundary.invalid_vertex_degrees.is_empty()
+        && !mesh
+            .cells
+            .par_iter()
+            .any(|cell| !cell_has_all_distinct_valid(cell, nv))
+        && !edges.edges.par_iter().any(|e| e.count > 2)
+        && pre.non_manifold_fans.is_empty()
+    {
+        isize::try_from(pre.boundary.loops.len())
+            .ok()
+            .map(|loops| 2 * pre.components as isize - loops)
+    } else {
+        None
+    };
+    TopologyAuditSummary {
+        boundary_edge_count: pre.boundary.edge_count,
+        boundary_loop_count: pre.boundary.loops.len(),
+        boundary_vertex_degree_violation_count: pre.boundary.invalid_vertex_degrees.len(),
+        euler: pre.euler,
+        genus_zero_euler_expectation,
+        components: pre.components,
+        issues,
+    }
+}
+
 /// Boundary graph derived from edges with exactly one incident cell.
 ///
 /// Each loop is an open vertex ring (the first vertex is not repeated), starts

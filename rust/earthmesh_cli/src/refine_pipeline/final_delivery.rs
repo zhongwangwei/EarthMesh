@@ -62,6 +62,23 @@ pub fn run_refine_pipeline_with_delivery(
     let native = report.output.output.clone();
     let parent = report.raw_output.as_ref().map(|raw| raw.output.clone());
     let cartesian = is_cartesian(&contents, &config, &report)?;
+    if !cartesian && report.runtime_state.grid.nwa > 100_000 {
+        let grid = &mut report.runtime_state.grid;
+        grid.xem = Vec::new();
+        grid.yem = Vec::new();
+        grid.zem = Vec::new();
+        grid.xew = Vec::new();
+        grid.yew = Vec::new();
+        grid.zew = Vec::new();
+        grid.glonm = Vec::new();
+        grid.glatm = Vec::new();
+        grid.glonw = Vec::new();
+        grid.glatw = Vec::new();
+        let tabs = &mut report.runtime_state.ijtabs;
+        tabs.m = Vec::new();
+        tabs.v = Vec::new();
+        tabs.w = Vec::new();
+    }
     let closed = config.mask_domain_global
         && !(matches!(config.mesh_type.trim(), "landmesh" | "oceanmesh")
             && report.landtype_masked_cells.is_some());

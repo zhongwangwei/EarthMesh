@@ -7,7 +7,7 @@ use crate::required_values_i32;
 use crate::required_values_i32_matrix;
 use crate::GridfileMeshPoints;
 use crate::GridfileRowLayout;
-use std::collections::HashMap;
+use rayon::prelude::*;
 use std::io;
 use std::path::Path;
 
@@ -147,6 +147,35 @@ pub fn tri_quality_cells_from_gridfile(
     Ok(cells)
 }
 
+/// Validate native hex quality cell rings in-place without materializing a
+/// `QualityMeshInput` or shared-edge neighbor lists.
+pub(crate) fn validate_gridfile_hex_native_rings(mesh: &GridfileMeshPoints) -> io::Result<()> {
+    validate_coordinate_pairs(mesh)?;
+    if mesh.w_to_m_width == 0 || mesh.w_to_m.is_empty() || mesh.n_w.is_empty() {
+        return Err(invalid(
+            "native hex quality input requires itab_w%im and n_ngrwm",
+        ));
+    }
+    validate_authoritative_w_connectivity_shape(mesh)?;
+    let mn = mesh.m_lon.len();
+    let m_layout = gridfile_m_row_layout(mesh);
+    let w_layout = gridfile_w_row_layout(mesh);
+    let physical_count = (0..mesh.w_lon.len())
+        .into_par_iter()
+        .map(|wi| -> io::Result<usize> {
+            if !w_layout.is_physical_row(wi) {
+                return Ok(0);
+            }
+            validate_authoritative_w_row(mesh, wi, mn, m_layout)?;
+            Ok(1)
+        })
+        .try_reduce(|| 0usize, |a, b| Ok(a + b))?;
+    if physical_count == 0 {
+        return Err(invalid("hex quality input contains no physical cells"));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn hex_native_quality_cells_from_gridfile(
     mesh: &GridfileMeshPoints,
@@ -161,19 +190,21 @@ pub fn hex_native_quality_cells_from_gridfile(
     let mn = mesh.m_lon.len();
     let m_layout = gridfile_m_row_layout(mesh);
     let w_layout = gridfile_w_row_layout(mesh);
-    let mut cells = Vec::new();
-    for wi in 0..mesh.w_lon.len() {
-        if !w_layout.is_physical_row(wi) {
-            continue;
-        }
-        let Some(corners) = authoritative_w_corners(mesh, wi, mn, m_layout)? else {
-            return Err(invalid(
-                "native hex quality input requires authoritative W connectivity",
-            ));
-        };
-        cells.push((wi, corners));
-    }
-    Ok(cells)
+    let rows: Vec<Option<(usize, Vec<usize>)>> = (0..mesh.w_lon.len())
+        .into_par_iter()
+        .map(|wi| -> io::Result<Option<(usize, Vec<usize>)>> {
+            if !w_layout.is_physical_row(wi) {
+                return Ok(None);
+            }
+            let Some(corners) = authoritative_w_corners(mesh, wi, mn, m_layout)? else {
+                return Err(invalid(
+                    "native hex quality input requires authoritative W connectivity",
+                ));
+            };
+            Ok(Some((wi, corners)))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().flatten().collect())
 }
 
 pub fn hex_quality_cells_from_gridfile(
@@ -249,6 +280,66 @@ pub fn hex_quality_cells_from_gridfile(
         cells.push((wi, ordered));
     }
     Ok(cells)
+}
+
+fn validate_authoritative_w_row(
+    mesh: &GridfileMeshPoints,
+    wi: usize,
+    mn: usize,
+    m_layout: GridfileRowLayout,
+) -> io::Result<()> {
+    let width = mesh.w_to_m_width;
+    let count = usize::try_from(mesh.n_w[wi]).map_err(|_| {
+        invalid(format!(
+            "W cell row {wi} has negative corner count {}",
+            mesh.n_w[wi]
+        ))
+    })?;
+    if !(3..=width).contains(&count) {
+        return Err(invalid(format!(
+            "W cell row {wi} corner count {count} must be between 3 and {width}"
+        )));
+    }
+    let start = wi
+        .checked_mul(width)
+        .ok_or_else(|| invalid("W connectivity row offset overflow"))?;
+    let row = &mesh.w_to_m[start..start + count];
+    if count <= 16 {
+        let mut corners = [usize::MAX; 16];
+        for (i, &canonical_id) in row.iter().enumerate() {
+            let corner = m_layout
+                .physical_row_for_canonical_id(canonical_id, mn)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "W cell row {wi} contains invalid M corner id {canonical_id}"
+                    ))
+                })?;
+            if corners[..i].contains(&corner) {
+                return Err(invalid(format!(
+                    "W cell row {wi} contains duplicate M corner id {canonical_id}"
+                )));
+            }
+            corners[i] = corner;
+        }
+    } else {
+        let mut corners = Vec::with_capacity(count);
+        for &canonical_id in row {
+            let corner = m_layout
+                .physical_row_for_canonical_id(canonical_id, mn)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "W cell row {wi} contains invalid M corner id {canonical_id}"
+                    ))
+                })?;
+            if corners.contains(&corner) {
+                return Err(invalid(format!(
+                    "W cell row {wi} contains duplicate M corner id {canonical_id}"
+                )));
+            }
+            corners.push(corner);
+        }
+    }
+    Ok(())
 }
 
 fn authoritative_w_corners(
@@ -405,26 +496,62 @@ fn refine_level_at(levels: &[i32], index: usize) -> Option<u32> {
 }
 
 fn derive_shared_edge_neighbors(cells: &mut [earthmesh_quality::QualityCell]) {
-    let mut edge_to_cells: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    for (ci, cell) in cells.iter().enumerate() {
-        let v = &cell.vertices;
-        for k in 0..v.len() {
-            let (a, b) = (v[k], v[(k + 1) % v.len()]);
-            let key = if a < b { (a, b) } else { (b, a) };
-            edge_to_cells.entry(key).or_default().push(ci);
-        }
+    if cells.is_empty() {
+        return;
     }
-    for shared in edge_to_cells.values() {
-        if shared.len() == 2 {
-            let (x, y) = (shared[0], shared[1]);
+    let mut half_edges: Vec<(usize, usize, usize)> = if cells.len() >= 1024 {
+        cells
+            .par_chunks(1024)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * 1024;
+                let mut local = Vec::with_capacity(chunk.len() * 6);
+                for (offset, cell) in chunk.iter().enumerate() {
+                    let ci = base + offset;
+                    let v = &cell.vertices;
+                    for k in 0..v.len() {
+                        let (a, b) = (v[k], v[(k + 1) % v.len()]);
+                        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                        local.push((lo, hi, ci));
+                    }
+                }
+                local
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        let mut local = Vec::with_capacity(cells.len() * 6);
+        for (ci, cell) in cells.iter().enumerate() {
+            let v = &cell.vertices;
+            for k in 0..v.len() {
+                let (a, b) = (v[k], v[(k + 1) % v.len()]);
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                local.push((lo, hi, ci));
+            }
+        }
+        local
+    };
+    half_edges.par_sort_unstable_by_key(|&(lo, hi, _)| (lo, hi));
+    let mut i = 0usize;
+    while i < half_edges.len() {
+        let key = (half_edges[i].0, half_edges[i].1);
+        let mut end = i + 1;
+        while end < half_edges.len() && (half_edges[end].0, half_edges[end].1) == key {
+            end += 1;
+        }
+        if end - i == 2 {
+            let (x, y) = (half_edges[i].2, half_edges[i + 1].2);
             cells[x].neighbors.push(y);
             cells[y].neighbors.push(x);
         }
+        i = end;
     }
-    for cell in cells {
+    cells.par_iter_mut().for_each(|cell| {
         cell.neighbors.sort_unstable();
         cell.neighbors.dedup();
-    }
+    });
 }
 
 /// Read the M-point (cell-centre) and W-point (vertex) lon/lat arrays plus the

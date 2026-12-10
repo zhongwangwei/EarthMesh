@@ -1003,8 +1003,15 @@ pub(super) fn refine_with_certified(
     } else {
         let triangular = final_mesh.primal().to_triangular_mesh(pentagons, None)?;
         let state = spherical_voronoi_state(&triangular)?;
+        drop(triangular);
         let output_mesh = build_certified_cmrc_gridfile(final_mesh.primal(), &state)?;
-        (Some(state), output_mesh, None)
+        let retained_state = if state.grid.nwa > 100_000 {
+            drop(state);
+            None
+        } else {
+            Some(state)
+        };
+        (retained_state, output_mesh, None)
     };
     log_cmrc_phase(
         timing_enabled,
@@ -1359,7 +1366,21 @@ pub(super) fn deliver_certified(
     for path in &temporary_paths {
         let _ = fs::remove_file(path);
     }
+    let voronoi_cells = geometry_report.voronoi_cells;
+    let mother_cells = geometry_report.faces;
+    let minimum_angle_deg = geometry_report.min_angle_degrees;
+    let maximum_angle_deg = geometry_report.max_angle_degrees;
+    let physical_residuals = certificate.physical_residuals;
+    let balance_residuals = certificate.balance_residuals;
+    let topology_errors = geometry_report.topology_errors;
+    let dual_errors =
+        geometry_report.voronoi_invalid_cells + geometry_report.voronoi_reciprocal_errors;
+    let remap_closure_errors = certificate.remap_closure_errors;
+    drop(final_mesh);
     log_cmrc_phase(timing_enabled, "artifact_assembly", &mut phase_started);
+    let output_m_len = output_mesh.m_points.len();
+    let output_w_len = output_mesh.w_points.len();
+    let mut output_mesh = Some(output_mesh);
     let mut raw_output = None;
     let staged = (|| -> io::Result<(crate::UnstructuredMeshWriteReport, Option<usize>)> {
         {
@@ -1367,18 +1388,16 @@ pub(super) fn deliver_certified(
             write_remap_csv(&mut writer, remap.rows())?;
             writer.flush()?;
         }
+        let remap_rows = remap.rows().len();
+        let remap_entries = remap
+            .rows()
+            .iter()
+            .map(|row| row.sources.len())
+            .sum::<usize>();
+        drop(remap);
         log_cmrc_phase(timing_enabled, "remap_csv", &mut phase_started);
         fs::write(&temporary_manifest_path, manifest_json)?;
         fs::write(&temporary_ready_marker, format!("{product_outcome}\n"))?;
-        let mpas_context = crate::mpas_gridfile_context::MpasGridfileContext::from_producer(
-            &output_mesh,
-            certified_mpas_cellwidth(base_nxp, &w_refine_levels)?,
-            base_nxp,
-            delivered_level.checked_add(1).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "CMRC MPAS step overflow")
-            })?,
-            crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
-        )?;
         let (
             report,
             landtype_masked_cells,
@@ -1387,43 +1406,64 @@ pub(super) fn deliver_certified(
             published_geometry,
             region_center_retention,
         ) = if is_domain_export {
-            let (m_pre_export_lineage, w_pre_export_lineage) =
-                certified_gridfile_pre_export_lineages(&output_mesh);
-            // The cells the run named outright, as the shared tail takes them
-            // (`region_center_demand`): the carve keeps the water bodies they
-            // sit in, and the audit below counts any the domain mask removed.
-            let hard_center_demand = (!requirements.regions.is_empty())
-                .then(|| region_center_demand(&requirements.regions, requested_view, &output_mesh));
-            let requested_center_lineages = hard_center_demand.as_ref().map(|demand| {
-                let center_lineages = if requested_view == "tri" {
-                    &m_pre_export_lineage
-                } else {
-                    &w_pre_export_lineage
-                };
-                demand
-                    .iter()
-                    .copied()
-                    .zip(center_lineages.iter().copied())
-                    .filter_map(|(requested, lineage)| {
-                        (requested && lineage > 1).then_some(lineage)
-                    })
-                    .collect::<BTreeSet<_>>()
-            });
-            let mut parent_report = crate::write_unstructured_mesh_netcdf_with_metadata(
-                &temporary_source_path,
-                &output_mesh,
-                GridfileMetadataSlices {
-                    mpas: Some(&mpas_context),
-                    m_lineage: Some(&m_pre_export_lineage),
-                    w_lineage: Some(&w_pre_export_lineage),
-                    m_refine_level: Some(&m_refine_levels),
-                    w_refine_level: Some(&w_refine_levels),
-                    open_boundary: open_boundary.as_ref(),
-                    ..Default::default()
-                },
-            )?;
-            parent_report.output = global_parent_path.as_ref().unwrap().clone();
-            raw_output = Some(parent_report);
+            let requested_center_lineages;
+            let hard_center_demand;
+            {
+                let mesh_ref = output_mesh
+                    .as_ref()
+                    .expect("output mesh must still be present for domain export");
+                let mpas_context =
+                    crate::mpas_gridfile_context::MpasGridfileContext::from_producer(
+                        mesh_ref,
+                        certified_mpas_cellwidth(base_nxp, &w_refine_levels)?,
+                        base_nxp,
+                        delivered_level.checked_add(1).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "CMRC MPAS step overflow")
+                        })?,
+                        crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
+                    )?;
+                let (m_pre_export_lineage, w_pre_export_lineage) =
+                    certified_gridfile_pre_export_lineages(mesh_ref);
+                // The cells the run named outright, as the shared tail takes them
+                // (`region_center_demand`): the carve keeps the water bodies they
+                // sit in, and the audit below counts any the domain mask removed.
+                hard_center_demand = (!requirements.regions.is_empty())
+                    .then(|| region_center_demand(&requirements.regions, requested_view, mesh_ref));
+                requested_center_lineages = hard_center_demand.as_ref().map(|demand| {
+                    let center_lineages = if requested_view == "tri" {
+                        &m_pre_export_lineage
+                    } else {
+                        &w_pre_export_lineage
+                    };
+                    let mut ids: Vec<i64> = demand
+                        .iter()
+                        .copied()
+                        .zip(center_lineages.iter().copied())
+                        .filter_map(|(requested, lineage)| {
+                            (requested && lineage > 1).then_some(lineage)
+                        })
+                        .collect();
+                    ids.par_sort_unstable();
+                    ids.dedup();
+                    ids
+                });
+                let mut parent_report = crate::write_unstructured_mesh_netcdf_with_metadata(
+                    &temporary_source_path,
+                    mesh_ref,
+                    GridfileMetadataSlices {
+                        mpas: Some(&mpas_context),
+                        m_lineage: Some(&m_pre_export_lineage),
+                        w_lineage: Some(&w_pre_export_lineage),
+                        m_refine_level: Some(&m_refine_levels),
+                        w_refine_level: Some(&w_refine_levels),
+                        open_boundary: open_boundary.as_ref(),
+                        ..Default::default()
+                    },
+                )?;
+                parent_report.output = global_parent_path.as_ref().unwrap().clone();
+                raw_output = Some(parent_report);
+            }
+            drop(output_mesh.take());
             let domain_workdir =
                 result_dir.join(format!(".certified_domain.cmrc-tmp-{}", std::process::id()));
             let published = publish_certified_domain_gridfile(
@@ -1442,10 +1482,10 @@ pub(super) fn deliver_certified(
                 requested_center_lineages.as_ref()
             {
                 let lineages = crate::read_gridfile_cell_lineages(&temporary_path)?;
-                let published_centers = if requested_view == "tri" {
-                    &lineages.m
+                let mut published_centers = if requested_view == "tri" {
+                    lineages.m
                 } else {
-                    &lineages.w
+                    lineages.w
                 };
                 if !requested.is_empty() && published_centers.is_empty() {
                     return Err(io::Error::new(
@@ -1453,8 +1493,22 @@ pub(super) fn deliver_certified(
                         "CMRC published domain lacks center lineage needed to audit requested regions",
                     ));
                 }
-                let retained_lineages = published_centers.iter().copied().collect::<BTreeSet<_>>();
-                let retained = requested.intersection(&retained_lineages).count();
+                published_centers.par_sort_unstable();
+                published_centers.dedup();
+                let mut retained = 0usize;
+                let mut i = 0usize;
+                let mut j = 0usize;
+                while i < requested.len() && j < published_centers.len() {
+                    match requested[i].cmp(&published_centers[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            retained += 1;
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
                 let dropped = requested.len() - retained;
                 if dropped > 0 {
                     eprintln!(
@@ -1480,23 +1534,33 @@ pub(super) fn deliver_certified(
                 region_center_retention,
             )
         } else {
-            (
+            let report = {
+                let mesh_ref = output_mesh
+                    .as_ref()
+                    .expect("output mesh must still be present for export");
+                let mpas_context =
+                    crate::mpas_gridfile_context::MpasGridfileContext::from_producer(
+                        mesh_ref,
+                        certified_mpas_cellwidth(base_nxp, &w_refine_levels)?,
+                        base_nxp,
+                        delivered_level.checked_add(1).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "CMRC MPAS step overflow")
+                        })?,
+                        crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
+                    )?;
                 crate::write_unstructured_mesh_netcdf_with_metadata(
                     &temporary_path,
-                    &output_mesh,
+                    mesh_ref,
                     GridfileMetadataSlices {
                         mpas: Some(&mpas_context),
                         m_refine_level: Some(&m_refine_levels),
                         w_refine_level: Some(&w_refine_levels),
                         ..Default::default()
                     },
-                )?,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+                )?
+            };
+            drop(output_mesh.take());
+            (report, None, None, None, None, None)
         };
         log_cmrc_phase(
             timing_enabled,
@@ -1529,9 +1593,9 @@ pub(super) fn deliver_certified(
             "certification_elapsed_ms": started.elapsed().as_millis(),
             "requirement_layers": requirement_layers,
             "requirement_raster_cells": requirements.lattice.is_none().then_some(required_levels.len()),
-            "target_voronoi_cells": geometry_report.voronoi_cells,
-            "remap_rows": remap.rows().len(),
-            "remap_entries": remap.rows().iter().map(|row| row.sources.len()).sum::<usize>(),
+            "target_voronoi_cells": voronoi_cells,
+            "remap_rows": remap_rows,
+            "remap_entries": remap_entries,
             "artifact_bytes": {
                 "gridfile": fs::metadata(&temporary_path)?.len(),
                 "remap": fs::metadata(&temporary_remap_path)?.len(),
@@ -1599,11 +1663,12 @@ pub(super) fn deliver_certified(
         dimc: temporary.dimc,
     };
 
-    let runtime_state = refined_runtime_state(
+    let runtime_state = refined_runtime_state_with_counts(
         config,
         &refine,
         state,
-        &output_mesh,
+        output_m_len,
+        output_w_len,
         pentagons,
         delivered_level + 1,
     )?;
@@ -1631,20 +1696,19 @@ pub(super) fn deliver_certified(
             initial_mother_subdivision: initial_subdivision,
             mother_subdivision: subdivision,
             initial_mother_cells: initial_cells,
-            mother_cells: geometry_report.faces,
+            mother_cells,
             attempted_patches,
             accepted_patches,
             removed_vertices,
             removed_faces,
             search_budget_exhausted,
-            minimum_angle_deg: geometry_report.min_angle_degrees,
-            maximum_angle_deg: geometry_report.max_angle_degrees,
-            physical_residuals: certificate.physical_residuals,
-            balance_residuals: certificate.balance_residuals,
-            topology_errors: geometry_report.topology_errors,
-            dual_errors: geometry_report.voronoi_invalid_cells
-                + geometry_report.voronoi_reciprocal_errors,
-            remap_closure_errors: certificate.remap_closure_errors,
+            minimum_angle_deg,
+            maximum_angle_deg,
+            physical_residuals,
+            balance_residuals,
+            topology_errors,
+            dual_errors,
+            remap_closure_errors,
             remap: (!is_domain_export).then(|| remap_path.clone()),
             pre_export_remap: is_domain_export.then_some(remap_path),
             certificate: certificate_path,

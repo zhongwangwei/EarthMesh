@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 
 /// Summary returned after checking an [`TriangularMesh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +38,7 @@ impl TriangularMesh {
             self.nwd,
         )?;
 
-        for iu in 2..=self.nud {
+        (2..=self.nud).into_par_iter().try_for_each(|iu| {
             let edge = self.u_edges[iu];
             let [im1, im2] = edge.im;
             require_method_c_id("U edge M endpoint", im1, self.nmd)?;
@@ -82,13 +83,14 @@ impl TriangularMesh {
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
 
-        for iw in 2..=self.nwd {
+        (2..=self.nwd).into_par_iter().try_for_each(|iw| {
             let w_partner = self.w_prognostic[iw];
             if w_partner > 1 && w_partner != iw {
                 require_method_c_id("periodic W face partner", w_partner, self.nwd)?;
-                continue;
+                return Ok(());
             }
             let face = self.w_faces[iw];
             if face.npoly != 3 {
@@ -117,13 +119,14 @@ impl TriangularMesh {
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
 
-        for im in 2..=self.nmd {
+        (2..=self.nmd).into_par_iter().try_for_each(|im| {
             let m_partner = self.m_prognostic[im];
             if m_partner > 1 && m_partner != im {
                 require_method_c_id("periodic M point partner", m_partner, self.nmd)?;
-                continue;
+                return Ok(());
             }
             let neighbors = self.m_neighbors[im];
             if !(3..=7).contains(&neighbors.npoly) {
@@ -154,7 +157,8 @@ impl TriangularMesh {
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
 
         self.validate_global_sphere_invariants()?;
 
@@ -234,7 +238,7 @@ fn validate_method_c_prognostic_map(
     owners: &[usize],
     max_id: usize,
 ) -> io::Result<()> {
-    for id in 2..=max_id {
+    (2..=max_id).into_par_iter().try_for_each(|id| {
         let owner = owners[id];
         require_method_c_id(label, owner, max_id)?;
         if owner != id && owners[owner] != owner {
@@ -246,8 +250,8 @@ fn validate_method_c_prognostic_map(
                 ),
             ));
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_method_c_sphere_counts(nmd: usize, nud: usize, nwd: usize) -> io::Result<()> {

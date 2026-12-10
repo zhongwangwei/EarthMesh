@@ -3,6 +3,7 @@ use std::io;
 use earthmesh_core::{GridMemory, IjTabs};
 
 use crate::{require_len, LonLatPoint, UnstructuredMesh};
+use rayon::prelude::*;
 
 pub fn gridfile_mesh_from_state(grid: &GridMemory, tabs: &IjTabs) -> io::Result<UnstructuredMesh> {
     let nma = grid.nma;
@@ -71,21 +72,22 @@ pub fn gridfile_mesh_from_one_based_state(
     require_len("itab_w", tabs.w.len(), nwa + 1)?;
 
     let m_points = (1..=nma)
+        .into_par_iter()
         .map(|idx| LonLatPoint {
             lon: grid.glonm[idx],
             lat: grid.glatm[idx],
         })
         .collect();
     let w_points = (1..=nwa)
+        .into_par_iter()
         .map(|idx| LonLatPoint {
             lon: grid.glonw[idx],
             lat: grid.glatw[idx],
         })
         .collect();
-    let m_to_w = (1..=nma).map(|idx| tabs.m[idx].iw).collect();
+    let m_to_w = tabs.m[1..=nma].par_iter().map(|tab| tab.iw).collect();
 
     let mut n_w_to_m = Vec::with_capacity(nwa);
-    let mut w_to_m = Vec::with_capacity(nwa);
     for iw in 1..=nwa {
         let explicit_npoly = tabs.w[iw].npoly;
         let count = if iw == 1 {
@@ -118,8 +120,11 @@ pub fn gridfile_mesh_from_one_based_state(
             6
         };
         n_w_to_m.push(count);
-        w_to_m.push(tabs.w[iw].im.to_vec());
     }
+    let w_to_m = tabs.w[1..=nwa]
+        .par_iter()
+        .map(|tab| tab.im.to_vec())
+        .collect();
 
     Ok(UnstructuredMesh {
         m_points,

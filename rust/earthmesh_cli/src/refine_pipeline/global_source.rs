@@ -1590,6 +1590,26 @@ pub(super) fn refined_runtime_state(
     pentagon_indices: [usize; 12],
     step: usize,
 ) -> io::Result<EarthmeshRuntimeState> {
+    refined_runtime_state_with_counts(
+        config,
+        refine,
+        state,
+        output_mesh.m_points.len(),
+        output_mesh.w_points.len(),
+        pentagon_indices,
+        step,
+    )
+}
+
+pub(super) fn refined_runtime_state_with_counts(
+    config: &EarthmeshConfig,
+    refine: &RefineConfig,
+    state: Option<earthmesh_mesh::VoronoiGridState>,
+    output_m_len: usize,
+    output_w_len: usize,
+    pentagon_indices: [usize; 12],
+    step: usize,
+) -> io::Result<EarthmeshRuntimeState> {
     let mut runtime_state =
         EarthmeshRuntimeState::new(config.clone()).with_refine_config(refine.clone());
     match state {
@@ -1603,8 +1623,8 @@ pub(super) fn refined_runtime_state(
         // `nma`/`nwa` are as well; the tables stay empty because there are none
         // to fill, not because they were dropped.
         None => {
-            runtime_state.grid.nma = output_mesh.m_points.len();
-            runtime_state.grid.nwa = output_mesh.w_points.len();
+            runtime_state.grid.nma = output_m_len;
+            runtime_state.grid.nwa = output_w_len;
         }
     }
     runtime_state

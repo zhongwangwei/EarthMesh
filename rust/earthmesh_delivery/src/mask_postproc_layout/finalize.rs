@@ -5,6 +5,7 @@ use crate::{
     lonlat_pairs_from_points, validate_mask_postproc_layout, MaskPostprocFinalizationReport,
     MaskPostprocLayout, UnstructuredMesh,
 };
+use rayon::prelude::*;
 
 /// Compose the Rust ports of the final `MOD_mask_postproc.F90:mask_postproc_*`
 /// compaction steps into the gridfile payload written by `Unstructured_Mesh_Save`.
@@ -63,34 +64,62 @@ pub fn finalize_mask_postproc_layout_with_reindex_report(
 
     // Check source IDs before reindexing can turn an active placeholder into
     // an apparently physical vertex. Only cyclic direction may change.
-    if mode_grid == "hex" {
-        let mut ring = Vec::new();
-        for center_id in 2..=final_data.points_final {
-            let count = final_data.center_neighbor_counts_final[center_id];
-            let row = &mut final_data.center_neighbors_final[center_id];
-            ring.clear();
-            for &vertex_id in &row[..count] {
-                if vertex_id <= 1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("final hex cell {center_id} references placeholder {vertex_id}"),
-                    ));
+    if mode_grid == "hex" && final_data.points_final >= 2 {
+        let counts = &final_data.center_neighbor_counts_final[2..=final_data.points_final];
+        final_data.center_neighbors_final[2..=final_data.points_final]
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(offset, row)| -> io::Result<()> {
+                let center_id = offset + 2;
+                let count = counts[offset];
+                let mut ring_stack = [earthmesh_geometry::Point::new(0.0, 0.0); 16];
+                let mut ring_heap = Vec::new();
+                let ring: &[earthmesh_geometry::Point] = if count <= 16 {
+                    for (slot, &vertex_id) in row[..count].iter().enumerate() {
+                        if vertex_id <= 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "final hex cell {center_id} references placeholder {vertex_id}"
+                                ),
+                            ));
+                        }
+                        let [lon, lat] = vertex_coordinates[vertex_id];
+                        ring_stack[slot] = earthmesh_geometry::Point::new(lon, lat);
+                    }
+                    &ring_stack[..count]
+                } else {
+                    ring_heap.reserve(count);
+                    for &vertex_id in &row[..count] {
+                        if vertex_id <= 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "final hex cell {center_id} references placeholder {vertex_id}"
+                                ),
+                            ));
+                        }
+                        let [lon, lat] = vertex_coordinates[vertex_id];
+                        ring_heap.push(earthmesh_geometry::Point::new(lon, lat));
+                    }
+                    &ring_heap
+                };
+                let area =
+                    earthmesh_geometry::try_spherical_polygon_area(ring).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "final hex cell {center_id} has invalid polygon geometry: {error}"
+                            ),
+                        )
+                    })?;
+                if area.signed_minor_sr < 0.0 {
+                    // Reverse only the cyclic direction: keep the starting vertex,
+                    // membership, undirected edges and inactive padding unchanged.
+                    row[1..count].reverse();
                 }
-                let [lon, lat] = vertex_coordinates[vertex_id];
-                ring.push(earthmesh_geometry::Point::new(lon, lat));
-            }
-            let area = earthmesh_geometry::try_spherical_polygon_area(&ring).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("final hex cell {center_id} has invalid polygon geometry: {error}"),
-                )
+                Ok(())
             })?;
-            if area.signed_minor_sr < 0.0 {
-                // Reverse only the cyclic direction: keep the starting vertex,
-                // membership, undirected edges and inactive padding unchanged.
-                row[1..count].reverse();
-            }
-        }
     }
 
     let unique_vertices = earthmesh_mesh::extract_unique_vertices_one_based(

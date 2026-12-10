@@ -203,42 +203,50 @@ fn write_final_mpas(
     }
     let source = parent.unwrap_or(gridfile);
     let context = required_mpas_context(source)?;
-    let mesh = read_unstructured_mesh_netcdf(source)?;
-    crate::validate_published_cell_degrees(&mesh, "hex")?;
-    let points = crate::read_gridfile_mesh_points(source)?;
-    // A regional parent is open at its far edge and names the sites there;
-    // only an explicit parent may be.
     let open_sites = match parent {
         Some(parent) => crate::open_boundary_sites::read_open_boundary_sites(parent)?,
         None => None,
     };
-    validate_final_mpas_topology(&points, open_sites.is_none())?;
-    let selection = if parent.is_some() {
-        let selected_context = required_mpas_context(gridfile)?;
-        let selected_points = crate::read_gridfile_mesh_points(gridfile)?;
-        validate_final_mpas_topology(&selected_points, false)?;
-        let rows =
-            crate::gridfile_lineage::verify_whole_cell_lineage(source, gridfile, &selected_points)?;
-        let source_first = crate::gridfile_w_row_layout(&points).first_physical_row;
-        let selected_first = crate::gridfile_w_row_layout(&selected_points).first_physical_row;
-        if context.base_nxp != selected_context.base_nxp
-            || context.step != selected_context.step
-            || context.source != selected_context.source
-            || context.density_reference_width_km != selected_context.density_reference_width_km
-            || rows.iter().enumerate().any(|(i, &row)| {
-                selected_context.cellwidth_km[selected_first + i]
-                    != context.cellwidth_km[source_first + row - 1]
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "selected MPAS width context differs from explicit parent",
-            ));
-        }
-        Some(rows)
-    } else {
-        None
+    let (source_first, selection) = {
+        let points = crate::read_gridfile_mesh_points(source)?;
+        validate_final_mpas_topology(&points, open_sites.is_none())?;
+        let selection = if parent.is_some() {
+            let selected_context = required_mpas_context(gridfile)?;
+            let selected_points = crate::read_gridfile_mesh_points(gridfile)?;
+            validate_final_mpas_topology(&selected_points, false)?;
+            let rows = crate::gridfile_lineage::verify_whole_cell_lineage(
+                source,
+                gridfile,
+                &selected_points,
+            )?;
+            let source_first = crate::gridfile_w_row_layout(&points).first_physical_row;
+            let selected_first = crate::gridfile_w_row_layout(&selected_points).first_physical_row;
+            if context.base_nxp != selected_context.base_nxp
+                || context.step != selected_context.step
+                || context.source != selected_context.source
+                || context.density_reference_width_km != selected_context.density_reference_width_km
+                || rows.iter().enumerate().any(|(i, &row)| {
+                    selected_context.cellwidth_km[selected_first + i]
+                        != context.cellwidth_km[source_first + row - 1]
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "selected MPAS width context differs from explicit parent",
+                ));
+            }
+            Some(rows)
+        } else {
+            None
+        };
+        (
+            crate::gridfile_w_row_layout(&points).first_physical_row,
+            selection,
+        )
     };
+    let _ = source_first;
+    let mesh = read_unstructured_mesh_netcdf(source)?;
+    crate::validate_published_cell_degrees(&mesh, "hex")?;
     let first =
         crate::unstructured_mesh_support::unstructured_w_row_layout(&mesh).first_physical_row;
     // An open parent's edge sites join as W rows without a ring, so every
@@ -337,6 +345,8 @@ fn write_final_mpas(
                 ));
             }
             full.mesh_density = density;
+            drop(mesh);
+            drop(cellwidth_km);
             if let Some(rows) = &selection {
                 if let Some(first_open) = first_open_row {
                     selected_cells_are_interior(&full, rows, first_open - first + 1)?;
@@ -432,10 +442,7 @@ fn validate_final_mpas_topology(
     points: &crate::GridfileMeshPoints,
     closed: bool,
 ) -> io::Result<()> {
-    use earthmesh_quality::topology::{
-        boundary_topology, connected_component_count, euler_characteristic,
-        genus_zero_euler_expectation, MeshTopologyValidator, Severity, TopologyIssueType,
-    };
+    use earthmesh_quality::topology::{audit_topology_summary, Severity, TopologyIssueType};
     let input = crate::quality_input_from_gridfile_hex_native(points)?;
     if input
         .cells
@@ -447,31 +454,26 @@ fn validate_final_mpas_topology(
             "MPAS final cells require 5–7 corners",
         ));
     }
-    let boundary = boundary_topology(&input);
-    let euler = euler_characteristic(&input);
-    if closed && (boundary.edge_count != 0 || euler != 2 || connected_component_count(&input) != 1)
+    let summary = audit_topology_summary(&input);
+    if closed && (summary.boundary_edge_count != 0 || summary.euler != 2 || summary.components != 1)
     {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
             "regional/masked MPAS final delivery requires global-parent metrics and exact cell mapping; expected one closed sphere"));
     }
-    if !closed && genus_zero_euler_expectation(&input, &boundary) != Some(euler) {
+    if !closed && summary.genus_zero_euler_expectation != Some(summary.euler) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MPAS selected topology has invalid regional Euler/boundary structure",
         ));
     }
-    if let Some(issue) = MeshTopologyValidator::new(&input)
-        .validate_all()
-        .into_iter()
-        .find(|issue| {
-            issue.severity == Severity::Fail
-                && (closed
-                    || !matches!(
-                        issue.issue_type,
-                        TopologyIssueType::DisconnectedMesh | TopologyIssueType::OrphanCell
-                    ))
-        })
-    {
+    if let Some(issue) = summary.issues.into_iter().find(|issue| {
+        issue.severity == Severity::Fail
+            && (closed
+                || !matches!(
+                    issue.issue_type,
+                    TopologyIssueType::DisconnectedMesh | TopologyIssueType::OrphanCell
+                ))
+    }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
