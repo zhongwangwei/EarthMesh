@@ -69,3 +69,40 @@ pub fn pad_f64_rows_in_place(mut rows: Vec<Vec<f64>>, width: usize) -> Vec<Vec<f
     rows.par_iter_mut().for_each(|row| row.resize(width, 0.0));
     rows
 }
+
+pub(crate) fn zero_based_fixed_rows<const W: usize>(
+    name: &str,
+    rows: &[Vec<usize>],
+) -> io::Result<Vec<[i32; W]>> {
+    rows.par_iter()
+        .enumerate()
+        .map(|(row_idx, row)| {
+            if row.len() > W {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} row {row_idx} width {} exceeds {W}", row.len()),
+                ));
+            }
+            let mut output = [0i32; W];
+            for (slot, &value) in row.iter().enumerate() {
+                output[slot] = zero_based_id(name, value)?;
+            }
+            Ok(output)
+        })
+        .collect()
+}
+
+pub(crate) fn zero_based_fixed_triplets(
+    name: &str,
+    rows: &[[usize; 3]],
+) -> io::Result<Vec<[i32; 3]>> {
+    rows.par_iter()
+        .map(|row| {
+            Ok([
+                zero_based_id(name, row[0])?,
+                zero_based_id(name, row[1])?,
+                zero_based_id(name, row[2])?,
+            ])
+        })
+        .collect()
+}

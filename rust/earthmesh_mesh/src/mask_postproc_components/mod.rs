@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 
 /// Result of pruning a masked domain down to its largest edge-connected piece.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,30 +176,34 @@ fn retain_largest_component_pass_one_based(
         });
     }
 
-    let mut component_of: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut component_of = vec![usize::MAX; is_in_domain.len()];
     let mut component_sizes: Vec<usize> = Vec::new();
+    let mut neighbor_buf = Vec::new();
+    let mut queue = Vec::new();
     for &seed in &domain_cells {
-        if component_of.contains_key(&seed) {
+        if component_of[seed] != usize::MAX {
             continue;
         }
         let component_id = component_sizes.len();
         let mut size = 0usize;
-        let mut queue = vec![seed];
-        component_of.insert(seed, component_id);
+        queue.push(seed);
+        component_of[seed] = component_id;
         while let Some(cell_id) = queue.pop() {
             size += 1;
-            for neighbor in edge_neighbors_one_based(
+            edge_neighbors_into_one_based(
                 cell_id,
                 is_in_domain,
                 center_neighbors,
                 center_neighbor_counts,
                 vertex_neighbors,
                 vertex_neighbor_counts,
-            )? {
-                if component_of.contains_key(&neighbor) {
+                &mut neighbor_buf,
+            )?;
+            for &neighbor in &neighbor_buf {
+                if component_of[neighbor] != usize::MAX {
                     continue;
                 }
-                component_of.insert(neighbor, component_id);
+                component_of[neighbor] = component_id;
                 queue.push(neighbor);
             }
         }
@@ -216,9 +221,9 @@ fn retain_largest_component_pass_one_based(
 
     let demanded = |cell_id: usize| hard_demand.get(cell_id).copied().unwrap_or(false);
     let mut component_has_demand = vec![false; component_sizes.len()];
-    for (&cell_id, &component_id) in &component_of {
+    for &cell_id in &domain_cells {
         if demanded(cell_id) {
-            component_has_demand[component_id] = true;
+            component_has_demand[component_of[cell_id]] = true;
         }
     }
 
@@ -226,7 +231,8 @@ fn retain_largest_component_pass_one_based(
     let mut retained_cell_count = 0usize;
     let mut demanded_isolated_removed_cell_count = 0usize;
     let mut demanded_component_removed_cell_count = 0usize;
-    for (&cell_id, &component_id) in &component_of {
+    for &cell_id in &domain_cells {
+        let component_id = component_of[cell_id];
         // Only the largest component survives. Demand used to buy a smaller one
         // a reprieve as long as it had two cells, which kept the water bodies a
         // project named -- and produced a domain in fifty pieces: a global
@@ -262,6 +268,182 @@ fn retain_largest_component_pass_one_based(
     })
 }
 
+fn vertices_slice_of<'a>(
+    cell_id: usize,
+    center_neighbors: &'a [Vec<usize>],
+    center_neighbor_counts: &[usize],
+) -> io::Result<&'a [usize]> {
+    let row = center_neighbors.get(cell_id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("center {cell_id} missing neighbor row"),
+        )
+    })?;
+    let count = center_neighbor_counts[cell_id];
+    if count > row.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("center {cell_id} neighbor count exceeds row width"),
+        ));
+    }
+    Ok(&row[..count])
+}
+
+#[inline]
+fn cells_share_edge(row_a: &[usize], row_b: &[usize]) -> bool {
+    let mut shared = 0usize;
+    for (idx, &v) in row_a.iter().enumerate() {
+        if row_a[..idx].contains(&v) {
+            continue;
+        }
+        if row_b.contains(&v) {
+            shared += 1;
+            if shared >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn incident_cells_for_vertex<'a>(
+    vertex_id: usize,
+    is_in_domain: &[i32],
+    vertex_neighbors: &[Vec<usize>],
+    vertex_neighbor_counts: &[usize],
+    stack: &'a mut [usize; 16],
+    heap: &'a mut Vec<usize>,
+) -> io::Result<&'a [usize]> {
+    let center_row = &vertex_neighbors[vertex_id];
+    let center_count = vertex_neighbor_counts[vertex_id];
+    if center_count > center_row.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("vertex {vertex_id} center count exceeds row width"),
+        ));
+    }
+    if center_count <= stack.len() {
+        let mut len = 0usize;
+        for &cell_id in center_row.iter().take(center_count) {
+            if cell_id < is_in_domain.len() && is_in_domain[cell_id] == 1 {
+                stack[len] = cell_id;
+                len += 1;
+            }
+        }
+        Ok(&stack[..len])
+    } else {
+        heap.clear();
+        for &cell_id in center_row.iter().take(center_count) {
+            if cell_id < is_in_domain.len() && is_in_domain[cell_id] == 1 {
+                heap.push(cell_id);
+            }
+        }
+        Ok(heap.as_slice())
+    }
+}
+
+fn vertex_has_multiple_fans(
+    vertex_id: usize,
+    is_in_domain: &[i32],
+    center_neighbors: &[Vec<usize>],
+    center_neighbor_counts: &[usize],
+    vertex_neighbors: &[Vec<usize>],
+    vertex_neighbor_counts: &[usize],
+) -> io::Result<bool> {
+    let mut stack = [0usize; 16];
+    let mut heap = Vec::new();
+    let incident = incident_cells_for_vertex(
+        vertex_id,
+        is_in_domain,
+        vertex_neighbors,
+        vertex_neighbor_counts,
+        &mut stack,
+        &mut heap,
+    )?;
+    if incident.len() < 2 {
+        return Ok(false);
+    }
+
+    let n = incident.len();
+    let mut fan_stack = [usize::MAX; 16];
+    let mut fan_heap = Vec::new();
+    let fan_of: &mut [usize] = if n <= 16 {
+        &mut fan_stack[..n]
+    } else {
+        fan_heap.resize(n, usize::MAX);
+        &mut fan_heap
+    };
+
+    let mut row_cache_stack: [&[usize]; 16] = [&[]; 16];
+    let mut row_cache_heap: Vec<&[usize]> = Vec::new();
+    let rows: &mut [&[usize]] = if n <= 16 {
+        &mut row_cache_stack[..n]
+    } else {
+        row_cache_heap.resize(n, &[]);
+        &mut row_cache_heap
+    };
+    rows[0] = vertices_slice_of(incident[0], center_neighbors, center_neighbor_counts)?;
+    let mut row_loaded = [false; 16];
+    let mut row_loaded_heap = Vec::new();
+    let loaded: &mut [bool] = if n <= 16 {
+        &mut row_loaded[..n]
+    } else {
+        row_loaded_heap.resize(n, false);
+        &mut row_loaded_heap
+    };
+    loaded[0] = true;
+
+    let mut queue_stack = [0usize; 16];
+    let mut queue_heap = Vec::new();
+    let mut q_len = 1usize;
+    queue_stack[0] = 0;
+    fan_of[0] = 0;
+    let mut visited = 0usize;
+
+    while let Some(idx) = if n <= 16 {
+        if q_len == 0 {
+            None
+        } else {
+            q_len -= 1;
+            Some(queue_stack[q_len])
+        }
+    } else {
+        queue_heap.pop()
+    } {
+        visited += 1;
+        let row_a = rows[idx];
+        for other in 0..n {
+            if fan_of[other] != usize::MAX {
+                continue;
+            }
+            if !loaded[other] {
+                rows[other] =
+                    vertices_slice_of(incident[other], center_neighbors, center_neighbor_counts)?;
+                loaded[other] = true;
+            }
+            if cells_share_edge(row_a, rows[other]) {
+                fan_of[other] = 0;
+                if n <= 16 {
+                    queue_stack[q_len] = other;
+                    q_len += 1;
+                } else {
+                    queue_heap.push(other);
+                }
+            }
+        }
+    }
+    if visited == n {
+        return Ok(false);
+    }
+    // Validate remaining incident cell rows before reporting multiple fans.
+    for other in 1..n {
+        if !loaded[other] {
+            let _ = vertices_slice_of(incident[other], center_neighbors, center_neighbor_counts)?;
+        }
+    }
+    Ok(true)
+}
+
 /// Drop the smaller incident-cell fans at every non-manifold in-domain vertex.
 ///
 /// A vertex is non-manifold when its in-domain cells fall into more than one
@@ -276,63 +458,69 @@ fn split_non_manifold_vertex_fans_one_based(
     vertex_neighbor_counts: &[usize],
     hard_demand: &[bool],
 ) -> io::Result<Vec<usize>> {
+    let mut worklist: BTreeSet<usize> = (0..vertex_neighbors.len())
+        .into_par_iter()
+        .filter_map(|vertex_id| {
+            match vertex_has_multiple_fans(
+                vertex_id,
+                is_in_domain,
+                center_neighbors,
+                center_neighbor_counts,
+                vertex_neighbors,
+                vertex_neighbor_counts,
+            ) {
+                Ok(true) => Some(Ok(vertex_id)),
+                Ok(false) => None,
+                Err(err) => Some(Err(err)),
+            }
+        })
+        .collect::<io::Result<BTreeSet<usize>>>()?;
+
     let mut removed_cell_ids = BTreeSet::new();
-    for vertex_id in 0..vertex_neighbors.len() {
-        let center_row = &vertex_neighbors[vertex_id];
-        let center_count = vertex_neighbor_counts[vertex_id];
-        if center_count > center_row.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("vertex {vertex_id} center count exceeds row width"),
-            ));
-        }
-        let incident: Vec<usize> = center_row
-            .iter()
-            .take(center_count)
-            .copied()
-            .filter(|&cell_id| cell_id < is_in_domain.len() && is_in_domain[cell_id] == 1)
-            .collect();
+    let mut stack = [0usize; 16];
+    let mut heap = Vec::new();
+    while let Some(vertex_id) = worklist.pop_first() {
+        let incident = incident_cells_for_vertex(
+            vertex_id,
+            is_in_domain,
+            vertex_neighbors,
+            vertex_neighbor_counts,
+            &mut stack,
+            &mut heap,
+        )?;
         if incident.len() < 2 {
             continue;
         }
 
-        let vertices_of = |cell_id: usize| -> io::Result<BTreeSet<usize>> {
-            let row = center_neighbors.get(cell_id).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("center {cell_id} missing neighbor row"),
-                )
-            })?;
-            let count = center_neighbor_counts[cell_id];
-            if count > row.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("center {cell_id} neighbor count exceeds row width"),
-                ));
-            }
-            Ok(row.iter().take(count).copied().collect())
-        };
-
         // Fans are edge-connected runs within the cells incident to this vertex.
-        let mut fan_of: BTreeMap<usize, usize> = BTreeMap::new();
+        let n = incident.len();
+        let mut fan_of = vec![usize::MAX; n];
         let mut fans: Vec<Vec<usize>> = Vec::new();
-        for &seed in &incident {
-            if fan_of.contains_key(&seed) {
+        let mut cell_rows: Vec<&[usize]> = Vec::with_capacity(n);
+        for &cell_id in incident {
+            cell_rows.push(vertices_slice_of(
+                cell_id,
+                center_neighbors,
+                center_neighbor_counts,
+            )?);
+        }
+        for start in 0..n {
+            if fan_of[start] != usize::MAX {
                 continue;
             }
             let fan_id = fans.len();
             let mut members = Vec::new();
-            let mut queue = vec![seed];
-            fan_of.insert(seed, fan_id);
-            while let Some(cell_id) = queue.pop() {
-                members.push(cell_id);
-                let cell_vertices = vertices_of(cell_id)?;
-                for &other in &incident {
-                    if other == cell_id || fan_of.contains_key(&other) {
+            let mut queue = vec![start];
+            fan_of[start] = fan_id;
+            while let Some(idx) = queue.pop() {
+                members.push(incident[idx]);
+                let cell_vertices = cell_rows[idx];
+                for other in 0..n {
+                    if other == idx || fan_of[other] != usize::MAX {
                         continue;
                     }
-                    if cell_vertices.intersection(&vertices_of(other)?).count() >= 2 {
-                        fan_of.insert(other, fan_id);
+                    if cells_share_edge(cell_vertices, cell_rows[other]) {
+                        fan_of[other] = fan_id;
                         queue.push(other);
                     }
                 }
@@ -366,6 +554,12 @@ fn split_non_manifold_vertex_fans_one_based(
             for &cell_id in members {
                 is_in_domain[cell_id] = -1;
                 removed_cell_ids.insert(cell_id);
+                let count = center_neighbor_counts[cell_id];
+                for &u in center_neighbors[cell_id].iter().take(count) {
+                    if u > vertex_id && u < vertex_neighbors.len() {
+                        worklist.insert(u);
+                    }
+                }
             }
         }
     }
@@ -373,14 +567,16 @@ fn split_non_manifold_vertex_fans_one_based(
 }
 
 /// In-domain cells sharing a full edge (two vertices) with `cell_id`.
-fn edge_neighbors_one_based(
+fn edge_neighbors_into_one_based(
     cell_id: usize,
     is_in_domain: &[i32],
     center_neighbors: &[Vec<usize>],
     center_neighbor_counts: &[usize],
     vertex_neighbors: &[Vec<usize>],
     vertex_neighbor_counts: &[usize],
-) -> io::Result<Vec<usize>> {
+    out: &mut Vec<usize>,
+) -> io::Result<()> {
+    out.clear();
     let vertex_row = center_neighbors.get(cell_id).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -395,7 +591,9 @@ fn edge_neighbors_one_based(
         ));
     }
 
-    let mut shared_vertex_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut counts_stack = [(0usize, 0u8); 32];
+    let mut counts_len = 0usize;
+    let mut counts_heap: Vec<(usize, u8)> = Vec::new();
     for &vertex_id in vertex_row.iter().take(vertex_count) {
         require_vertex_count(vertex_id, vertex_neighbor_counts)?;
         let center_row = vertex_neighbors.get(vertex_id).ok_or_else(|| {
@@ -426,13 +624,39 @@ fn edge_neighbors_one_based(
             if is_in_domain[other_cell_id] != 1 {
                 continue;
             }
-            *shared_vertex_counts.entry(other_cell_id).or_insert(0) += 1;
+            if counts_heap.is_empty() {
+                if let Some(slot) = counts_stack[..counts_len]
+                    .iter_mut()
+                    .find(|(id, _)| *id == other_cell_id)
+                {
+                    slot.1 = slot.1.saturating_add(1);
+                } else if counts_len < counts_stack.len() {
+                    counts_stack[counts_len] = (other_cell_id, 1);
+                    counts_len += 1;
+                } else {
+                    counts_heap.extend_from_slice(&counts_stack[..counts_len]);
+                    counts_heap.push((other_cell_id, 1));
+                }
+            } else if let Some(slot) = counts_heap.iter_mut().find(|(id, _)| *id == other_cell_id) {
+                slot.1 = slot.1.saturating_add(1);
+            } else {
+                counts_heap.push((other_cell_id, 1));
+            }
         }
     }
 
-    Ok(shared_vertex_counts
-        .into_iter()
-        .filter(|&(_, shared)| shared >= 2)
-        .map(|(other_cell_id, _)| other_cell_id)
-        .collect())
+    if counts_heap.is_empty() {
+        for &(other_cell_id, shared) in &counts_stack[..counts_len] {
+            if shared >= 2 {
+                out.push(other_cell_id);
+            }
+        }
+    } else {
+        for &(other_cell_id, shared) in &counts_heap {
+            if shared >= 2 {
+                out.push(other_cell_id);
+            }
+        }
+    }
+    Ok(())
 }

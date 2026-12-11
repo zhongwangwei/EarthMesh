@@ -1,4 +1,10 @@
+use crate::build_compact_mpas_mesh_from_open_parent_one_based;
+use crate::build_compact_mpas_mesh_from_unstructured_one_based;
 use crate::build_mpas_mesh_from_unstructured_one_based;
+use crate::mpas_full_writer::{
+    write_compact_mpas_mesh_netcdf_owned, write_compact_mpas_ocean_mesh_netcdf_owned,
+};
+use crate::mpas_graph_info_writer::write_compact_mpas_graph_info;
 use crate::read_unstructured_mesh_netcdf;
 use crate::subset_mpas_mesh;
 use crate::write_icon_grid_netcdf;
@@ -398,14 +404,14 @@ fn write_final_mpas(
             Ok((mesh_output, None))
         } else {
             let mut full = if first_open_row.is_some() {
-                crate::build_mpas_mesh_from_open_parent_one_based(
+                build_compact_mpas_mesh_from_open_parent_one_based(
                     &mesh,
                     &cellwidth_km,
                     context.base_nxp,
                     context.step,
                 )?
             } else {
-                build_mpas_mesh_from_unstructured_one_based(
+                build_compact_mpas_mesh_from_unstructured_one_based(
                     &mesh,
                     &cellwidth_km,
                     context.base_nxp,
@@ -434,15 +440,26 @@ fn write_final_mpas(
             log_phase("mpas_build_full", &mut phase_started);
             if let Some(rows) = &selection {
                 if let Some(first_open) = first_open_row {
-                    selected_cells_are_interior(&full, rows, first_open - first + 1)?;
+                    selected_cells_are_interior(
+                        &full.n_edges_on_cell,
+                        &full.cells_on_cell,
+                        rows,
+                        first_open - first + 1,
+                    )?;
                 }
-                full = crate::mpas_subset::subset_mpas_mesh_in_cell_order_owned(full, rows)?;
+                full =
+                    crate::mpas_subset::subset_compact_mpas_mesh_in_cell_order_owned(full, rows)?;
                 if first_open_row.is_some() {
-                    crate::validate_mpas_mesh(&full)?;
+                    crate::validate_compact_mpas_mesh(&full)?;
                 }
                 log_phase("mpas_subset", &mut phase_started);
             }
             if format == ModelFormat::MpasSimple {
+                let cells_on_vertex = full
+                    .cells_on_vertex
+                    .into_par_iter()
+                    .map(|row| row.to_vec())
+                    .collect();
                 let simple = crate::MpasSimpleMesh {
                     x_cell: full.x_cell,
                     y_cell: full.y_cell,
@@ -450,7 +467,7 @@ fn write_final_mpas(
                     x_vertex: full.x_vertex,
                     y_vertex: full.y_vertex,
                     z_vertex: full.z_vertex,
-                    cells_on_vertex: full.cells_on_vertex,
+                    cells_on_vertex,
                     mesh_density: full.mesh_density,
                 };
                 write_mpas_simple_mesh_netcdf(&staged_mesh, &simple)?;
@@ -458,14 +475,7 @@ fn write_final_mpas(
                 publish_artifacts(&[(&staged_mesh, &mesh_output)], &[&graph_output])?;
                 return Ok((mesh_output, None));
             }
-            if format == ModelFormat::MpasOcean {
-                write_mpas_ocean_mesh_netcdf(&staged_mesh, &full)?;
-            } else {
-                write_mpas_mesh_netcdf(&staged_mesh, &full)?;
-            }
-            context.write_delivery_provenance(&staged_mesh)?;
-            log_phase("mpas_write_netcdf", &mut phase_started);
-            write_mpas_graph_info(
+            write_compact_mpas_graph_info(
                 &staged_graph,
                 10,
                 &full.cells_on_cell,
@@ -473,6 +483,13 @@ fn write_final_mpas(
                 &full.n_edges_on_cell,
             )?;
             log_phase("mpas_write_graph_info", &mut phase_started);
+            if format == ModelFormat::MpasOcean {
+                write_compact_mpas_ocean_mesh_netcdf_owned(&staged_mesh, full)?;
+            } else {
+                write_compact_mpas_mesh_netcdf_owned(&staged_mesh, full)?;
+            }
+            context.write_delivery_provenance(&staged_mesh)?;
+            log_phase("mpas_write_netcdf", &mut phase_started);
             // Mesh is the readiness marker: publish it after graph, restore last.
             publish_artifacts(
                 &[(&staged_graph, &graph_output), (&staged_mesh, &mesh_output)],
@@ -495,13 +512,14 @@ fn write_final_mpas(
 /// every number delivered is the one a closed parent would give. `first_open`
 /// is the payload row of the first open site.
 fn selected_cells_are_interior(
-    full: &crate::MpasMesh,
+    n_edges_on_cell: &[i32],
+    cells_on_cell: &[[i32; 10]],
     rows: &[usize],
     first_open: usize,
 ) -> io::Result<()> {
     for &cell in rows {
-        let edges = usize::try_from(full.n_edges_on_cell[cell]).unwrap_or(0);
-        if full.cells_on_cell[cell]
+        let edges = usize::try_from(n_edges_on_cell[cell]).unwrap_or(0);
+        if cells_on_cell[cell]
             .iter()
             .take(edges)
             .any(|&neighbour| neighbour <= 0 || neighbour as usize >= first_open)
@@ -574,9 +592,7 @@ fn validate_final_mpas_topology(
     Ok(())
 }
 
-fn unstructured_mesh_from_gridfile_points(
-    points: crate::GridfileMeshPoints,
-) -> io::Result<crate::UnstructuredMesh> {
+fn validate_gridfile_points_shape(points: &crate::GridfileMeshPoints) -> io::Result<()> {
     let sjx_points = points.m_lon.len();
     let lbx_points = points.w_lon.len();
     let dimc = points.w_to_m_width;
@@ -607,6 +623,67 @@ fn unstructured_mesh_from_gridfile_points(
             ),
         ));
     }
+    Ok(())
+}
+
+fn unpack_gridfile_connectivity(
+    m_to_w_flat: &[i32],
+    w_to_m_flat: &[i32],
+    dimc: usize,
+) -> (Vec<[i32; 3]>, Vec<Vec<i32>>) {
+    let m_to_w = m_to_w_flat
+        .par_chunks_exact(3)
+        .map(|row| [row[0], row[1], row[2]])
+        .collect();
+    let w_to_m = w_to_m_flat
+        .par_chunks_exact(dimc)
+        .map(|row| {
+            let end = row
+                .iter()
+                .rposition(|&value| value != 0)
+                .map(|idx| idx + 1)
+                .unwrap_or(row.len());
+            row[..end].to_vec()
+        })
+        .collect();
+    (m_to_w, w_to_m)
+}
+
+/// Convert borrowed `GridfileMeshPoints` into an `UnstructuredMesh` without re-reading NetCDF.
+pub fn unstructured_mesh_from_gridfile_points_borrowed(
+    points: &crate::GridfileMeshPoints,
+) -> io::Result<crate::UnstructuredMesh> {
+    validate_gridfile_points_shape(points)?;
+    let m_points = points
+        .m_lon
+        .par_iter()
+        .zip(&points.m_lat)
+        .map(|(&lon, &lat)| crate::LonLatPoint { lon, lat })
+        .collect();
+    let w_points = points
+        .w_lon
+        .par_iter()
+        .zip(&points.w_lat)
+        .map(|(&lon, &lat)| crate::LonLatPoint { lon, lat })
+        .collect();
+    let (m_to_w, w_to_m) =
+        unpack_gridfile_connectivity(&points.m_to_w, &points.w_to_m, points.w_to_m_width);
+    let mesh = crate::UnstructuredMesh {
+        m_points,
+        w_points,
+        m_to_w,
+        w_to_m,
+        n_w_to_m: points.n_w.clone(),
+    };
+    crate::validate_unstructured_mesh(&mesh)?;
+    Ok(mesh)
+}
+
+fn unstructured_mesh_from_gridfile_points(
+    points: crate::GridfileMeshPoints,
+) -> io::Result<crate::UnstructuredMesh> {
+    validate_gridfile_points_shape(&points)?;
+    let dimc = points.w_to_m_width;
     let crate::GridfileMeshPoints {
         m_lon,
         m_lat,
@@ -627,22 +704,8 @@ fn unstructured_mesh_from_gridfile_points(
         .zip(w_lat)
         .map(|(lon, lat)| crate::LonLatPoint { lon, lat })
         .collect();
-    let m_to_w = m_to_w_flat
-        .par_chunks_exact(3)
-        .map(|row| [row[0], row[1], row[2]])
-        .collect();
+    let (m_to_w, w_to_m) = unpack_gridfile_connectivity(&m_to_w_flat, &w_to_m_flat, dimc);
     drop(m_to_w_flat);
-    let w_to_m = w_to_m_flat
-        .par_chunks_exact(dimc)
-        .map(|row| {
-            let end = row
-                .iter()
-                .rposition(|&value| value != 0)
-                .map(|idx| idx + 1)
-                .unwrap_or(row.len());
-            row[..end].to_vec()
-        })
-        .collect();
     drop(w_to_m_flat);
     let mesh = crate::UnstructuredMesh {
         m_points,

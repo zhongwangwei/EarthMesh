@@ -1,5 +1,7 @@
 use std::io;
 
+use rayon::prelude::*;
+
 use super::indexing::{
     mesh_canonical_id_for_row, mesh_m_has_two_placeholder_rows, mesh_row_for_canonical_id,
     mesh_w_has_two_placeholder_rows, unstructured_w_row_layout,
@@ -134,74 +136,99 @@ pub fn check_unstructured_mesh_topology(mesh: &UnstructuredMesh) -> Unstructured
         }
     };
 
-    for (m_row, w_ids) in mesh.m_to_w.iter().enumerate() {
-        let Some(m_id) = mesh_canonical_id_for_row(m_row, m_has_two_placeholders) else {
-            continue;
-        };
-        for (slot, &w_id) in w_ids.iter().enumerate() {
-            let Some(w_row) = mesh_row_for_canonical_id(w_id, w_rows, w_has_two_placeholders)
-            else {
-                push_violation(
-                    &mut violations,
-                    format!("m row {m_row} slot {slot} canonicals invalid w id {w_id}"),
-                );
-                continue;
-            };
-            let count = mesh.n_w_to_m.get(w_row).copied().unwrap_or_default().max(0) as usize;
-            if count > mesh.w_to_m[w_row].len() {
-                push_violation(
-                    &mut violations,
-                    format!(
+    for (m_row, msg) in (0..mesh.m_to_w.len())
+        .into_par_iter()
+        .filter_map(|m_row| {
+            let m_id = mesh_canonical_id_for_row(m_row, m_has_two_placeholders)?;
+            let mut local = Vec::new();
+            for (slot, &w_id) in mesh.m_to_w[m_row].iter().enumerate() {
+                let Some(w_row) = mesh_row_for_canonical_id(w_id, w_rows, w_has_two_placeholders)
+                else {
+                    local.push(format!(
+                        "m row {m_row} slot {slot} canonicals invalid w id {w_id}"
+                    ));
+                    continue;
+                };
+                let count = mesh.n_w_to_m.get(w_row).copied().unwrap_or_default().max(0) as usize;
+                if count > mesh.w_to_m[w_row].len() {
+                    local.push(format!(
                         "w row {w_row} n_w_to_m {count} exceeds row width {}",
                         mesh.w_to_m[w_row].len()
-                    ),
-                );
-                continue;
-            }
-            if m_id > 1 && !mesh.w_to_m[w_row].iter().take(count).any(|&id| id == m_id) {
-                push_violation(
-                    &mut violations,
-                    format!(
+                    ));
+                    continue;
+                }
+                if m_id > 1 && !mesh.w_to_m[w_row].iter().take(count).any(|&id| id == m_id) {
+                    local.push(format!(
                         "m row {m_row} -> w id {w_id}, but w row {w_row} does not list m id {m_id}"
-                    ),
-                );
+                    ));
+                }
+            }
+            if local.is_empty() {
+                None
+            } else {
+                Some((m_row, local))
+            }
+        })
+        .collect::<Vec<_>>()
+    {
+        for entry in msg {
+            push_violation(&mut violations, entry);
+            if violations.len() >= cap {
+                break;
             }
         }
+        if violations.len() >= cap {
+            break;
+        }
+        let _ = m_row;
     }
 
-    for (w_row, m_ids) in mesh.w_to_m.iter().enumerate() {
-        let Some(w_id) = mesh_canonical_id_for_row(w_row, w_has_two_placeholders) else {
-            continue;
-        };
-        let count = mesh.n_w_to_m[w_row].max(0) as usize;
-        if count > m_ids.len() {
-            push_violation(
-                &mut violations,
-                format!(
+    for (w_row, msg) in (0..mesh.w_to_m.len())
+        .into_par_iter()
+        .filter_map(|w_row| {
+            let w_id = mesh_canonical_id_for_row(w_row, w_has_two_placeholders)?;
+            let m_ids = &mesh.w_to_m[w_row];
+            let count = mesh.n_w_to_m[w_row].max(0) as usize;
+            let mut local = Vec::new();
+            if count > m_ids.len() {
+                local.push(format!(
                     "w row {w_row} n_w_to_m {count} exceeds row width {}",
                     m_ids.len()
-                ),
-            );
-            continue;
-        }
-        for (slot, &m_id) in m_ids.iter().take(count).enumerate() {
-            let Some(m_row) = mesh_row_for_canonical_id(m_id, m_rows, m_has_two_placeholders)
-            else {
-                push_violation(
-                    &mut violations,
-                    format!("w row {w_row} slot {slot} canonicals invalid m id {m_id}"),
-                );
-                continue;
-            };
-            if w_id > 1 && !mesh.m_to_w[m_row].contains(&w_id) {
-                push_violation(
-                    &mut violations,
-                    format!(
+                ));
+                return Some((w_row, local));
+            }
+            for (slot, &m_id) in m_ids.iter().take(count).enumerate() {
+                let Some(m_row) = mesh_row_for_canonical_id(m_id, m_rows, m_has_two_placeholders)
+                else {
+                    local.push(format!(
+                        "w row {w_row} slot {slot} canonicals invalid m id {m_id}"
+                    ));
+                    continue;
+                };
+                if w_id > 1 && !mesh.m_to_w[m_row].contains(&w_id) {
+                    local.push(format!(
                         "w row {w_row} -> m id {m_id}, but m row {m_row} does not list w id {w_id}"
-                    ),
-                );
+                    ));
+                }
+            }
+            if local.is_empty() {
+                None
+            } else {
+                Some((w_row, local))
+            }
+        })
+        .collect::<Vec<_>>()
+    {
+        for entry in msg {
+            push_violation(&mut violations, entry);
+            if violations.len() >= cap {
+                break;
             }
         }
+        if violations.len() >= cap {
+            break;
+        }
+        let _ = w_row;
     }
 
     let mut boundary_loop_count = 0;
@@ -210,18 +237,22 @@ pub fn check_unstructured_mesh_topology(mesh: &UnstructuredMesh) -> Unstructured
     let mut expected_euler_characteristic = None;
     match triangle_quality_input(mesh, m_has_two_placeholders, w_has_two_placeholders) {
         Ok(input) => {
-            let boundary = earthmesh_quality::topology::boundary_topology(&input);
-            boundary_loop_count = boundary.loops.len();
-            boundary_vertex_degree_violation_count = boundary.invalid_vertex_degrees.len();
-            euler_characteristic = Some(earthmesh_quality::topology::euler_characteristic(&input));
-            expected_euler_characteristic =
-                earthmesh_quality::topology::genus_zero_euler_expectation(&input, &boundary);
-            let validator = earthmesh_quality::topology::MeshTopologyValidator::new(&input);
-            for issue in validator.validate_boundary_contract() {
-                push_violation(
-                    &mut violations,
-                    format!("{}: {}", issue.issue_type.as_str(), issue.message),
-                );
+            let summary = earthmesh_quality::topology::audit_topology_summary(&input);
+            boundary_loop_count = summary.boundary_loop_count;
+            boundary_vertex_degree_violation_count = summary.boundary_vertex_degree_violation_count;
+            euler_characteristic = Some(summary.euler);
+            expected_euler_characteristic = summary.genus_zero_euler_expectation;
+            for issue in summary.issues {
+                if matches!(
+                    issue.issue_type,
+                    earthmesh_quality::topology::TopologyIssueType::BoundaryVertexDegree
+                        | earthmesh_quality::topology::TopologyIssueType::EulerCharacteristicMismatch
+                ) {
+                    push_violation(
+                        &mut violations,
+                        format!("{}: {}", issue.issue_type.as_str(), issue.message),
+                    );
+                }
             }
         }
         Err(error) => push_violation(&mut violations, error.to_string()),

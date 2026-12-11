@@ -138,6 +138,48 @@ pub fn write_f64_matrix_rows(
     Ok(())
 }
 
+pub(crate) fn write_i32_fixed_rows<const W: usize>(
+    file: &mut netcdf::FileMut,
+    name: &str,
+    dims: &[&str],
+    rows: &[[i32; W]],
+) -> io::Result<()> {
+    let mut var = file
+        .add_variable::<i32>(name, dims)
+        .map_err(netcdf_to_io_error)?;
+    if rows.is_empty() || W == 0 {
+        return Ok(());
+    }
+    enable_nofill(&mut var);
+    for start in (0..rows.len()).step_by(NETCDF_WRITE_CHUNK_ROWS) {
+        let end = (start + NETCDF_WRITE_CHUNK_ROWS).min(rows.len());
+        var.put_values(rows[start..end].as_flattened(), (start..end, ..))
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_f64_fixed_rows<const W: usize>(
+    file: &mut netcdf::FileMut,
+    name: &str,
+    dims: &[&str],
+    rows: &[[f64; W]],
+) -> io::Result<()> {
+    let mut var = file
+        .add_variable::<f64>(name, dims)
+        .map_err(netcdf_to_io_error)?;
+    if rows.is_empty() || W == 0 {
+        return Ok(());
+    }
+    enable_nofill(&mut var);
+    for start in (0..rows.len()).step_by(NETCDF_WRITE_CHUNK_ROWS) {
+        let end = (start + NETCDF_WRITE_CHUNK_ROWS).min(rows.len());
+        var.put_values(rows[start..end].as_flattened(), (start..end, ..))
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
 pub fn one_to_n_i32(n: usize, name: &str) -> io::Result<Vec<i32>> {
     (1..=n)
         .into_par_iter()

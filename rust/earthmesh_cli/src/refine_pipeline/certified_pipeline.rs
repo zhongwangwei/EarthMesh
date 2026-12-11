@@ -344,8 +344,12 @@ pub(super) fn publish_certified_domain_gridfile(
         }
     };
 
-    let published = crate::read_unstructured_mesh_netcdf(output_gridfile)?;
+    let quality_mesh = crate::read_gridfile_mesh_points(output_gridfile)?;
+    let published = crate::mpas_gridfile_writers::unstructured_mesh_from_gridfile_points_borrowed(
+        &quality_mesh,
+    )?;
     let topology = crate::unstructured_mesh_support::check_unstructured_mesh_topology(&published);
+    drop(published);
     if !topology.is_consistent() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -355,7 +359,6 @@ pub(super) fn publish_certified_domain_gridfile(
             ),
         ));
     }
-    let quality_mesh = crate::read_gridfile_mesh_points(output_gridfile)?;
     if domain_region.is_some() && mesh_type != "oceanmesh" {
         crate::regional_gridfile_writers::lineage::verify_whole_triangle_lineage(
             source_gridfile,
@@ -402,9 +405,8 @@ pub(super) fn publish_certified_domain_gridfile(
             "CMRC published Hex domain contains invalid geometry",
         ));
     }
-    let component_count = earthmesh_quality::topology::connected_component_count(&quality_input);
-    let mut quality_issues =
-        earthmesh_quality::topology::MeshTopologyValidator::new(&quality_input).validate_all();
+    let component_count = quality_report.topology.connected_component_count;
+    let mut quality_issues = quality_report.topology_issues.clone();
     if mesh_type == "landmesh"
         || (domain_region.is_some() && mesh_type != "oceanmesh")
         || (mesh_type == "oceanmesh" && !config.isolated_ocean)

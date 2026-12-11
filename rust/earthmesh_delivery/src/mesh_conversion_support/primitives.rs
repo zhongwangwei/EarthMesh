@@ -76,7 +76,7 @@ pub fn lookup_f64(values: &[f64], index: usize, name: &str) -> io::Result<f64> {
 }
 
 pub fn m_to_w_as_usize_rows(rows: &[[i32; 3]]) -> io::Result<Vec<Vec<usize>>> {
-    rows.iter()
+    rows.par_iter()
         .map(|row| {
             row.iter()
                 .map(|&value| usize_from_i32_connectivity(value, "itab_m%iw"))
@@ -86,7 +86,7 @@ pub fn m_to_w_as_usize_rows(rows: &[[i32; 3]]) -> io::Result<Vec<Vec<usize>>> {
 }
 
 pub fn i32_rows_as_usize(rows: &[Vec<i32>], name: &str) -> io::Result<Vec<Vec<usize>>> {
-    rows.iter()
+    rows.par_iter()
         .map(|row| {
             row.iter()
                 .map(|&value| usize_from_i32_connectivity(value, name))
@@ -97,7 +97,7 @@ pub fn i32_rows_as_usize(rows: &[Vec<i32>], name: &str) -> io::Result<Vec<Vec<us
 
 pub fn i32_counts_as_usize(values: &[i32], name: &str) -> io::Result<Vec<usize>> {
     values
-        .iter()
+        .par_iter()
         .map(|&value| usize_from_i32_connectivity(value, name))
         .collect()
 }
@@ -146,7 +146,10 @@ pub fn validate_mask_postproc_layout(layout: &MaskPostprocLayout) -> io::Result<
 }
 
 pub fn lonlat_pairs_from_points(points: &[LonLatPoint]) -> Vec<[f64; 2]> {
-    points.iter().map(|point| [point.lon, point.lat]).collect()
+    points
+        .par_iter()
+        .map(|point| [point.lon, point.lat])
+        .collect()
 }
 
 pub fn lonlat_points_from_pairs(
@@ -164,7 +167,7 @@ pub fn lonlat_points_from_pairs(
         ));
     }
     Ok(values
-        .iter()
+        .par_iter()
         .map(|point| LonLatPoint {
             lon: point[0],
             lat: point[1],
@@ -186,7 +189,7 @@ pub fn rows_to_triangle_connectivity(
             ),
         ));
     }
-    rows.iter()
+    rows.par_iter()
         .enumerate()
         .map(|(row_idx, row)| {
             if row.len() < 3 {
@@ -205,7 +208,7 @@ pub fn rows_to_triangle_connectivity(
 }
 
 pub fn usize_rows_to_i32(name: &str, rows: &[Vec<usize>]) -> io::Result<Vec<Vec<i32>>> {
-    rows.iter()
+    rows.par_iter()
         .map(|row| usize_values_to_i32(name, row))
         .collect()
 }

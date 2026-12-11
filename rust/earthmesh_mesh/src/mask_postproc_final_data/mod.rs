@@ -131,7 +131,8 @@ pub fn finalize_mask_postproc_data_one_based(
         }
         compact_vertex_id += 1;
         vertex_coordinates_final[compact_vertex_id] = vertex_coordinates[source_vertex_id];
-        vertex_neighbors_final[compact_vertex_id] = vertex_neighbors_work[source_vertex_id].clone();
+        vertex_neighbors_final[compact_vertex_id] =
+            std::mem::take(&mut vertex_neighbors_work[source_vertex_id]);
         vertex_neighbor_counts_final[compact_vertex_id] =
             vertex_neighbor_counts_work[source_vertex_id];
     }

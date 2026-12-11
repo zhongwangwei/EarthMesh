@@ -6,11 +6,15 @@ use crate::pad_f64_rows_in_place;
 use crate::split_cartesian_components;
 use crate::triangles_on_cell_one_based_from_mesh;
 use crate::usize_values_to_i32;
+use crate::validate_compact_mpas_mesh;
 use crate::validate_mpas_mesh;
 use crate::validate_unstructured_mesh;
+use crate::zero_based_fixed_rows;
+use crate::zero_based_fixed_triplets;
 use crate::zero_based_padded_rows;
 use crate::zero_based_pair_rows;
 use crate::zero_based_triplet_rows;
+use crate::CompactMpasMesh;
 use crate::MpasMesh;
 use crate::UnstructuredMesh;
 use earthmesh_mesh::connect_on_cell_one_based;
@@ -21,10 +25,15 @@ use earthmesh_mesh::get_edge_production_one_based;
 use earthmesh_mesh::lonlat_points_to_unit_xyz;
 use earthmesh_mesh::order_vertices_on_cell_by_shared_edges_one_based;
 use earthmesh_mesh::order_vertices_on_cell_one_based;
+use earthmesh_mesh::set_weights_on_edge_fixed_one_based;
 use earthmesh_mesh::set_weights_on_edge_one_based;
 use earthmesh_mesh::standardize_vertices_on_cell_rotation_one_based;
 use earthmesh_mesh::triangle_neighbors_from_cell_membership_one_based;
 use earthmesh_mesh::GetAreaUnitInput;
+use earthmesh_mesh::{
+    CartesianPoint, CellConnectivityOnCell, EdgeDistanceAngleOutput, GetAreaUnitOutput,
+    GetEdgeProductionOutput, LonLatDegrees,
+};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io;
@@ -32,7 +41,7 @@ use std::time::Instant;
 
 use super::placeholder_rows::{
     normalize_mpas_placeholder_inputs_cow, normalized_mpas_output_trim_counts,
-    trim_mpas_inserted_placeholder_rows,
+    trim_compact_mpas_inserted_placeholder_rows, trim_mpas_inserted_placeholder_rows,
 };
 
 /// Build the in-memory payload produced by `MOD_mask_postproc.F90:MPAS_Mesh_Cal`
@@ -66,24 +75,61 @@ pub fn build_mpas_mesh_from_open_parent_one_based(
     build_mpas_mesh(mesh, cellwidth, nxp, step, true)
 }
 
-fn build_mpas_mesh(
+pub(crate) fn build_compact_mpas_mesh_from_unstructured_one_based(
     mesh: &UnstructuredMesh,
     cellwidth: &[f64],
     nxp: usize,
     step: usize,
+) -> io::Result<CompactMpasMesh> {
+    build_compact_mpas_mesh(mesh, cellwidth, nxp, step, false)
+}
+
+pub(crate) fn build_compact_mpas_mesh_from_open_parent_one_based(
+    mesh: &UnstructuredMesh,
+    cellwidth: &[f64],
+    nxp: usize,
+    step: usize,
+) -> io::Result<CompactMpasMesh> {
+    build_compact_mpas_mesh(mesh, cellwidth, nxp, step, true)
+}
+
+struct PreparedMpasBuild<'a> {
+    cellwidth_cow: Cow<'a, [f64]>,
+    trim_cell_rows: usize,
+    trim_vertex_rows: usize,
+    cells_on_triangle: Vec<[usize; 3]>,
+    n_edges_on_cell: Vec<usize>,
+    triangle_lonlat: Vec<LonLatDegrees>,
+    cell_lonlat: Vec<LonLatDegrees>,
+    edge_output: GetEdgeProductionOutput,
+    vertices: Vec<CartesianPoint>,
+    cells: Vec<CartesianPoint>,
+    edge_points: Vec<CartesianPoint>,
+    ordered_vertices_on_cell: Vec<Vec<usize>>,
+    cell_connectivity: CellConnectivityOnCell,
+    area: GetAreaUnitOutput,
+    edge_metrics: EdgeDistanceAngleOutput,
+}
+
+fn log_cmrc_phase(timing_enabled: bool, phase: &str, started: &mut Instant) {
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_delivery: cmrc_timing phase={phase} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        *started = Instant::now();
+    }
+}
+
+fn prepare_mpas_build<'a>(
+    mesh: &'a UnstructuredMesh,
+    cellwidth: &'a [f64],
+    nxp: usize,
+    step: usize,
     open: bool,
-) -> io::Result<MpasMesh> {
-    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
-    let log_phase = |phase: &str, started: &mut Instant| {
-        if timing_enabled {
-            eprintln!(
-                "earthmesh_delivery: cmrc_timing phase={phase} elapsed_ms={}",
-                started.elapsed().as_millis()
-            );
-            *started = Instant::now();
-        }
-    };
-    let mut phase_started = Instant::now();
+    timing_enabled: bool,
+    phase_started: &mut Instant,
+) -> io::Result<PreparedMpasBuild<'a>> {
     let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_cow(mesh, cellwidth)?;
     let (trim_cell_rows, trim_vertex_rows) = normalized_mpas_output_trim_counts(&mesh_cow);
     if matches!(mesh_cow, Cow::Owned(_)) {
@@ -121,7 +167,7 @@ fn build_mpas_mesh(
     let triangle_lonlat = lonlat_degrees_from_points(&mesh_cow.m_points);
     let cell_lonlat = lonlat_degrees_from_points(&mesh_cow.w_points);
     drop(mesh_cow);
-    log_phase("mpas_build_prepare", &mut phase_started);
+    log_cmrc_phase(timing_enabled, "mpas_build_prepare", phase_started);
 
     let triangle_neighbors = triangle_neighbors_from_cell_membership_one_based(
         &cells_on_triangle,
@@ -147,12 +193,12 @@ fn build_mpas_mesh(
         )
     })?;
     drop(triangle_neighbors);
-    log_phase("mpas_build_get_edge", &mut phase_started);
+    log_cmrc_phase(timing_enabled, "mpas_build_get_edge", phase_started);
 
     let vertices = lonlat_points_to_unit_xyz(&triangle_lonlat);
     let cells = lonlat_points_to_unit_xyz(&cell_lonlat);
     let edge_points = lonlat_points_to_unit_xyz(&edge_output.edge_points);
-    log_phase("mpas_build_unit_xyz", &mut phase_started);
+    log_cmrc_phase(timing_enabled, "mpas_build_unit_xyz", phase_started);
 
     let ordered_vertices_on_cell =
         order_vertices_on_cell_one_based(&cells, &vertices, &vertices_on_cell, &n_edges_on_cell)
@@ -201,7 +247,7 @@ fn build_mpas_mesh(
         )
     })?;
     drop(vertices_on_cell);
-    log_phase("mpas_build_connectivity", &mut phase_started);
+    log_cmrc_phase(timing_enabled, "mpas_build_connectivity", phase_started);
 
     let area_input = GetAreaUnitInput {
         vertices: &vertices,
@@ -226,7 +272,7 @@ fn build_mpas_mesh(
             "failed to compute MPAS area payload from unstructured mesh",
         )
     })?;
-    log_phase("mpas_build_area", &mut phase_started);
+    log_cmrc_phase(timing_enabled, "mpas_build_area", phase_started);
 
     let lon_edge_degrees = edge_output
         .edge_points
@@ -261,66 +307,45 @@ fn build_mpas_mesh(
     drop(lon_edge_degrees);
     drop(lat_edge_degrees);
     drop(lat_vertex_degrees);
-    log_phase("mpas_build_edge_angle", &mut phase_started);
+    log_cmrc_phase(timing_enabled, "mpas_build_edge_angle", phase_started);
 
-    // An open site has no cell to weigh: its edges are left without weights,
-    // as an edge with no second cell is.
-    let weighed_cells_on_edge: Cow<'_, [[usize; 2]]> = if open {
+    Ok(PreparedMpasBuild {
+        cellwidth_cow,
+        trim_cell_rows,
+        trim_vertex_rows,
+        cells_on_triangle,
+        n_edges_on_cell,
+        triangle_lonlat,
+        cell_lonlat,
+        edge_output,
+        vertices,
+        cells,
+        edge_points,
+        ordered_vertices_on_cell,
+        cell_connectivity,
+        area,
+        edge_metrics,
+    })
+}
+
+fn weighed_cells_on_edge_cow<'a>(
+    cells_on_edge: &'a [[usize; 2]],
+    n_edges_on_cell: &[usize],
+    open: bool,
+) -> Cow<'a, [[usize; 2]]> {
+    if open {
         Cow::Owned(
-            edge_output
-                .cells_on_edge
+            cells_on_edge
                 .par_iter()
                 .map(|cells| cells.map(|cell| if n_edges_on_cell[cell] == 0 { 0 } else { cell }))
                 .collect::<Vec<_>>(),
         )
     } else {
-        Cow::Borrowed(&edge_output.cells_on_edge)
-    };
-    let weights = set_weights_on_edge_one_based(
-        &area.area_cell,
-        &edge_metrics.angle_edge,
-        &edge_metrics.dc_edge,
-        &edge_metrics.dv_edge,
-        &area.kite_areas_on_vertex,
-        &cell_connectivity.edges_on_cell,
-        &cells_on_triangle,
-        weighed_cells_on_edge.as_ref(),
-        &ordered_vertices_on_cell,
-        &edge_output.vertices_on_edge,
-        &n_edges_on_cell,
-    )
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "failed to compute MPAS weightsOnEdge payload",
-        )
-    })?;
-    drop(weighed_cells_on_edge);
-    drop(cells_on_triangle);
-    log_phase("mpas_build_weights", &mut phase_started);
+        Cow::Borrowed(cells_on_edge)
+    }
+}
 
-    let (x_vertex, y_vertex, z_vertex) = split_cartesian_components(&vertices);
-    drop(vertices);
-    let (x_cell, y_cell, z_cell) = split_cartesian_components(&cells);
-    drop(cells);
-    let (x_edge, y_edge, z_edge) = split_cartesian_components(&edge_points);
-    drop(edge_points);
-    let (lat_cell, lon_cell) = mpas_lat_lon_radians(&cell_lonlat);
-    drop(cell_lonlat);
-    let (lat_vertex, lon_vertex) = mpas_lat_lon_radians(&triangle_lonlat);
-    drop(triangle_lonlat);
-    let (lat_edge, lon_edge) = mpas_lat_lon_radians(&edge_output.edge_points);
-    drop(edge_output.edge_points);
-
-    let min_cellwidth = cellwidth_cow
-        .par_iter()
-        .copied()
-        .reduce(|| f64::INFINITY, f64::min);
-    let mesh_density = cellwidth_cow
-        .par_iter()
-        .map(|width| (min_cellwidth / width).powi(4))
-        .collect::<Vec<_>>();
-    drop(cellwidth_cow);
+fn nominal_min_dc_radians(nxp: usize, step: usize) -> f64 {
     let nominal_min_dc_km = match u32::try_from(step - 1)
         .ok()
         .and_then(|shift| 1_usize.checked_shl(shift))
@@ -336,38 +361,115 @@ fn build_mpas_mesh(
         }
         None => 0.0,
     };
-    let nominal_min_dc = nominal_min_dc_km / earthmesh_core::EARTH_RADIUS_METERS * 1000.0;
+    nominal_min_dc_km / earthmesh_core::EARTH_RADIUS_METERS * 1000.0
+}
 
-    let n_edges_on_cell_i32 = usize_values_to_i32("n_edges_on_cell", &n_edges_on_cell)?;
+fn compute_mesh_density(cellwidth: &[f64]) -> Vec<f64> {
+    let min_cellwidth = cellwidth
+        .par_iter()
+        .copied()
+        .reduce(|| f64::INFINITY, f64::min);
+    cellwidth
+        .par_iter()
+        .map(|width| (min_cellwidth / width).powi(4))
+        .collect()
+}
+
+fn build_mpas_mesh(
+    mesh: &UnstructuredMesh,
+    cellwidth: &[f64],
+    nxp: usize,
+    step: usize,
+    open: bool,
+) -> io::Result<MpasMesh> {
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let mut phase_started = Instant::now();
+    let mut prep = prepare_mpas_build(
+        mesh,
+        cellwidth,
+        nxp,
+        step,
+        open,
+        timing_enabled,
+        &mut phase_started,
+    )?;
+
+    let weighed_cells_on_edge =
+        weighed_cells_on_edge_cow(&prep.edge_output.cells_on_edge, &prep.n_edges_on_cell, open);
+    let weights = set_weights_on_edge_one_based(
+        &prep.area.area_cell,
+        &prep.edge_metrics.angle_edge,
+        &prep.edge_metrics.dc_edge,
+        &prep.edge_metrics.dv_edge,
+        &prep.area.kite_areas_on_vertex,
+        &prep.cell_connectivity.edges_on_cell,
+        &prep.cells_on_triangle,
+        weighed_cells_on_edge.as_ref(),
+        &prep.ordered_vertices_on_cell,
+        &prep.edge_output.vertices_on_edge,
+        &prep.n_edges_on_cell,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to compute MPAS weightsOnEdge payload",
+        )
+    })?;
+    drop(weighed_cells_on_edge);
+    prep.cells_on_triangle = Vec::new();
+    log_cmrc_phase(timing_enabled, "mpas_build_weights", &mut phase_started);
+
+    let (x_vertex, y_vertex, z_vertex) = split_cartesian_components(&prep.vertices);
+    prep.vertices = Vec::new();
+    let (x_cell, y_cell, z_cell) = split_cartesian_components(&prep.cells);
+    prep.cells = Vec::new();
+    let (x_edge, y_edge, z_edge) = split_cartesian_components(&prep.edge_points);
+    prep.edge_points = Vec::new();
+    let (lat_cell, lon_cell) = mpas_lat_lon_radians(&prep.cell_lonlat);
+    prep.cell_lonlat = Vec::new();
+    let (lat_vertex, lon_vertex) = mpas_lat_lon_radians(&prep.triangle_lonlat);
+    prep.triangle_lonlat = Vec::new();
+    let (lat_edge, lon_edge) = mpas_lat_lon_radians(&prep.edge_output.edge_points);
+    prep.edge_output.edge_points = Vec::new();
+
+    let mesh_density = compute_mesh_density(&prep.cellwidth_cow);
+    drop(prep.cellwidth_cow);
+    let nominal_min_dc = nominal_min_dc_radians(nxp, step);
+
+    let n_edges_on_cell_i32 = usize_values_to_i32("n_edges_on_cell", &prep.n_edges_on_cell)?;
     let cells_on_cell =
-        zero_based_padded_rows("cells_on_cell", &cell_connectivity.cells_on_cell, 10)?;
-    drop(cell_connectivity.cells_on_cell);
+        zero_based_padded_rows("cells_on_cell", &prep.cell_connectivity.cells_on_cell, 10)?;
+    prep.cell_connectivity.cells_on_cell = Vec::new();
     let vertices_on_cell =
-        zero_based_padded_rows("vertices_on_cell", &ordered_vertices_on_cell, 10)?;
-    drop(ordered_vertices_on_cell);
+        zero_based_padded_rows("vertices_on_cell", &prep.ordered_vertices_on_cell, 10)?;
+    prep.ordered_vertices_on_cell = Vec::new();
     let edges_on_cell =
-        zero_based_padded_rows("edges_on_cell", &cell_connectivity.edges_on_cell, 10)?;
-    drop(cell_connectivity.edges_on_cell);
-    let cells_on_vertex = zero_based_triplet_rows("cells_on_vertex", &edge_output.cells_on_vertex)?;
-    drop(edge_output.cells_on_vertex);
-    let edges_on_vertex = zero_based_triplet_rows("edges_on_vertex", &edge_output.edges_on_vertex)?;
-    drop(edge_output.edges_on_vertex);
-    let cells_on_edge = zero_based_pair_rows("cells_on_edge", &edge_output.cells_on_edge)?;
-    drop(edge_output.cells_on_edge);
-    let vertices_on_edge = zero_based_pair_rows("vertices_on_edge", &edge_output.vertices_on_edge)?;
-    drop(edge_output.vertices_on_edge);
+        zero_based_padded_rows("edges_on_cell", &prep.cell_connectivity.edges_on_cell, 10)?;
+    prep.cell_connectivity.edges_on_cell = Vec::new();
+    let cells_on_vertex =
+        zero_based_triplet_rows("cells_on_vertex", &prep.edge_output.cells_on_vertex)?;
+    prep.edge_output.cells_on_vertex = Vec::new();
+    let edges_on_vertex =
+        zero_based_triplet_rows("edges_on_vertex", &prep.edge_output.edges_on_vertex)?;
+    prep.edge_output.edges_on_vertex = Vec::new();
+    let cells_on_edge = zero_based_pair_rows("cells_on_edge", &prep.edge_output.cells_on_edge)?;
+    prep.edge_output.cells_on_edge = Vec::new();
+    let vertices_on_edge =
+        zero_based_pair_rows("vertices_on_edge", &prep.edge_output.vertices_on_edge)?;
+    prep.edge_output.vertices_on_edge = Vec::new();
     let n_edges_on_edge = usize_values_to_i32("n_edges_on_edge", &weights.n_edges_on_edge)?;
     drop(weights.n_edges_on_edge);
     let edges_on_edge = zero_based_padded_rows("edges_on_edge", &weights.edges_on_edge, 20)?;
     drop(weights.edges_on_edge);
     let weights_on_edge = pad_f64_rows_in_place(weights.weights_on_edge, 20);
-    let kite_areas_on_vertex = area
+    let kite_areas_on_vertex = prep
+        .area
         .kite_areas_on_vertex
         .into_par_iter()
         .map(|row| row.to_vec())
         .collect();
 
-    let mut mpas = MpasMesh {
+    let mut mpas = crate::MpasMesh {
         lat_cell,
         lon_cell,
         x_cell,
@@ -393,21 +495,153 @@ fn build_mpas_mesh(
         vertices_on_edge,
         n_edges_on_edge,
         edges_on_edge,
-        area_cell: area.area_cell,
-        area_triangle: area.area_triangle,
+        area_cell: prep.area.area_cell,
+        area_triangle: prep.area.area_triangle,
         kite_areas_on_vertex,
-        dv_edge: edge_metrics.dv_edge,
-        dc_edge: edge_metrics.dc_edge,
-        angle_edge: edge_metrics.angle_edge,
+        dv_edge: prep.edge_metrics.dv_edge,
+        dc_edge: prep.edge_metrics.dc_edge,
+        angle_edge: prep.edge_metrics.angle_edge,
         weights_on_edge,
         mesh_density,
         nominal_min_dc,
         error_segment: weights.error_segment,
     };
-    trim_mpas_inserted_placeholder_rows(&mut mpas, trim_cell_rows, trim_vertex_rows);
+    trim_mpas_inserted_placeholder_rows(&mut mpas, prep.trim_cell_rows, prep.trim_vertex_rows);
     if !open {
         validate_mpas_mesh(&mpas)?;
     }
-    log_phase("mpas_build_pack", &mut phase_started);
+    log_cmrc_phase(timing_enabled, "mpas_build_pack", &mut phase_started);
+    Ok(mpas)
+}
+
+fn build_compact_mpas_mesh(
+    mesh: &UnstructuredMesh,
+    cellwidth: &[f64],
+    nxp: usize,
+    step: usize,
+    open: bool,
+) -> io::Result<CompactMpasMesh> {
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let mut phase_started = Instant::now();
+    let mut prep = prepare_mpas_build(
+        mesh,
+        cellwidth,
+        nxp,
+        step,
+        open,
+        timing_enabled,
+        &mut phase_started,
+    )?;
+
+    let weighed_cells_on_edge =
+        weighed_cells_on_edge_cow(&prep.edge_output.cells_on_edge, &prep.n_edges_on_cell, open);
+    let weights = set_weights_on_edge_fixed_one_based(
+        &prep.area.area_cell,
+        &prep.edge_metrics.angle_edge,
+        &prep.edge_metrics.dc_edge,
+        &prep.edge_metrics.dv_edge,
+        &prep.area.kite_areas_on_vertex,
+        &prep.cell_connectivity.edges_on_cell,
+        &prep.cells_on_triangle,
+        weighed_cells_on_edge.as_ref(),
+        &prep.ordered_vertices_on_cell,
+        &prep.edge_output.vertices_on_edge,
+        &prep.n_edges_on_cell,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to compute MPAS weightsOnEdge payload",
+        )
+    })?;
+    drop(weighed_cells_on_edge);
+    prep.cells_on_triangle = Vec::new();
+    log_cmrc_phase(timing_enabled, "mpas_build_weights", &mut phase_started);
+
+    let (x_vertex, y_vertex, z_vertex) = split_cartesian_components(&prep.vertices);
+    prep.vertices = Vec::new();
+    let (x_cell, y_cell, z_cell) = split_cartesian_components(&prep.cells);
+    prep.cells = Vec::new();
+    let (x_edge, y_edge, z_edge) = split_cartesian_components(&prep.edge_points);
+    prep.edge_points = Vec::new();
+    let (lat_cell, lon_cell) = mpas_lat_lon_radians(&prep.cell_lonlat);
+    prep.cell_lonlat = Vec::new();
+    let (lat_vertex, lon_vertex) = mpas_lat_lon_radians(&prep.triangle_lonlat);
+    prep.triangle_lonlat = Vec::new();
+    let (lat_edge, lon_edge) = mpas_lat_lon_radians(&prep.edge_output.edge_points);
+    prep.edge_output.edge_points = Vec::new();
+
+    let mesh_density = compute_mesh_density(&prep.cellwidth_cow);
+    drop(prep.cellwidth_cow);
+    let nominal_min_dc = nominal_min_dc_radians(nxp, step);
+
+    let n_edges_on_cell_i32 = usize_values_to_i32("n_edges_on_cell", &prep.n_edges_on_cell)?;
+    let cells_on_cell =
+        zero_based_fixed_rows::<10>("cells_on_cell", &prep.cell_connectivity.cells_on_cell)?;
+    prep.cell_connectivity.cells_on_cell = Vec::new();
+    let vertices_on_cell =
+        zero_based_fixed_rows::<10>("vertices_on_cell", &prep.ordered_vertices_on_cell)?;
+    prep.ordered_vertices_on_cell = Vec::new();
+    let edges_on_cell =
+        zero_based_fixed_rows::<10>("edges_on_cell", &prep.cell_connectivity.edges_on_cell)?;
+    prep.cell_connectivity.edges_on_cell = Vec::new();
+    let cells_on_vertex =
+        zero_based_fixed_triplets("cells_on_vertex", &prep.edge_output.cells_on_vertex)?;
+    prep.edge_output.cells_on_vertex = Vec::new();
+    let edges_on_vertex =
+        zero_based_fixed_triplets("edges_on_vertex", &prep.edge_output.edges_on_vertex)?;
+    prep.edge_output.edges_on_vertex = Vec::new();
+    let cells_on_edge = zero_based_pair_rows("cells_on_edge", &prep.edge_output.cells_on_edge)?;
+    prep.edge_output.cells_on_edge = Vec::new();
+    let vertices_on_edge =
+        zero_based_pair_rows("vertices_on_edge", &prep.edge_output.vertices_on_edge)?;
+    prep.edge_output.vertices_on_edge = Vec::new();
+
+    let mut mpas = CompactMpasMesh {
+        lat_cell,
+        lon_cell,
+        x_cell,
+        y_cell,
+        z_cell,
+        lat_vertex,
+        lon_vertex,
+        x_vertex,
+        y_vertex,
+        z_vertex,
+        lat_edge,
+        lon_edge,
+        x_edge,
+        y_edge,
+        z_edge,
+        n_edges_on_cell: n_edges_on_cell_i32,
+        cells_on_cell,
+        vertices_on_cell,
+        edges_on_cell,
+        cells_on_vertex,
+        edges_on_vertex,
+        cells_on_edge,
+        vertices_on_edge,
+        n_edges_on_edge: weights.n_edges_on_edge,
+        edges_on_edge: weights.edges_on_edge,
+        area_cell: prep.area.area_cell,
+        area_triangle: prep.area.area_triangle,
+        kite_areas_on_vertex: prep.area.kite_areas_on_vertex,
+        dv_edge: prep.edge_metrics.dv_edge,
+        dc_edge: prep.edge_metrics.dc_edge,
+        angle_edge: prep.edge_metrics.angle_edge,
+        weights_on_edge: weights.weights_on_edge,
+        mesh_density,
+        nominal_min_dc,
+        error_segment: weights.error_segment,
+    };
+    trim_compact_mpas_inserted_placeholder_rows(
+        &mut mpas,
+        prep.trim_cell_rows,
+        prep.trim_vertex_rows,
+    );
+    if !open {
+        validate_compact_mpas_mesh(&mpas)?;
+    }
+    log_cmrc_phase(timing_enabled, "mpas_build_pack", &mut phase_started);
     Ok(mpas)
 }

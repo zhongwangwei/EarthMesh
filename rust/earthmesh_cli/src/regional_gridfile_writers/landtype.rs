@@ -9,6 +9,7 @@ use crate::AreaJudgeLandtypeClass;
 use earthmesh_mesh::retain_edge_connected_components_with_hard_demand_one_based;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use super::levels::{final_method_c_metadata_for_mask_postproc, refine_levels_from_gridfile};
 
@@ -77,16 +78,30 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
             ));
         }
     };
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let log_phase = |phase: &str, started: &mut Instant| {
+        if timing_enabled {
+            eprintln!(
+                "earthmesh_cli: cmrc_timing phase={phase} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            *started = Instant::now();
+        }
+    };
+    let mut phase_started = Instant::now();
     let input_gridfile = input_gridfile.as_ref();
     let mesh = read_unstructured_mesh_netcdf(input_gridfile)?;
+    log_phase("landtype_read", &mut phase_started);
     let raw_layout = mask_postproc_layout_from_unstructured_mesh(&mesh, mode_grid)?;
     let raw_points = raw_layout.ustr_points;
     let layout = ensure_leading_mask_postproc_placeholder(raw_layout);
+    log_phase("landtype_layout", &mut phase_started);
     let landtype_values = sample_landtype_values_for_points_one_based(
         landtype_file,
         gridnum_perdegree,
         &layout.center_points[2..],
     )?;
+    log_phase("landtype_sample", &mut phase_started);
 
     let mut is_in_domain = vec![-1i32; layout.ustr_points];
     let mut kept = 0usize;
@@ -159,8 +174,10 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
         }
         kept = retention.retained_cell_count;
     }
+    log_phase("landtype_components", &mut phase_started);
     let mut report =
         finalize_mask_postproc_layout_with_reindex_report(&layout, &is_in_domain, mode_grid)?;
+    log_phase("landtype_finalize", &mut phase_started);
     let mut source_metadata = refine_levels_from_gridfile(input_gridfile)?;
     if let Some(levels) = m_refine_level {
         source_metadata.m = levels.to_vec();
@@ -194,6 +211,7 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
         &report.mesh,
         final_metadata.slices(),
     )?;
+    log_phase("landtype_write", &mut phase_started);
     if !keep_land && mode_grid.trim() == "tri" {
         // Carving a closed sphere leaves only coastline: no boundary is open,
         // and FVCOM treats every unlisted boundary as a wall. Say so in the

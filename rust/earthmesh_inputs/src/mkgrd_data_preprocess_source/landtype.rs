@@ -13,6 +13,7 @@ use crate::LandtypeDataPreprocessReport;
 use crate::LonLatPoint;
 use crate::V3DataSourceKind;
 use earthmesh_mesh::AreaJudgeSourceBounds;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -395,17 +396,21 @@ fn sample_landtype_values_with_whole_read_limit(
         ));
     }
 
-    for (index, point) in points.iter().enumerate() {
-        if !point.lon.is_finite() || !point.lat.is_finite() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "landtype query coordinate at index {index} must be finite, got ({}, {})",
-                    point.lon, point.lat
-                ),
-            ));
-        }
-    }
+    points
+        .par_iter()
+        .enumerate()
+        .try_for_each(|(index, point)| {
+            if !point.lon.is_finite() || !point.lat.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "landtype query coordinate at index {index} must be finite, got ({}, {})",
+                        point.lon, point.lat
+                    ),
+                ));
+            }
+            Ok(())
+        })?;
 
     let (variable, lon_lat_order, latitude_order, longitudes) =
         landtype_variable_axes(&file, nlons_source, nlats_source)?;
@@ -447,17 +452,18 @@ fn sample_landtype_values_with_whole_read_limit(
         None
     };
     if let Some(all_values) = whole_variable {
-        let mut sampled = Vec::with_capacity(points.len());
-        for point in points {
-            let (lon_index, lat_index) = file_indices_for(point);
-            let offset = if lon_lat_order {
-                lon_index * nlats_source + lat_index
-            } else {
-                lat_index * nlons_source + lon_index
-            };
-            sampled.push(i32::from(all_values[offset]));
-        }
-        return Ok(sampled);
+        return Ok(points
+            .par_iter()
+            .map(|point| {
+                let (lon_index, lat_index) = file_indices_for(point);
+                let offset = if lon_lat_order {
+                    lon_index * nlats_source + lat_index
+                } else {
+                    lat_index * nlons_source + lon_index
+                };
+                i32::from(all_values[offset])
+            })
+            .collect());
     }
 
     // Tiles follow the variable's own compression chunks when it has them. A

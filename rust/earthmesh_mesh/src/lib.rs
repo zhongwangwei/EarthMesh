@@ -64,7 +64,10 @@ pub use edge_distance_angle::{
 mod edge_id_sort;
 pub use edge_id_sort::{edge_id_sort_one_based, EdgeIdSortOutput};
 mod edge_weights;
-pub use edge_weights::{set_weights_on_edge_one_based, WeightsOnEdgeOutput};
+pub use edge_weights::{
+    set_weights_on_edge_fixed_one_based, set_weights_on_edge_one_based, FixedWeightsOnEdgeOutput,
+    WeightsOnEdgeOutput,
+};
 mod mesh_vertex_ordering;
 pub use mesh_vertex_ordering::{
     next_ccw_edge_candidate_slot, normalize_lon_m180_180, order_vertices_on_edge_one_based,

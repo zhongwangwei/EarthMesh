@@ -45,6 +45,38 @@ pub fn write_mpas_graph_info(
     cells_on_edge: &[[i32; 2]],
     n_edges_on_cell: &[i32],
 ) -> io::Result<MpasGraphInfoWriteReport> {
+    write_mpas_graph_info_impl(
+        output.as_ref(),
+        max_edges,
+        cells_on_cell,
+        cells_on_edge,
+        n_edges_on_cell,
+    )
+}
+
+pub(crate) fn write_compact_mpas_graph_info(
+    output: impl AsRef<Path>,
+    max_edges: usize,
+    cells_on_cell: &[[i32; 10]],
+    cells_on_edge: &[[i32; 2]],
+    n_edges_on_cell: &[i32],
+) -> io::Result<MpasGraphInfoWriteReport> {
+    write_mpas_graph_info_impl(
+        output.as_ref(),
+        max_edges,
+        cells_on_cell,
+        cells_on_edge,
+        n_edges_on_cell,
+    )
+}
+
+fn write_mpas_graph_info_impl<R: AsRef<[i32]> + Sync>(
+    output: &Path,
+    max_edges: usize,
+    cells_on_cell: &[R],
+    cells_on_edge: &[[i32; 2]],
+    n_edges_on_cell: &[i32],
+) -> io::Result<MpasGraphInfoWriteReport> {
     if max_edges == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -70,13 +102,13 @@ pub fn write_mpas_graph_info(
     if let Some((idx, row)) = cells_on_cell
         .par_iter()
         .enumerate()
-        .find_first(|(_, row)| row.len() < max_edges)
+        .find_first(|(_, row)| row.as_ref().len() < max_edges)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "cells_on_cell row {idx} width {} must be at least max_edges {max_edges}",
-                row.len()
+                row.as_ref().len()
             ),
         ));
     }
@@ -111,7 +143,6 @@ pub fn write_mpas_graph_info(
         .par_iter()
         .filter(|edge| edge[0] != 0 && edge[1] != 0)
         .count();
-    let output = output.as_ref();
     crate::ensure_parent_dir(output)?;
     let mut file = io::BufWriter::with_capacity(8 * 1024 * 1024, fs::File::create(output)?);
     writeln!(file, "{:10}{:10}", cells_on_cell.len() - 1, interior_edges)?;
@@ -130,7 +161,7 @@ pub fn write_mpas_graph_info(
                 let mut boundary_cells = 0usize;
                 for (row, &expected_edges) in chunk_rows.iter().zip(chunk_counts) {
                     let mut written_neighbors = 0usize;
-                    for &neighbor in row.iter().take(expected_edges) {
+                    for &neighbor in row.as_ref().iter().take(expected_edges) {
                         if neighbor > 0 {
                             push_width10_i32(&mut buf, neighbor);
                             written_neighbors += 1;

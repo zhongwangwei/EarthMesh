@@ -163,6 +163,7 @@ pub use mpas_full_writer::{
     write_mpas_mesh_netcdf, write_mpas_ocean_mesh_netcdf, MPAS_OCEAN_SPHERE_RADIUS_METERS,
 };
 pub use mpas_graph_info_writer::{write_mpas_graph_info, MpasGraphInfoWriteReport};
+pub(crate) use mpas_mesh_types::CompactMpasMesh;
 pub use mpas_mesh_types::{
     MeshTopologyReport, MpasFullMeshPipelineReport, MpasMesh, MpasMeshWriteReport,
     RegionalMpasConnectivity,
@@ -175,6 +176,13 @@ pub use mpas_topology::{
     mpas_lat_lon_radians, pad_f64_rows, pad_f64_rows_in_place, validate_mpas_mesh,
     validate_mpas_simple_mesh, zero_based_padded_rows, zero_based_pair_rows,
     zero_based_triplet_rows,
+};
+pub(crate) use mpas_topology::{
+    validate_compact_mpas_mesh, zero_based_fixed_rows, zero_based_fixed_triplets,
+};
+pub(crate) use mpas_unstructured_mesh_builders::{
+    build_compact_mpas_mesh_from_open_parent_one_based,
+    build_compact_mpas_mesh_from_unstructured_one_based,
 };
 pub use mpas_unstructured_mesh_builders::{
     build_mpas_mesh_from_open_parent_one_based, build_mpas_mesh_from_unstructured_one_based,

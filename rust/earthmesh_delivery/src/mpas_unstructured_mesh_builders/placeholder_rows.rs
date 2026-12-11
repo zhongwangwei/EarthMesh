@@ -1,4 +1,5 @@
 use crate::validate_unstructured_mesh;
+use crate::CompactMpasMesh;
 use crate::LonLatPoint;
 use crate::MpasMesh;
 use crate::UnstructuredMesh;
@@ -170,6 +171,54 @@ pub(super) fn normalize_mpas_placeholder_inputs_cow<'a>(
 
 pub(super) fn trim_mpas_inserted_placeholder_rows(
     mesh: &mut MpasMesh,
+    extra_cell_rows: usize,
+    extra_vertex_rows: usize,
+) {
+    if extra_cell_rows > 0 {
+        drain_prefix(&mut mesh.lat_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.lon_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.x_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.y_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.z_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.n_edges_on_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.cells_on_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.vertices_on_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.edges_on_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.area_cell, extra_cell_rows);
+        drain_prefix(&mut mesh.mesh_density, extra_cell_rows);
+    }
+    if extra_vertex_rows > 0 {
+        drain_prefix(&mut mesh.lat_vertex, extra_vertex_rows);
+        drain_prefix(&mut mesh.lon_vertex, extra_vertex_rows);
+        drain_prefix(&mut mesh.x_vertex, extra_vertex_rows);
+        drain_prefix(&mut mesh.y_vertex, extra_vertex_rows);
+        drain_prefix(&mut mesh.z_vertex, extra_vertex_rows);
+        drain_prefix(&mut mesh.cells_on_vertex, extra_vertex_rows);
+        drain_prefix(&mut mesh.edges_on_vertex, extra_vertex_rows);
+        drain_prefix(&mut mesh.area_triangle, extra_vertex_rows);
+        drain_prefix(&mut mesh.kite_areas_on_vertex, extra_vertex_rows);
+    }
+    let extra_edge_rows = extra_cell_rows.max(extra_vertex_rows);
+    if extra_edge_rows > 0 {
+        drain_prefix(&mut mesh.lat_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.lon_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.x_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.y_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.z_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.cells_on_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.vertices_on_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.n_edges_on_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.edges_on_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.dv_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.dc_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.angle_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.weights_on_edge, extra_edge_rows);
+        drain_prefix(&mut mesh.error_segment, extra_edge_rows);
+    }
+}
+
+pub(super) fn trim_compact_mpas_inserted_placeholder_rows(
+    mesh: &mut CompactMpasMesh,
     extra_cell_rows: usize,
     extra_vertex_rows: usize,
 ) {
