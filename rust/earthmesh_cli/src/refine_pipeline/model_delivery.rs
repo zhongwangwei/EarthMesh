@@ -103,10 +103,35 @@ fn write_mpas_models(
             .topology_issues
             .iter()
             .any(|issue| issue.severity == earthmesh_quality::topology::Severity::Fail);
+    let selected_topology_verified = quality.geometry.cell_count > 0
+        && quality.topology.boundary_vertex_degree_violation_count == 0
+        && quality.topology.invalid_vertex_index_count == 0
+        && quality.topology.invalid_cell_index_count == 0
+        && quality.topology.duplicate_edge_count == 0
+        && quality.topology.non_manifold_vertex_fan_count == 0
+        && isize::try_from(quality.topology.boundary_loop_count)
+            .ok()
+            .is_some_and(|loops| {
+                2 * quality.topology.connected_component_count as isize - loops
+                    == quality.topology.euler_characteristic
+            })
+        && !quality.topology_issues.iter().any(|issue| {
+            issue.severity == earthmesh_quality::topology::Severity::Fail
+                && !matches!(
+                    issue.issue_type,
+                    earthmesh_quality::topology::TopologyIssueType::DisconnectedMesh
+                        | earthmesh_quality::topology::TopologyIssueType::OrphanCell
+                )
+        });
     let (mesh, graph) = match (parent, admitted_points) {
         (Some(parent), Some(points)) => {
-            crate::mpas_gridfile_writers::write_mpas_from_admitted_gridfile_with_parent(
-                gridfile, parent, &output, format, points,
+            crate::mpas_gridfile_writers::write_mpas_from_admitted_gridfile_with_parent_verified(
+                gridfile,
+                parent,
+                &output,
+                format,
+                points,
+                selected_topology_verified,
             )?
         }
         (Some(parent), None) => {

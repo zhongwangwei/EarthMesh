@@ -211,3 +211,28 @@ pub use unstructured_mesh_support::{
     GridfileMetadataSlices, GridfileRowLayout, MethodCGridfileLineages, UnstructuredMesh,
     UnstructuredMeshWriteReport,
 };
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_status_kib(status: &str, key: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?.trim_start();
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+pub(crate) fn format_cmrc_memory_suffix() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let mut suffix = String::new();
+            if let Some(rss) = parse_proc_status_kib(&status, "VmRSS:") {
+                suffix.push_str(&format!(" rss_mib={:.1}", rss as f64 / 1024.0));
+            }
+            if let Some(hwm) = parse_proc_status_kib(&status, "VmHWM:") {
+                suffix.push_str(&format!(" hwm_mib={:.1}", hwm as f64 / 1024.0));
+            }
+            return suffix;
+        }
+    }
+    String::new()
+}

@@ -40,11 +40,37 @@ pub fn cmrc_timing_enabled() -> bool {
     std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1")
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_status_kib(status: &str, key: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?.trim_start();
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+pub fn format_cmrc_memory_suffix() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let mut suffix = String::new();
+            if let Some(rss) = parse_proc_status_kib(&status, "VmRSS:") {
+                suffix.push_str(&format!(" rss_mib={:.1}", rss as f64 / 1024.0));
+            }
+            if let Some(hwm) = parse_proc_status_kib(&status, "VmHWM:") {
+                suffix.push_str(&format!(" hwm_mib={:.1}", hwm as f64 / 1024.0));
+            }
+            return suffix;
+        }
+    }
+    String::new()
+}
+
 pub fn log_cmrc_phase(enabled: bool, phase: &str, started: &mut Instant) {
     if enabled {
         eprintln!(
-            "earthmesh_cli: cmrc_timing phase={phase} elapsed_ms={}",
-            started.elapsed().as_millis()
+            "earthmesh_cli: cmrc_timing phase={phase} elapsed_ms={}{}",
+            started.elapsed().as_millis(),
+            format_cmrc_memory_suffix()
         );
         *started = Instant::now();
     }
@@ -2900,5 +2926,14 @@ mod tests {
         assert_eq!(on_demand.geometry.primal(), whole.geometry.primal());
         assert_eq!(on_demand.delivered_levels, whole.delivered_levels);
         assert_eq!(on_demand.pentagons, whole.pentagons);
+    }
+
+    #[test]
+    fn parses_linux_proc_status_memory_fields() {
+        let sample =
+            "Name:\tearthmesh_cli\nVmPeak:\t 102400 kB\nVmHWM:\t  65536 kB\nVmRSS:\t  32768 kB\n";
+        assert_eq!(parse_proc_status_kib(sample, "VmRSS:"), Some(32_768));
+        assert_eq!(parse_proc_status_kib(sample, "VmHWM:"), Some(65_536));
+        assert_eq!(parse_proc_status_kib(sample, "Missing:"), None);
     }
 }

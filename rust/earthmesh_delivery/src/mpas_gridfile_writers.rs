@@ -173,6 +173,7 @@ pub fn write_mpas_from_final_gridfile(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -194,6 +195,7 @@ pub fn write_mpas_from_admitted_gridfile(
         Some(points),
         None,
         topology_verified,
+        false,
     )
 }
 
@@ -216,6 +218,7 @@ pub fn write_mpas_from_final_gridfile_with_parent(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -228,6 +231,27 @@ pub fn write_mpas_from_admitted_gridfile_with_parent(
     format: earthmesh_project::ModelFormat,
     selected_points: crate::GridfileMeshPoints,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_mpas_from_admitted_gridfile_with_parent_verified(
+        gridfile,
+        parent_gridfile,
+        output_dir,
+        format,
+        selected_points,
+        false,
+    )
+}
+
+/// Same as [`write_mpas_from_admitted_gridfile_with_parent`], skipping the
+/// duplicate selected-mesh topology audit when final admission already proved
+/// open manifold topology and Euler consistency.
+pub fn write_mpas_from_admitted_gridfile_with_parent_verified(
+    gridfile: impl AsRef<Path>,
+    parent_gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    selected_points: crate::GridfileMeshPoints,
+    selected_topology_verified: bool,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     write_final_mpas(
         gridfile.as_ref(),
         Some(parent_gridfile.as_ref()),
@@ -236,6 +260,7 @@ pub fn write_mpas_from_admitted_gridfile_with_parent(
         None,
         Some(selected_points),
         false,
+        selected_topology_verified,
     )
 }
 
@@ -247,6 +272,7 @@ fn write_final_mpas(
     preloaded_source: Option<crate::GridfileMeshPoints>,
     preloaded_selected: Option<crate::GridfileMeshPoints>,
     source_topology_verified: bool,
+    selected_topology_verified: bool,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     use crate::atomic_output::{publish_artifacts, validate_output_path};
     use earthmesh_project::ModelFormat;
@@ -268,8 +294,9 @@ fn write_final_mpas(
     let log_phase = |phase: &str, started: &mut Instant| {
         if timing_enabled {
             eprintln!(
-                "earthmesh_cli: cmrc_timing phase={phase} elapsed_ms={}",
-                started.elapsed().as_millis()
+                "earthmesh_cli: cmrc_timing phase={phase} elapsed_ms={}{}",
+                started.elapsed().as_millis(),
+                crate::format_cmrc_memory_suffix()
             );
             *started = Instant::now();
         }
@@ -301,14 +328,27 @@ fn write_final_mpas(
                 Some(selected_points) => selected_points,
                 None => crate::read_gridfile_mesh_points(gridfile)?,
             };
-            validate_final_mpas_topology(&selected_points, false)?;
-            let rows = crate::gridfile_lineage::verify_whole_cell_lineage(
+            let selected_first = crate::gridfile_w_row_layout(&selected_points).first_physical_row;
+            if selected_topology_verified {
+                if selected_points.n_w[selected_first..]
+                    .par_iter()
+                    .any(|&n| !(5..=7).contains(&n))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MPAS final cells require 5..=7 corners",
+                    ));
+                }
+            } else {
+                validate_final_mpas_topology(&selected_points, false)?;
+            }
+            let rows = crate::gridfile_lineage::verify_whole_cell_lineage_with_parent(
                 source,
                 gridfile,
                 &selected_points,
+                &points,
             )?;
             let source_first = crate::gridfile_w_row_layout(&points).first_physical_row;
-            let selected_first = crate::gridfile_w_row_layout(&selected_points).first_physical_row;
             if context.base_nxp != selected_context.base_nxp
                 || context.step != selected_context.step
                 || context.source != selected_context.source

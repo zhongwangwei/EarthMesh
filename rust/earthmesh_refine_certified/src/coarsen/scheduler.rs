@@ -887,11 +887,12 @@ fn run_elastic_component_epochs_impl(
         let certification_elapsed = certification_started.elapsed();
         if timing_enabled {
             eprintln!(
-                "earthmesh_cli: cmrc_timing phase=elastic_level source_level={source_level} target_level={target_level} planning_ms={} components_ms={} certification_ms={} total_ms={}",
+                "earthmesh_cli: cmrc_timing phase=elastic_level source_level={source_level} target_level={target_level} planning_ms={} components_ms={} certification_ms={} total_ms={}{}",
                 planning_elapsed.as_millis(),
                 components_elapsed.as_millis(),
                 certification_elapsed.as_millis(),
-                level_started.elapsed().as_millis()
+                level_started.elapsed().as_millis(),
+                crate::construction::format_cmrc_memory_suffix()
             );
         }
         let delivered_histogram = match state.target_levels() {
@@ -1106,8 +1107,9 @@ fn run_elastic_component_epochs_impl(
         };
         if std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1") {
             eprintln!(
-                "earthmesh_cli: cmrc_timing phase=elastic_final_cells elapsed_ms={}",
-                started.elapsed().as_millis()
+                "earthmesh_cli: cmrc_timing phase=elastic_final_cells elapsed_ms={}{}",
+                started.elapsed().as_millis(),
+                crate::construction::format_cmrc_memory_suffix()
             );
         }
         Some(remap)

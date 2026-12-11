@@ -114,8 +114,9 @@ struct PreparedMpasBuild<'a> {
 fn log_cmrc_phase(timing_enabled: bool, phase: &str, started: &mut Instant) {
     if timing_enabled {
         eprintln!(
-            "earthmesh_delivery: cmrc_timing phase={phase} elapsed_ms={}",
-            started.elapsed().as_millis()
+            "earthmesh_delivery: cmrc_timing phase={phase} elapsed_ms={}{}",
+            started.elapsed().as_millis(),
+            crate::format_cmrc_memory_suffix()
         );
         *started = Instant::now();
     }

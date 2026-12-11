@@ -21,12 +21,12 @@ pub fn quality_input_from_gridfile(
     validate_coordinate_pairs(mesh)?;
     let vertices: Vec<Point> = mesh
         .w_lon
-        .iter()
+        .par_iter()
         .zip(&mesh.w_lat)
         .map(|(&lon, &lat)| Point::new(lon, lat))
         .collect();
     let cells = tri_quality_cells_from_gridfile(mesh)?
-        .into_iter()
+        .into_par_iter()
         .map(|(mi, vertices)| QualityCell {
             vertices,
             refine_level: refine_level_at(&mesh.m_refine_level, mi),
@@ -50,12 +50,12 @@ pub fn quality_input_from_gridfile_hex(
     validate_coordinate_pairs(mesh)?;
     let vertices: Vec<Point> = mesh
         .m_lon
-        .iter()
+        .par_iter()
         .zip(&mesh.m_lat)
         .map(|(&lon, &lat)| Point::new(lon, lat))
         .collect();
     let cells = hex_quality_cells_from_gridfile(mesh)?
-        .into_iter()
+        .into_par_iter()
         .map(|(wi, vertices)| QualityCell {
             vertices,
             refine_level: refine_level_at(&mesh.w_refine_level, wi),
@@ -79,12 +79,12 @@ pub fn quality_input_from_gridfile_hex_native(
     validate_coordinate_pairs(mesh)?;
     let vertices: Vec<Point> = mesh
         .m_lon
-        .iter()
+        .par_iter()
         .zip(&mesh.m_lat)
         .map(|(&lon, &lat)| Point::new(lon, lat))
         .collect();
     let cells = hex_native_quality_cells_from_gridfile(mesh)?
-        .into_iter()
+        .into_par_iter()
         .map(|(wi, vertices)| QualityCell {
             vertices,
             refine_level: refine_level_at(&mesh.w_refine_level, wi),
@@ -122,29 +122,35 @@ pub fn tri_quality_cells_from_gridfile(
     }
     let m_layout = gridfile_m_row_layout(mesh);
     let w_layout = gridfile_w_row_layout(mesh);
-    let mut cells = Vec::new();
-    for (mi, tri) in mesh.m_to_w.as_chunks::<3>().0.iter().enumerate() {
-        if !m_layout.is_physical_row(mi) {
-            continue;
-        }
-        let idx = tri
-            .iter()
-            .map(|&id| {
-                w_layout
-                    .physical_row_for_canonical_id(id, wn)
-                    .ok_or_else(|| {
-                        invalid(format!("M cell row {mi} contains invalid W vertex id {id}"))
-                    })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        if idx[0] == idx[1] || idx[1] == idx[2] || idx[0] == idx[2] {
-            return Err(invalid(format!(
-                "M cell row {mi} contains duplicate W vertex ids {tri:?}"
-            )));
-        }
-        cells.push((mi, idx));
-    }
-    Ok(cells)
+    let rows: Vec<Option<(usize, Vec<usize>)>> = mesh
+        .m_to_w
+        .as_chunks::<3>()
+        .0
+        .par_iter()
+        .enumerate()
+        .map(|(mi, tri)| -> io::Result<Option<(usize, Vec<usize>)>> {
+            if !m_layout.is_physical_row(mi) {
+                return Ok(None);
+            }
+            let idx = tri
+                .iter()
+                .map(|&id| {
+                    w_layout
+                        .physical_row_for_canonical_id(id, wn)
+                        .ok_or_else(|| {
+                            invalid(format!("M cell row {mi} contains invalid W vertex id {id}"))
+                        })
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            if idx[0] == idx[1] || idx[1] == idx[2] || idx[0] == idx[2] {
+                return Err(invalid(format!(
+                    "M cell row {mi} contains duplicate W vertex ids {tri:?}"
+                )));
+            }
+            Ok(Some((mi, idx)))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().flatten().collect())
 }
 
 /// Validate native hex quality cell rings in-place without materializing a
@@ -196,11 +202,7 @@ pub fn hex_native_quality_cells_from_gridfile(
             if !w_layout.is_physical_row(wi) {
                 return Ok(None);
             }
-            let Some(corners) = authoritative_w_corners(mesh, wi, mn, m_layout)? else {
-                return Err(invalid(
-                    "native hex quality input requires authoritative W connectivity",
-                ));
-            };
+            let corners = authoritative_w_corners_unchecked(mesh, wi, mn, m_layout)?;
             Ok(Some((wi, corners)))
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -247,39 +249,43 @@ pub fn hex_quality_cells_from_gridfile(
         }
     }
 
-    let mut cells = Vec::new();
-    for wi in 0..wn {
-        if !w_layout.is_physical_row(wi) {
-            continue;
-        }
-        // `itab_w%im` + `n_ngrwm` is the gridfile's authoritative W-cell ring.
-        // Prefer it over reconstructing incidence from M triangles, but retain the
-        // inverse-connectivity path for legacy gridfiles that do not carry it.
-        let corners = authoritative_w_corners(mesh, wi, mn, m_layout)?.unwrap_or_else(|| {
-            let mut corners = incident[wi]
-                .iter()
-                .copied()
-                .filter(|&mi| mi < mn && m_layout.is_physical_row(mi))
-                .collect::<Vec<_>>();
-            corners.sort_unstable();
-            corners.dedup();
-            corners
-        });
-        if corners.len() < 3 {
-            return Err(invalid(format!(
-                "W cell row {wi} has only {} valid M corners",
-                corners.len()
-            )));
-        }
-        let ordered = order_corners_on_sphere(mesh, wi, corners);
-        if ordered.len() < 3 {
-            return Err(invalid(format!(
-                "W cell row {wi} cannot form a valid polygon"
-            )));
-        }
-        cells.push((wi, ordered));
-    }
-    Ok(cells)
+    let rows: Vec<Option<(usize, Vec<usize>)>> = (0..wn)
+        .into_par_iter()
+        .map(|wi| -> io::Result<Option<(usize, Vec<usize>)>> {
+            if !w_layout.is_physical_row(wi) {
+                return Ok(None);
+            }
+            // `itab_w%im` + `n_ngrwm` is the gridfile's authoritative W-cell ring.
+            // Prefer it over reconstructing incidence from M triangles, but retain the
+            // inverse-connectivity path for legacy gridfiles that do not carry it.
+            let corners = if has_w_to_m {
+                authoritative_w_corners_unchecked(mesh, wi, mn, m_layout)?
+            } else {
+                let mut corners = incident[wi]
+                    .iter()
+                    .copied()
+                    .filter(|&mi| mi < mn && m_layout.is_physical_row(mi))
+                    .collect::<Vec<_>>();
+                corners.sort_unstable();
+                corners.dedup();
+                corners
+            };
+            if corners.len() < 3 {
+                return Err(invalid(format!(
+                    "W cell row {wi} has only {} valid M corners",
+                    corners.len()
+                )));
+            }
+            let ordered = order_corners_on_sphere(mesh, wi, corners);
+            if ordered.len() < 3 {
+                return Err(invalid(format!(
+                    "W cell row {wi} cannot form a valid polygon"
+                )));
+            }
+            Ok(Some((wi, ordered)))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().flatten().collect())
 }
 
 fn validate_authoritative_w_row(
@@ -342,17 +348,13 @@ fn validate_authoritative_w_row(
     Ok(())
 }
 
-fn authoritative_w_corners(
+fn authoritative_w_corners_unchecked(
     mesh: &GridfileMeshPoints,
     wi: usize,
     mn: usize,
     m_layout: GridfileRowLayout,
-) -> io::Result<Option<Vec<usize>>> {
+) -> io::Result<Vec<usize>> {
     let width = mesh.w_to_m_width;
-    if width == 0 && mesh.w_to_m.is_empty() && mesh.n_w.is_empty() {
-        return Ok(None);
-    }
-    validate_authoritative_w_connectivity_shape(mesh)?;
     let count = usize::try_from(mesh.n_w[wi]).map_err(|_| {
         invalid(format!(
             "W cell row {wi} has negative corner count {}",
@@ -384,7 +386,7 @@ fn authoritative_w_corners(
         }
         corners.push(corner);
     }
-    Ok(Some(corners))
+    Ok(corners)
 }
 
 fn validate_authoritative_w_connectivity_shape(mesh: &GridfileMeshPoints) -> io::Result<()> {

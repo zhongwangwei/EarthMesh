@@ -30,13 +30,24 @@ pub fn verify_whole_cell_lineage(
     grid: &GridfileMeshPoints,
 ) -> io::Result<Vec<usize>> {
     let original = crate::read_gridfile_mesh_points(source)?;
-    validate_gridfile_hex_native_rings(&original)?;
+    verify_whole_cell_lineage_with_parent(source, output, grid, &original)
+}
+
+/// Same as [`verify_whole_cell_lineage`], reusing an already-loaded `original`
+/// parent `GridfileMeshPoints` to avoid re-reading large global parent files.
+pub fn verify_whole_cell_lineage_with_parent(
+    source: &Path,
+    output: &Path,
+    grid: &GridfileMeshPoints,
+    original: &GridfileMeshPoints,
+) -> io::Result<Vec<usize>> {
+    validate_gridfile_hex_native_rings(original)?;
     validate_gridfile_hex_native_rings(grid)?;
     let m_layout = gridfile_m_row_layout(grid);
     let w_layout = gridfile_w_row_layout(grid);
-    let source_m = gridfile_m_row_layout(&original);
-    let source_w = gridfile_w_row_layout(&original);
-    let mut matched = match_parent_rows(source, output, grid, &original, false)?;
+    let source_m = gridfile_m_row_layout(original);
+    let source_w = gridfile_w_row_layout(original);
+    let mut matched = match_parent_rows(source, output, grid, original, false)?;
     matched[1]
         .par_iter()
         .enumerate()

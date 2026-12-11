@@ -1002,18 +1002,15 @@ pub(super) fn refine_with_certified(
             ));
         }
         (None, output_mesh, open_boundary)
+    } else if final_mesh.primal().active_vertex_slots().count() + 1 > 100_000 {
+        let output_mesh = build_certified_cmrc_gridfile_direct(final_mesh.primal(), pentagons)?;
+        (None, output_mesh, None)
     } else {
         let triangular = final_mesh.primal().to_triangular_mesh(pentagons, None)?;
         let state = spherical_voronoi_state(&triangular)?;
         drop(triangular);
         let output_mesh = build_certified_cmrc_gridfile(final_mesh.primal(), &state)?;
-        let retained_state = if state.grid.nwa > 100_000 {
-            drop(state);
-            None
-        } else {
-            Some(state)
-        };
-        (retained_state, output_mesh, None)
+        (Some(state), output_mesh, None)
     };
     log_cmrc_phase(
         timing_enabled,
@@ -1935,6 +1932,216 @@ fn sort_and_dedup_stack(slice: &mut [usize]) -> usize {
     out
 }
 
+fn same_unit_direction(
+    left: earthmesh_mesh::CartesianPoint,
+    right: earthmesh_mesh::CartesianPoint,
+) -> bool {
+    let left_norm = earthmesh_mesh::magnitude(left);
+    let right_norm = earthmesh_mesh::magnitude(right);
+    left_norm > 0.0
+        && right_norm > 0.0
+        && ((left.x / left_norm - right.x / right_norm).powi(2)
+            + (left.y / left_norm - right.y / right_norm).powi(2)
+            + (left.z / left_norm - right.z / right_norm).powi(2))
+        .sqrt()
+            <= 1.0e-12
+}
+
+/// Build the published closed-sphere `UnstructuredMesh` directly from a
+/// certified primal `MeshState` without materializing intermediate
+/// `TriangularMesh` or `VoronoiGridState` copies, preserving bit-for-bit
+/// arithmetic with `to_triangular_mesh` -> `spherical_voronoi_state` ->
+/// `build_certified_cmrc_gridfile`.
+pub(super) fn build_certified_cmrc_gridfile_direct(
+    primal: &MeshState,
+    pentagons: [usize; 12],
+) -> io::Result<crate::UnstructuredMesh> {
+    let active_sites: Vec<usize> = primal.active_vertex_slots().collect();
+    let mut site_remap = vec![0usize; primal.vertices().len()];
+    for (compact, &site) in active_sites.iter().enumerate() {
+        site_remap[site] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
+    }
+    for site in pentagons {
+        if site_remap.get(site).copied().unwrap_or(0) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pentagon id {site} is not a site of this mesh"),
+            ));
+        }
+    }
+    let earth_radius = active_sites
+        .iter()
+        .find_map(|&site| {
+            let radius = earthmesh_mesh::magnitude(primal.vertices()[site]);
+            (radius.is_finite() && radius > 0.0).then_some(radius)
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Voronoi grid state has no active W point with a positive radius",
+            )
+        })?;
+
+    let active_faces: Vec<usize> = primal.active_triangle_slots().collect();
+    let mut face_remap = vec![0usize; primal.triangles().len()];
+    let mut seed_by_site = vec![None; primal.vertices().len()];
+    for (compact, &face) in active_faces.iter().enumerate() {
+        face_remap[face] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
+        for site in primal.triangles()[face] {
+            seed_by_site[site].get_or_insert(face);
+        }
+    }
+
+    let lon_lat = |point: earthmesh_mesh::CartesianPoint| {
+        let degrees = earthmesh_mesh::xyz_to_lonlat_degrees(point);
+        crate::LonLatPoint {
+            lon: degrees.lon_degrees,
+            lat: degrees.lat_degrees,
+        }
+    };
+    let placeholder = lon_lat(earthmesh_mesh::CartesianPoint::new(0.0, 0.0, 0.0));
+
+    let mut m_points = vec![placeholder; active_faces.len() + 1];
+    let mut m_to_w = vec![earthmesh_core::ItabM::default().iw; active_faces.len() + 1];
+    active_faces
+        .par_iter()
+        .zip(m_points[1..].par_iter_mut())
+        .zip(m_to_w[1..].par_iter_mut())
+        .try_for_each(|((&face, point_out), mw_out)| -> io::Result<()> {
+            let corners = primal.triangles()[face];
+            let mapped = corners.map(|site| site_remap[site]);
+            if mapped.contains(&0)
+                || mapped[0] == mapped[1]
+                || mapped[1] == mapped[2]
+                || mapped[0] == mapped[2]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC primal face {face} has invalid or duplicate corners"),
+                ));
+            }
+            *mw_out = [
+                i32::try_from(mapped[0]).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "CMRC site id exceeds i32")
+                })?,
+                i32::try_from(mapped[1]).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "CMRC site id exceeds i32")
+                })?,
+                i32::try_from(mapped[2]).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "CMRC site id exceeds i32")
+                })?,
+            ];
+            let points = corners.map(|site| primal.vertices()[site]);
+            let barycenter = earthmesh_mesh::normalize_cartesian_to_radius(
+                earthmesh_mesh::CartesianPoint::new(
+                    (points[0].x + points[1].x + points[2].x) / 3.0,
+                    (points[0].y + points[1].y + points[2].y) / 3.0,
+                    (points[0].z + points[1].z + points[2].z) / 3.0,
+                ),
+                earthmesh_core::EARTH_RADIUS_METERS,
+            )?;
+            let circumcenter = earthmesh_mesh::spherical_circumcenter_from_barycenter_with_radius(
+                barycenter,
+                points,
+                earth_radius,
+            )
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC face {face} has degenerate spherical circumcenter"),
+                )
+            })?;
+            if !earthmesh_mesh::circumcenter_is_local_enough(barycenter, circumcenter, points) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CMRC face {face} has a non-local spherical circumcenter"),
+                ));
+            }
+            let expected = primal
+                .circumcentre(face)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if !same_unit_direction(expected, circumcenter) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "CMRC published dual vertex {face} differs from the certified circumcentre"
+                    ),
+                ));
+            }
+            *point_out = lon_lat(circumcenter);
+            Ok(())
+        })?;
+
+    let width = earthmesh_core::ItabW::default().im.len();
+    let mut w_points = vec![placeholder; active_sites.len() + 1];
+    let mut n_w_to_m = vec![1i32; active_sites.len() + 1];
+    let w_to_m = rayon::iter::once(Ok(earthmesh_core::ItabW::default().im.to_vec()))
+        .chain(
+            active_sites
+                .par_iter()
+                .zip(w_points[1..].par_iter_mut())
+                .zip(n_w_to_m[1..].par_iter_mut())
+                .map(|((&site, point_out), degree_out)| -> io::Result<Vec<i32>> {
+                    let seed = seed_by_site[site].ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("CMRC certified primal site {site} has no incident face"),
+                        )
+                    })?;
+                    let cell = primal
+                        .voronoi_cell_from(site, seed)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    let degree = cell.degree();
+                    if degree == 0 || degree > width {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "CMRC site {site} has Voronoi degree {degree}; gridfile holds 1..={width}"
+                            ),
+                        ));
+                    }
+                    *point_out = lon_lat(primal.vertices()[site]);
+                    *degree_out = i32::try_from(degree).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "CMRC degree exceeds i32")
+                    })?;
+                    let mut row = vec![1i32; width];
+                    for (slot, &face) in cell.triangles.iter().enumerate() {
+                        let mapped_face = face_remap[face];
+                        if mapped_face == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("CMRC site {site} fan references inactive face {face}"),
+                            ));
+                        }
+                        row[slot] = i32::try_from(mapped_face).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "CMRC face id exceeds i32")
+                        })?;
+                    }
+                    Ok(row)
+                }),
+        )
+        .collect::<io::Result<Vec<Vec<i32>>>>()?;
+
+    let total_fan_entries: usize = n_w_to_m[1..].par_iter().map(|&deg| deg as usize).sum();
+    if total_fan_entries != active_faces.len() * 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "CMRC closed dual incidence mismatch: sum of vertex degrees {total_fan_entries} != 3 * faces ({})",
+                active_faces.len() * 3
+            ),
+        ));
+    }
+
+    Ok(crate::UnstructuredMesh {
+        m_points,
+        w_points,
+        m_to_w,
+        w_to_m,
+        n_w_to_m,
+    })
+}
+
 pub(super) fn build_certified_cmrc_gridfile(
     primal: &MeshState,
     state: &earthmesh_mesh::VoronoiGridState,
@@ -1954,18 +2161,6 @@ pub(super) fn build_certified_cmrc_gridfile(
             seed_by_site[site].get_or_insert(face);
         }
     }
-    let same_direction = |left: earthmesh_mesh::CartesianPoint,
-                          right: earthmesh_mesh::CartesianPoint| {
-        let left_norm = earthmesh_mesh::magnitude(left);
-        let right_norm = earthmesh_mesh::magnitude(right);
-        left_norm > 0.0
-            && right_norm > 0.0
-            && ((left.x / left_norm - right.x / right_norm).powi(2)
-                + (left.y / left_norm - right.y / right_norm).powi(2)
-                + (left.z / left_norm - right.z / right_norm).powi(2))
-            .sqrt()
-                <= 1.0e-12
-    };
     if let Some(&first_missing) = active_sites.iter().find(|&&site| {
         let published_site = site_remap[site];
         published_site > state.grid.nwa || published_site >= state.tabs.w.len()
@@ -1993,7 +2188,7 @@ pub(super) fn build_certified_cmrc_gridfile(
                 state.grid.yew[published_site],
                 state.grid.zew[published_site],
             );
-            if !same_direction(primal.vertices()[site], published) {
+            if !same_unit_direction(primal.vertices()[site], published) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("CMRC published site {site} differs from the certified primal"),
@@ -2098,7 +2293,7 @@ pub(super) fn build_certified_cmrc_gridfile(
                 state.grid.yem[published_face],
                 state.grid.zem[published_face],
             );
-            if !same_direction(expected, published) {
+            if !same_unit_direction(expected, published) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -2970,5 +3165,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn direct_closed_builder_matches_voronoi_state_builder_bit_for_bit() {
+        for n in [1, 2, 4, 7] {
+            let grid = earthmesh_refine_certified::MotherGrid::generate(n).unwrap();
+            let pentagons = pentagon_slots(&grid);
+            let triangular = grid.mesh.to_triangular_mesh(pentagons, None).unwrap();
+            let state = spherical_voronoi_state(&triangular).unwrap();
+            let reference = build_certified_cmrc_gridfile(&grid.mesh, &state).unwrap();
+            let direct = build_certified_cmrc_gridfile_direct(&grid.mesh, pentagons).unwrap();
+            assert_eq!(direct.m_points, reference.m_points, "m_points n={n}");
+            assert_eq!(direct.w_points, reference.w_points, "w_points n={n}");
+            assert_eq!(direct.m_to_w, reference.m_to_w, "m_to_w n={n}");
+            assert_eq!(direct.w_to_m, reference.w_to_m, "w_to_m n={n}");
+            assert_eq!(direct.n_w_to_m, reference.n_w_to_m, "n_w_to_m n={n}");
+        }
+
+        // Also test a coarsened multi-level mesh with inactive holes and pentagon/hexagon/heptagon mix.
+        let mut levels = vec![0usize; 32 * 16];
+        for row in 4..12 {
+            for col in 8..20 {
+                levels[row * 32 + col] = 1;
+            }
+        }
+        let raster = earthmesh_refine_certified::RasterLevelField::new(32, 16, levels).unwrap();
+        let options = CertifiedRunOptions {
+            mode: CertifiedMode::ReverseCoarsening,
+            delivery: CertifiedDelivery::Coupled,
+            angle_contract: earthmesh_refine_certified::AngleContractId::DomainQuality38To82V1,
+            ..CertifiedRunOptions::default()
+        };
+        let built = build_certified_construction::<usize>(
+            8, 1, &options, &raster, 200_000, None, false, None, None,
+        )
+        .expect("mixed coarsened certified mesh");
+        let certified_primal = built.geometry.primal();
+        let triangular = certified_primal
+            .to_triangular_mesh(built.pentagons, None)
+            .unwrap();
+        let state = spherical_voronoi_state(&triangular).unwrap();
+        let reference = build_certified_cmrc_gridfile(certified_primal, &state).unwrap();
+        let direct =
+            build_certified_cmrc_gridfile_direct(certified_primal, built.pentagons).unwrap();
+        assert_eq!(direct, reference, "mixed coarsened mesh bit-for-bit parity");
     }
 }
