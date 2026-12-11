@@ -65,8 +65,8 @@ mod edge_id_sort;
 pub use edge_id_sort::{edge_id_sort_one_based, EdgeIdSortOutput};
 mod edge_weights;
 pub use edge_weights::{
-    set_weights_on_edge_fixed_one_based, set_weights_on_edge_one_based, FixedWeightsOnEdgeOutput,
-    WeightsOnEdgeOutput,
+    compute_compact_edge_weights_row, set_weights_on_edge_fixed_one_based,
+    set_weights_on_edge_one_based, FixedWeightsOnEdgeOutput, WeightsOnEdgeOutput,
 };
 mod mesh_vertex_ordering;
 pub use mesh_vertex_ordering::{

@@ -125,10 +125,7 @@ pub(super) fn normalize_mpas_placeholder_inputs(
     Ok((normalized, normalized_cellwidth))
 }
 
-pub(super) fn normalize_mpas_placeholder_inputs_cow<'a>(
-    mesh: &'a UnstructuredMesh,
-    cellwidth: &'a [f64],
-) -> io::Result<(Cow<'a, UnstructuredMesh>, Cow<'a, [f64]>)> {
+fn needs_placeholder_normalization(mesh: &UnstructuredMesh, cellwidth: &[f64]) -> io::Result<bool> {
     if cellwidth.len() != mesh.w_points.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -162,10 +159,28 @@ pub(super) fn normalize_mpas_placeholder_inputs_cow<'a>(
                 .unwrap_or(0)
         })
         .reduce(|| 0, usize::max);
-    if max_cell_id < mesh.w_points.len() && max_triangle_id < mesh.m_points.len() {
+    Ok(max_cell_id >= mesh.w_points.len() || max_triangle_id >= mesh.m_points.len())
+}
+
+pub(super) fn normalize_mpas_placeholder_inputs_cow<'a>(
+    mesh: &'a UnstructuredMesh,
+    cellwidth: &'a [f64],
+) -> io::Result<(Cow<'a, UnstructuredMesh>, Cow<'a, [f64]>)> {
+    if !needs_placeholder_normalization(mesh, cellwidth)? {
         return Ok((Cow::Borrowed(mesh), Cow::Borrowed(cellwidth)));
     }
     let (normalized, normalized_cellwidth) = normalize_mpas_placeholder_inputs(mesh, cellwidth)?;
+    Ok((Cow::Owned(normalized), Cow::Owned(normalized_cellwidth)))
+}
+
+pub(super) fn normalize_mpas_placeholder_inputs_owned<'a>(
+    mesh: UnstructuredMesh,
+    cellwidth: &'a [f64],
+) -> io::Result<(Cow<'static, UnstructuredMesh>, Cow<'a, [f64]>)> {
+    if !needs_placeholder_normalization(&mesh, cellwidth)? {
+        return Ok((Cow::Owned(mesh), Cow::Borrowed(cellwidth)));
+    }
+    let (normalized, normalized_cellwidth) = normalize_mpas_placeholder_inputs(&mesh, cellwidth)?;
     Ok((Cow::Owned(normalized), Cow::Owned(normalized_cellwidth)))
 }
 
@@ -244,6 +259,7 @@ pub(super) fn trim_compact_mpas_inserted_placeholder_rows(
         drain_prefix(&mut mesh.cells_on_vertex, extra_vertex_rows);
         drain_prefix(&mut mesh.edges_on_vertex, extra_vertex_rows);
         drain_prefix(&mut mesh.area_triangle, extra_vertex_rows);
+        drain_prefix(&mut mesh.kite_cells_on_vertex, extra_vertex_rows);
         drain_prefix(&mut mesh.kite_areas_on_vertex, extra_vertex_rows);
     }
     let extra_edge_rows = extra_cell_rows.max(extra_vertex_rows);
@@ -255,13 +271,9 @@ pub(super) fn trim_compact_mpas_inserted_placeholder_rows(
         drain_prefix(&mut mesh.z_edge, extra_edge_rows);
         drain_prefix(&mut mesh.cells_on_edge, extra_edge_rows);
         drain_prefix(&mut mesh.vertices_on_edge, extra_edge_rows);
-        drain_prefix(&mut mesh.n_edges_on_edge, extra_edge_rows);
-        drain_prefix(&mut mesh.edges_on_edge, extra_edge_rows);
         drain_prefix(&mut mesh.dv_edge, extra_edge_rows);
         drain_prefix(&mut mesh.dc_edge, extra_edge_rows);
         drain_prefix(&mut mesh.angle_edge, extra_edge_rows);
-        drain_prefix(&mut mesh.weights_on_edge, extra_edge_rows);
-        drain_prefix(&mut mesh.error_segment, extra_edge_rows);
     }
 }
 

@@ -1,7 +1,10 @@
 use crate::mesh_conversion_support::{
-    enable_nofill, write_f64_fixed_rows, write_i32_fixed_rows, write_one_to_n_i32_chunked,
+    enable_nofill, put_f64_1d, put_f64_fixed_rows, put_i32_1d, put_i32_fixed_rows,
+    put_one_to_n_i32_chunked, write_one_to_n_i32_chunked, NETCDF_WRITE_CHUNK_ROWS,
 };
+use crate::mpas_subset::{remap_id, SubsetMaps};
 use crate::netcdf_to_io_error;
+use crate::usize_to_i32;
 use crate::validate_compact_mpas_mesh;
 use crate::validate_mpas_mesh;
 use crate::write_f64_1d;
@@ -16,7 +19,7 @@ use rayon::prelude::*;
 use std::io;
 use std::path::Path;
 
-const MPAS_WRITE_CHUNK_ROWS: usize = 262_144;
+const MPAS_WRITE_CHUNK_ROWS: usize = NETCDF_WRITE_CHUNK_ROWS;
 
 pub const MPAS_OCEAN_SPHERE_RADIUS_METERS: f64 = 6_371_220.0;
 
@@ -44,6 +47,7 @@ pub fn write_mpas_ocean_mesh_netcdf(
     write_mpas_mesh_netcdf_with_radius(output, mesh, MPAS_OCEAN_SPHERE_RADIUS_METERS, true)
 }
 
+#[cfg(test)]
 pub(crate) fn write_compact_mpas_mesh_netcdf_owned(
     output: impl AsRef<Path>,
     mesh: CompactMpasMesh,
@@ -51,15 +55,32 @@ pub(crate) fn write_compact_mpas_mesh_netcdf_owned(
     write_compact_mpas_mesh_netcdf_with_radius(output.as_ref(), mesh, 1.0, false)
 }
 
-pub(crate) fn write_compact_mpas_ocean_mesh_netcdf_owned(
-    output: impl AsRef<Path>,
+#[cfg(test)]
+fn write_compact_mpas_mesh_netcdf_with_radius(
+    output: &Path,
     mesh: CompactMpasMesh,
+    sphere_radius: f64,
+    write_ocean_diagnostics: bool,
 ) -> io::Result<MpasMeshWriteReport> {
-    write_compact_mpas_mesh_netcdf_with_radius(
-        output.as_ref(),
+    validate_compact_mpas_mesh(&mesh)?;
+    crate::ensure_parent_dir(output)?;
+    let n_cells = mesh.x_cell.len() - 1;
+    let n_vertices = mesh.x_vertex.len() - 1;
+    let n_edges = mesh.x_edge.len() - 1;
+    let mut file = begin_compact_mpas_netcdf_file(
+        output,
+        n_cells,
+        n_vertices,
+        n_edges,
+        write_ocean_diagnostics,
+    )?;
+    stream_compact_edge_weights_to_netcdf(&mut file, &mesh, None)?;
+    finish_compact_mpas_netcdf_file_owned(
+        file,
         mesh,
-        MPAS_OCEAN_SPHERE_RADIUS_METERS,
-        true,
+        sphere_radius,
+        write_ocean_diagnostics,
+        output,
     )
 }
 
@@ -108,14 +129,277 @@ fn finish_mpas_netcdf_file(mut file: netcdf::FileMut, sphere_radius: f64) -> io:
     file.close().map_err(netcdf_to_io_error)
 }
 
-fn write_compact_mpas_mesh_netcdf_with_radius(
+fn define_i32_var(
+    file: &mut netcdf::FileMut,
+    name: &str,
+    dims: &[&str],
+    non_empty: bool,
+) -> io::Result<()> {
+    let mut var = file
+        .add_variable::<i32>(name, dims)
+        .map_err(netcdf_to_io_error)?;
+    if non_empty {
+        enable_nofill(&mut var);
+    }
+    Ok(())
+}
+
+fn define_f64_var(
+    file: &mut netcdf::FileMut,
+    name: &str,
+    dims: &[&str],
+    non_empty: bool,
+) -> io::Result<()> {
+    let mut var = file
+        .add_variable::<f64>(name, dims)
+        .map_err(netcdf_to_io_error)?;
+    if non_empty {
+        enable_nofill(&mut var);
+    }
+    Ok(())
+}
+
+fn existing_var<'a>(
+    file: &'a mut netcdf::FileMut,
+    name: &str,
+) -> io::Result<netcdf::VariableMut<'a>> {
+    file.variable_mut(name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing pre-defined MPAS NetCDF variable {name}"),
+        )
+    })
+}
+
+fn put_existing_scaled_f64_1d(
+    file: &mut netcdf::FileMut,
+    name: &str,
+    values: &[f64],
+    scale: f64,
+) -> io::Result<()> {
+    let mut var = existing_var(file, name)?;
+    if values.is_empty() {
+        return Ok(());
+    }
+    if scale == 1.0 {
+        return put_f64_1d(&mut var, values);
+    }
+    let mut buf = Vec::with_capacity(MPAS_WRITE_CHUNK_ROWS.min(values.len()));
+    for start in (0..values.len()).step_by(MPAS_WRITE_CHUNK_ROWS) {
+        let end = (start + MPAS_WRITE_CHUNK_ROWS).min(values.len());
+        buf.clear();
+        buf.extend(values[start..end].iter().map(|value| value * scale));
+        var.put_values(&buf, start..end)
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
+fn put_existing_scaled_f64_fixed_rows<const W: usize>(
+    file: &mut netcdf::FileMut,
+    name: &str,
+    rows: &[[f64; W]],
+    scale: f64,
+) -> io::Result<()> {
+    let mut var = existing_var(file, name)?;
+    if rows.is_empty() || W == 0 {
+        return Ok(());
+    }
+    if scale == 1.0 {
+        return put_f64_fixed_rows(&mut var, rows);
+    }
+    let mut buf = Vec::with_capacity(MPAS_WRITE_CHUNK_ROWS.min(rows.len()) * W);
+    for start in (0..rows.len()).step_by(MPAS_WRITE_CHUNK_ROWS) {
+        let end = (start + MPAS_WRITE_CHUNK_ROWS).min(rows.len());
+        buf.clear();
+        for row in &rows[start..end] {
+            buf.extend(row.iter().map(|value| value * scale));
+        }
+        var.put_values(&buf, (start..end, ..))
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn begin_compact_mpas_netcdf_file(
     output: &Path,
+    n_cells: usize,
+    n_vertices: usize,
+    n_edges: usize,
+    write_ocean_diagnostics: bool,
+) -> io::Result<netcdf::FileMut> {
+    usize_to_i32("indexToCellID", n_cells)?;
+    usize_to_i32("indexToVertexID", n_vertices)?;
+    usize_to_i32("indexToEdgeID", n_edges)?;
+    crate::ensure_parent_dir(output)?;
+
+    let mut file = add_mpas_netcdf_header(output, n_cells, n_vertices, n_edges)?;
+    let has_cells = n_cells > 0;
+    let has_vertices = n_vertices > 0;
+    let has_edges = n_edges > 0;
+
+    define_i32_var(&mut file, "indexToCellID", &["nCells"], has_cells)?;
+    for name in ["latCell", "lonCell", "xCell", "yCell", "zCell"] {
+        define_f64_var(&mut file, name, &["nCells"], has_cells)?;
+    }
+    define_i32_var(&mut file, "indexToVertexID", &["nVertices"], has_vertices)?;
+    for name in ["latVertex", "lonVertex", "xVertex", "yVertex", "zVertex"] {
+        define_f64_var(&mut file, name, &["nVertices"], has_vertices)?;
+    }
+    define_i32_var(&mut file, "indexToEdgeID", &["nEdges"], has_edges)?;
+    for name in ["latEdge", "lonEdge", "xEdge", "yEdge", "zEdge"] {
+        define_f64_var(&mut file, name, &["nEdges"], has_edges)?;
+    }
+    define_i32_var(&mut file, "nEdgesOnCell", &["nCells"], has_cells)?;
+    for name in ["cellsOnCell", "verticesOnCell", "edgesOnCell"] {
+        define_i32_var(&mut file, name, &["nCells", "maxEdges"], has_cells)?;
+    }
+    for name in ["cellsOnVertex", "edgesOnVertex"] {
+        define_i32_var(
+            &mut file,
+            name,
+            &["nVertices", "vertexDegree"],
+            has_vertices,
+        )?;
+    }
+    define_i32_var(&mut file, "boundaryVertex", &["nVertices"], has_vertices)?;
+    for name in ["cellsOnEdge", "verticesOnEdge"] {
+        define_i32_var(&mut file, name, &["nEdges", "TWO"], has_edges)?;
+    }
+    define_i32_var(&mut file, "nEdgesOnEdge", &["nEdges"], has_edges)?;
+    define_i32_var(
+        &mut file,
+        "edgesOnEdge",
+        &["nEdges", "maxEdges2"],
+        has_edges,
+    )?;
+    define_f64_var(&mut file, "areaCell", &["nCells"], has_cells)?;
+    define_f64_var(&mut file, "areaTriangle", &["nVertices"], has_vertices)?;
+    define_f64_var(
+        &mut file,
+        "kiteAreasOnVertex",
+        &["nVertices", "vertexDegree"],
+        has_vertices,
+    )?;
+    for name in ["dvEdge", "dcEdge", "angleEdge"] {
+        define_f64_var(&mut file, name, &["nEdges"], has_edges)?;
+    }
+    define_f64_var(
+        &mut file,
+        "weightsOnEdge",
+        &["nEdges", "maxEdges2"],
+        has_edges,
+    )?;
+    define_f64_var(&mut file, "meshDensity", &["nCells"], has_cells)?;
+    if write_ocean_diagnostics {
+        define_f64_var(&mut file, "cellQuality", &["nCells"], has_cells)?;
+        define_f64_var(&mut file, "gridSpacing", &["nCells"], has_cells)?;
+        define_f64_var(&mut file, "triangleQuality", &["nVertices"], has_vertices)?;
+        define_f64_var(
+            &mut file,
+            "triangleAngleQuality",
+            &["nVertices"],
+            has_vertices,
+        )?;
+        define_i32_var(&mut file, "obtuseTriangle", &["nVertices"], has_vertices)?;
+    }
+    define_f64_var(&mut file, "nominalMinDc", &[], false)?;
+    define_f64_var(&mut file, "error_segment", &["nEdges"], has_edges)?;
+    Ok(file)
+}
+
+pub(crate) fn stream_compact_edge_weights_to_netcdf(
+    file: &mut netcdf::FileMut,
+    parent: &CompactMpasMesh,
+    subset_maps: Option<&SubsetMaps>,
+) -> io::Result<()> {
+    let n_edges = subset_maps.map_or_else(
+        || parent.x_edge.len().saturating_sub(1),
+        |maps| maps.kept_edges.len(),
+    );
+    if n_edges == 0 {
+        return Ok(());
+    }
+    let chunk_max = MPAS_WRITE_CHUNK_ROWS.min(n_edges);
+    let mut chunk_n = vec![0i32; chunk_max];
+    let mut chunk_e = vec![[0i32; 20]; chunk_max];
+    let mut chunk_w = vec![[0.0f64; 20]; chunk_max];
+    let mut chunk_err = vec![0.0f64; chunk_max];
+
+    for start in (0..n_edges).step_by(MPAS_WRITE_CHUNK_ROWS) {
+        let end = (start + MPAS_WRITE_CHUNK_ROWS).min(n_edges);
+        let len = end - start;
+        (start..end)
+            .into_par_iter()
+            .zip(chunk_n[..len].par_iter_mut())
+            .zip(chunk_e[..len].par_iter_mut())
+            .zip(chunk_w[..len].par_iter_mut())
+            .zip(chunk_err[..len].par_iter_mut())
+            .try_for_each(
+                |((((out_idx, n_out), e_out), w_out), err_out)| -> io::Result<()> {
+                    let parent_edge =
+                        subset_maps.map_or(out_idx + 1, |maps| maps.kept_edges[out_idx]);
+                    let (nw, mut eoe, mut woe, err) =
+                        earthmesh_mesh::compute_compact_edge_weights_row(
+                            parent_edge,
+                            &parent.area_cell,
+                            &parent.angle_edge,
+                            &parent.dc_edge,
+                            &parent.dv_edge,
+                            &parent.kite_areas_on_vertex,
+                            &parent.edges_on_cell,
+                            &parent.kite_cells_on_vertex,
+                            &parent.cells_on_edge,
+                            &parent.vertices_on_cell,
+                            &parent.vertices_on_edge,
+                            &parent.n_edges_on_cell,
+                        )
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "failed to compute MPAS weightsOnEdge payload",
+                            )
+                        })?;
+                    if let Some(maps) = subset_maps {
+                        eoe = eoe.map(|x| remap_id(x, &maps.new_edge));
+                        for slot in 0..20 {
+                            if eoe[slot] == 0 {
+                                woe[slot] = 0.0;
+                            }
+                        }
+                    }
+                    *n_out = nw;
+                    *e_out = eoe;
+                    *w_out = woe;
+                    *err_out = err;
+                    Ok(())
+                },
+            )?;
+
+        existing_var(file, "nEdgesOnEdge")?
+            .put_values(&chunk_n[..len], start..end)
+            .map_err(netcdf_to_io_error)?;
+        existing_var(file, "edgesOnEdge")?
+            .put_values(chunk_e[..len].as_flattened(), (start..end, ..))
+            .map_err(netcdf_to_io_error)?;
+        existing_var(file, "weightsOnEdge")?
+            .put_values(chunk_w[..len].as_flattened(), (start..end, ..))
+            .map_err(netcdf_to_io_error)?;
+        existing_var(file, "error_segment")?
+            .put_values(&chunk_err[..len], start..end)
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_compact_mpas_netcdf_file_owned(
+    mut file: netcdf::FileMut,
     mesh: CompactMpasMesh,
     sphere_radius: f64,
     write_ocean_diagnostics: bool,
+    output: &Path,
 ) -> io::Result<MpasMeshWriteReport> {
     validate_compact_mpas_mesh(&mesh)?;
-    crate::ensure_parent_dir(output)?;
 
     let CompactMpasMesh {
         lat_cell,
@@ -141,303 +425,186 @@ fn write_compact_mpas_mesh_netcdf_with_radius(
         edges_on_vertex,
         cells_on_edge,
         vertices_on_edge,
-        n_edges_on_edge,
-        edges_on_edge,
         area_cell,
         area_triangle,
+        kite_cells_on_vertex,
         kite_areas_on_vertex,
         dv_edge,
         dc_edge,
         angle_edge,
-        weights_on_edge,
         mesh_density,
         nominal_min_dc,
-        error_segment,
     } = mesh;
+    drop(kite_cells_on_vertex);
 
     let n_cells = x_cell.len() - 1;
     let n_vertices = x_vertex.len() - 1;
     let n_edges = x_edge.len() - 1;
 
-    let mut file = add_mpas_netcdf_header(output, n_cells, n_vertices, n_edges)?;
-
-    write_one_to_n_i32_chunked(&mut file, "indexToCellID", "nCells", n_cells)?;
-    write_f64_1d(&mut file, "latCell", "nCells", &lat_cell[1..])?;
+    {
+        let mut var = existing_var(&mut file, "indexToCellID")?;
+        put_one_to_n_i32_chunked(&mut var, n_cells)?;
+    }
+    put_existing_scaled_f64_1d(&mut file, "latCell", &lat_cell[1..], 1.0)?;
     drop(lat_cell);
-    write_f64_1d(&mut file, "lonCell", "nCells", &lon_cell[1..])?;
+    put_existing_scaled_f64_1d(&mut file, "lonCell", &lon_cell[1..], 1.0)?;
     drop(lon_cell);
-    write_scaled_f64_1d(&mut file, "xCell", "nCells", &x_cell[1..], sphere_radius)?;
+    put_existing_scaled_f64_1d(&mut file, "xCell", &x_cell[1..], sphere_radius)?;
     drop(x_cell);
-    write_scaled_f64_1d(&mut file, "yCell", "nCells", &y_cell[1..], sphere_radius)?;
+    put_existing_scaled_f64_1d(&mut file, "yCell", &y_cell[1..], sphere_radius)?;
     drop(y_cell);
-    write_scaled_f64_1d(&mut file, "zCell", "nCells", &z_cell[1..], sphere_radius)?;
+    put_existing_scaled_f64_1d(&mut file, "zCell", &z_cell[1..], sphere_radius)?;
     drop(z_cell);
 
-    write_one_to_n_i32_chunked(&mut file, "indexToVertexID", "nVertices", n_vertices)?;
-    write_f64_1d(&mut file, "latVertex", "nVertices", &lat_vertex[1..])?;
+    {
+        let mut var = existing_var(&mut file, "indexToVertexID")?;
+        put_one_to_n_i32_chunked(&mut var, n_vertices)?;
+    }
+    put_existing_scaled_f64_1d(&mut file, "latVertex", &lat_vertex[1..], 1.0)?;
     drop(lat_vertex);
-    write_f64_1d(&mut file, "lonVertex", "nVertices", &lon_vertex[1..])?;
+    put_existing_scaled_f64_1d(&mut file, "lonVertex", &lon_vertex[1..], 1.0)?;
     drop(lon_vertex);
-    write_scaled_f64_1d(
-        &mut file,
-        "xVertex",
-        "nVertices",
-        &x_vertex[1..],
-        sphere_radius,
-    )?;
+    put_existing_scaled_f64_1d(&mut file, "xVertex", &x_vertex[1..], sphere_radius)?;
     drop(x_vertex);
-    write_scaled_f64_1d(
-        &mut file,
-        "yVertex",
-        "nVertices",
-        &y_vertex[1..],
-        sphere_radius,
-    )?;
+    put_existing_scaled_f64_1d(&mut file, "yVertex", &y_vertex[1..], sphere_radius)?;
     drop(y_vertex);
-    write_scaled_f64_1d(
-        &mut file,
-        "zVertex",
-        "nVertices",
-        &z_vertex[1..],
-        sphere_radius,
-    )?;
+    put_existing_scaled_f64_1d(&mut file, "zVertex", &z_vertex[1..], sphere_radius)?;
     drop(z_vertex);
 
-    write_one_to_n_i32_chunked(&mut file, "indexToEdgeID", "nEdges", n_edges)?;
-    write_f64_1d(&mut file, "latEdge", "nEdges", &lat_edge[1..])?;
+    {
+        let mut var = existing_var(&mut file, "indexToEdgeID")?;
+        put_one_to_n_i32_chunked(&mut var, n_edges)?;
+    }
+    put_existing_scaled_f64_1d(&mut file, "latEdge", &lat_edge[1..], 1.0)?;
     drop(lat_edge);
-    write_f64_1d(&mut file, "lonEdge", "nEdges", &lon_edge[1..])?;
+    put_existing_scaled_f64_1d(&mut file, "lonEdge", &lon_edge[1..], 1.0)?;
     drop(lon_edge);
-    write_scaled_f64_1d(&mut file, "xEdge", "nEdges", &x_edge[1..], sphere_radius)?;
+    put_existing_scaled_f64_1d(&mut file, "xEdge", &x_edge[1..], sphere_radius)?;
     drop(x_edge);
-    write_scaled_f64_1d(&mut file, "yEdge", "nEdges", &y_edge[1..], sphere_radius)?;
+    put_existing_scaled_f64_1d(&mut file, "yEdge", &y_edge[1..], sphere_radius)?;
     drop(y_edge);
-    write_scaled_f64_1d(&mut file, "zEdge", "nEdges", &z_edge[1..], sphere_radius)?;
+    put_existing_scaled_f64_1d(&mut file, "zEdge", &z_edge[1..], sphere_radius)?;
     drop(z_edge);
 
-    write_i32_1d(&mut file, "nEdgesOnCell", "nCells", &n_edges_on_cell[1..])?;
-    if !write_ocean_diagnostics {
-        drop(n_edges_on_cell);
-        write_i32_fixed_rows(
-            &mut file,
-            "cellsOnCell",
-            &["nCells", "maxEdges"],
-            &cells_on_cell[1..],
-        )?;
-        drop(cells_on_cell);
-        write_i32_fixed_rows(
-            &mut file,
-            "verticesOnCell",
-            &["nCells", "maxEdges"],
-            &vertices_on_cell[1..],
-        )?;
-        drop(vertices_on_cell);
-        write_i32_fixed_rows(
-            &mut file,
-            "edgesOnCell",
-            &["nCells", "maxEdges"],
-            &edges_on_cell[1..],
-        )?;
-        drop(edges_on_cell);
-        write_i32_fixed_rows(
-            &mut file,
-            "cellsOnVertex",
-            &["nVertices", "vertexDegree"],
-            &cells_on_vertex[1..],
-        )?;
-        write_i32_fixed_rows(
-            &mut file,
-            "edgesOnVertex",
-            &["nVertices", "vertexDegree"],
-            &edges_on_vertex[1..],
-        )?;
-        drop(edges_on_vertex);
-        let boundary_vertex = cells_on_vertex[1..]
-            .par_iter()
-            .map(|row| i32::from(row.iter().filter(|cell| **cell > 0).count() == 1))
-            .collect::<Vec<_>>();
-        drop(cells_on_vertex);
-        write_i32_1d(&mut file, "boundaryVertex", "nVertices", &boundary_vertex)?;
-        drop(boundary_vertex);
-
-        write_i32_pair_rows(
-            &mut file,
-            "cellsOnEdge",
-            &["nEdges", "TWO"],
-            &cells_on_edge[1..],
-        )?;
-        drop(cells_on_edge);
-        write_i32_pair_rows(
-            &mut file,
-            "verticesOnEdge",
-            &["nEdges", "TWO"],
-            &vertices_on_edge[1..],
-        )?;
-        drop(vertices_on_edge);
-        write_i32_1d(&mut file, "nEdgesOnEdge", "nEdges", &n_edges_on_edge[1..])?;
-        drop(n_edges_on_edge);
-        write_i32_fixed_rows(
-            &mut file,
-            "edgesOnEdge",
-            &["nEdges", "maxEdges2"],
-            &edges_on_edge[1..],
-        )?;
-        drop(edges_on_edge);
-        let area_scale = sphere_radius * sphere_radius;
-        write_scaled_f64_1d(&mut file, "areaCell", "nCells", &area_cell[1..], area_scale)?;
-        drop(area_cell);
-        write_scaled_f64_1d(
-            &mut file,
-            "areaTriangle",
-            "nVertices",
-            &area_triangle[1..],
-            area_scale,
-        )?;
-        drop(area_triangle);
-        write_scaled_f64_fixed_rows(
-            &mut file,
-            "kiteAreasOnVertex",
-            &["nVertices", "vertexDegree"],
-            &kite_areas_on_vertex[1..],
-            area_scale,
-        )?;
-        drop(kite_areas_on_vertex);
-        write_scaled_f64_1d(&mut file, "dvEdge", "nEdges", &dv_edge[1..], sphere_radius)?;
-        drop(dv_edge);
-        write_scaled_f64_1d(&mut file, "dcEdge", "nEdges", &dc_edge[1..], sphere_radius)?;
-        drop(dc_edge);
-        write_f64_1d(&mut file, "angleEdge", "nEdges", &angle_edge[1..])?;
-        drop(angle_edge);
-        write_f64_fixed_rows(
-            &mut file,
-            "weightsOnEdge",
-            &["nEdges", "maxEdges2"],
-            &weights_on_edge[1..],
-        )?;
-        drop(weights_on_edge);
-        write_f64_1d(&mut file, "meshDensity", "nCells", &mesh_density[1..])?;
-        drop(mesh_density);
-    } else {
-        write_i32_fixed_rows(
-            &mut file,
-            "cellsOnCell",
-            &["nCells", "maxEdges"],
-            &cells_on_cell[1..],
-        )?;
-        drop(cells_on_cell);
-        write_i32_fixed_rows(
-            &mut file,
-            "verticesOnCell",
-            &["nCells", "maxEdges"],
-            &vertices_on_cell[1..],
-        )?;
-        drop(vertices_on_cell);
-        write_i32_fixed_rows(
-            &mut file,
-            "edgesOnCell",
-            &["nCells", "maxEdges"],
-            &edges_on_cell[1..],
-        )?;
-        write_i32_fixed_rows(
-            &mut file,
-            "cellsOnVertex",
-            &["nVertices", "vertexDegree"],
-            &cells_on_vertex[1..],
-        )?;
-        write_i32_fixed_rows(
-            &mut file,
-            "edgesOnVertex",
-            &["nVertices", "vertexDegree"],
-            &edges_on_vertex[1..],
-        )?;
-        let boundary_vertex = cells_on_vertex[1..]
-            .par_iter()
-            .map(|row| i32::from(row.iter().filter(|cell| **cell > 0).count() == 1))
-            .collect::<Vec<_>>();
-        drop(cells_on_vertex);
-        write_i32_1d(&mut file, "boundaryVertex", "nVertices", &boundary_vertex)?;
-        drop(boundary_vertex);
-
-        write_i32_pair_rows(
-            &mut file,
-            "cellsOnEdge",
-            &["nEdges", "TWO"],
-            &cells_on_edge[1..],
-        )?;
-        drop(cells_on_edge);
-        write_i32_pair_rows(
-            &mut file,
-            "verticesOnEdge",
-            &["nEdges", "TWO"],
-            &vertices_on_edge[1..],
-        )?;
-        drop(vertices_on_edge);
-        write_i32_1d(&mut file, "nEdgesOnEdge", "nEdges", &n_edges_on_edge[1..])?;
-        drop(n_edges_on_edge);
-        write_i32_fixed_rows(
-            &mut file,
-            "edgesOnEdge",
-            &["nEdges", "maxEdges2"],
-            &edges_on_edge[1..],
-        )?;
-        drop(edges_on_edge);
-        let area_scale = sphere_radius * sphere_radius;
-        write_scaled_f64_1d(&mut file, "areaCell", "nCells", &area_cell[1..], area_scale)?;
-        drop(area_cell);
-        write_scaled_f64_1d(
-            &mut file,
-            "areaTriangle",
-            "nVertices",
-            &area_triangle[1..],
-            area_scale,
-        )?;
-        drop(area_triangle);
-        write_scaled_f64_fixed_rows(
-            &mut file,
-            "kiteAreasOnVertex",
-            &["nVertices", "vertexDegree"],
-            &kite_areas_on_vertex[1..],
-            area_scale,
-        )?;
-        drop(kite_areas_on_vertex);
-        write_scaled_f64_1d(&mut file, "dvEdge", "nEdges", &dv_edge[1..], sphere_radius)?;
-        write_scaled_f64_1d(&mut file, "dcEdge", "nEdges", &dc_edge[1..], sphere_radius)?;
-        write_f64_1d(&mut file, "angleEdge", "nEdges", &angle_edge[1..])?;
-        drop(angle_edge);
-        write_f64_fixed_rows(
-            &mut file,
-            "weightsOnEdge",
-            &["nEdges", "maxEdges2"],
-            &weights_on_edge[1..],
-        )?;
-        drop(weights_on_edge);
-        write_f64_1d(&mut file, "meshDensity", "nCells", &mesh_density[1..])?;
-        drop(mesh_density);
-        write_mpas_ocean_quality_fields_slices(
-            &mut file,
-            sphere_radius,
-            &n_edges_on_cell,
-            &edges_on_cell,
-            &edges_on_vertex,
-            &dc_edge,
-            &dv_edge,
-        )?;
-        drop(n_edges_on_cell);
-        drop(edges_on_cell);
-        drop(edges_on_vertex);
-        drop(dc_edge);
-        drop(dv_edge);
-    }
+    let mut n_edges_on_cell = Some(n_edges_on_cell);
+    let mut edges_on_cell = Some(edges_on_cell);
+    let mut edges_on_vertex = Some(edges_on_vertex);
+    let mut dv_edge = Some(dv_edge);
+    let mut dc_edge = Some(dc_edge);
 
     {
-        let mut var = file
-            .add_variable::<f64>("nominalMinDc", &[])
-            .map_err(netcdf_to_io_error)?;
-        var.put_values(&[nominal_min_dc * sphere_radius], ..)
-            .map_err(netcdf_to_io_error)?;
+        let mut var = existing_var(&mut file, "nEdgesOnCell")?;
+        put_i32_1d(&mut var, &n_edges_on_cell.as_deref().unwrap()[1..])?;
     }
-    write_f64_1d(&mut file, "error_segment", "nEdges", &error_segment[1..])?;
-    drop(error_segment);
+    if !write_ocean_diagnostics {
+        n_edges_on_cell = None;
+    }
+    {
+        let mut var = existing_var(&mut file, "cellsOnCell")?;
+        put_i32_fixed_rows(&mut var, &cells_on_cell[1..])?;
+    }
+    drop(cells_on_cell);
+    {
+        let mut var = existing_var(&mut file, "verticesOnCell")?;
+        put_i32_fixed_rows(&mut var, &vertices_on_cell[1..])?;
+    }
+    drop(vertices_on_cell);
+    {
+        let mut var = existing_var(&mut file, "edgesOnCell")?;
+        put_i32_fixed_rows(&mut var, &edges_on_cell.as_deref().unwrap()[1..])?;
+    }
+    if !write_ocean_diagnostics {
+        edges_on_cell = None;
+    }
+    {
+        let mut var = existing_var(&mut file, "cellsOnVertex")?;
+        put_i32_fixed_rows(&mut var, &cells_on_vertex[1..])?;
+    }
+    {
+        let mut var = existing_var(&mut file, "edgesOnVertex")?;
+        put_i32_fixed_rows(&mut var, &edges_on_vertex.as_deref().unwrap()[1..])?;
+    }
+    if !write_ocean_diagnostics {
+        edges_on_vertex = None;
+    }
+    let boundary_vertex = cells_on_vertex[1..]
+        .par_iter()
+        .map(|row| i32::from(row.iter().filter(|cell| **cell > 0).count() == 1))
+        .collect::<Vec<_>>();
+    drop(cells_on_vertex);
+    {
+        let mut var = existing_var(&mut file, "boundaryVertex")?;
+        put_i32_1d(&mut var, &boundary_vertex)?;
+    }
+    drop(boundary_vertex);
+
+    {
+        let mut var = existing_var(&mut file, "cellsOnEdge")?;
+        put_i32_fixed_rows(&mut var, &cells_on_edge[1..])?;
+    }
+    drop(cells_on_edge);
+    {
+        let mut var = existing_var(&mut file, "verticesOnEdge")?;
+        put_i32_fixed_rows(&mut var, &vertices_on_edge[1..])?;
+    }
+    drop(vertices_on_edge);
+
+    let area_scale = sphere_radius * sphere_radius;
+    put_existing_scaled_f64_1d(&mut file, "areaCell", &area_cell[1..], area_scale)?;
+    drop(area_cell);
+    put_existing_scaled_f64_1d(&mut file, "areaTriangle", &area_triangle[1..], area_scale)?;
+    drop(area_triangle);
+    put_existing_scaled_f64_fixed_rows(
+        &mut file,
+        "kiteAreasOnVertex",
+        &kite_areas_on_vertex[1..],
+        area_scale,
+    )?;
+    drop(kite_areas_on_vertex);
+    put_existing_scaled_f64_1d(
+        &mut file,
+        "dvEdge",
+        &dv_edge.as_deref().unwrap()[1..],
+        sphere_radius,
+    )?;
+    if !write_ocean_diagnostics {
+        dv_edge = None;
+    }
+    put_existing_scaled_f64_1d(
+        &mut file,
+        "dcEdge",
+        &dc_edge.as_deref().unwrap()[1..],
+        sphere_radius,
+    )?;
+    if !write_ocean_diagnostics {
+        dc_edge = None;
+    }
+    put_existing_scaled_f64_1d(&mut file, "angleEdge", &angle_edge[1..], 1.0)?;
+    drop(angle_edge);
+    put_existing_scaled_f64_1d(&mut file, "meshDensity", &mesh_density[1..], 1.0)?;
+    drop(mesh_density);
+
+    if write_ocean_diagnostics {
+        let n_eoc = n_edges_on_cell.take().unwrap();
+        let eoc = edges_on_cell.take().unwrap();
+        let eov = edges_on_vertex.take().unwrap();
+        let dc = dc_edge.take().unwrap();
+        let dv = dv_edge.take().unwrap();
+        write_mpas_ocean_quality_fields_slices_impl(
+            &mut file,
+            sphere_radius,
+            &n_eoc,
+            &eoc,
+            &eov,
+            &dc,
+            &dv,
+            false,
+        )?;
+    }
+
+    existing_var(&mut file, "nominalMinDc")?
+        .put_values(&[nominal_min_dc * sphere_radius], ..)
+        .map_err(netcdf_to_io_error)?;
 
     finish_mpas_netcdf_file(file, sphere_radius)?;
 
@@ -712,7 +879,7 @@ fn write_mpas_ocean_quality_fields(
     mesh: &MpasMesh,
     sphere_radius: f64,
 ) -> io::Result<()> {
-    write_mpas_ocean_quality_fields_slices(
+    write_mpas_ocean_quality_fields_slices_impl(
         file,
         sphere_radius,
         &mesh.n_edges_on_cell,
@@ -720,10 +887,12 @@ fn write_mpas_ocean_quality_fields(
         &mesh.edges_on_vertex,
         &mesh.dc_edge,
         &mesh.dv_edge,
+        true,
     )
 }
 
-fn write_mpas_ocean_quality_fields_slices<E1: AsRef<[i32]> + Sync, E2: AsRef<[i32]> + Sync>(
+#[allow(clippy::too_many_arguments)]
+fn write_mpas_ocean_quality_fields_slices_impl<E1: AsRef<[i32]> + Sync, E2: AsRef<[i32]> + Sync>(
     file: &mut netcdf::FileMut,
     sphere_radius: f64,
     n_edges_on_cell: &[i32],
@@ -731,6 +900,7 @@ fn write_mpas_ocean_quality_fields_slices<E1: AsRef<[i32]> + Sync, E2: AsRef<[i3
     edges_on_vertex: &[E2],
     dc_edge: &[f64],
     dv_edge: &[f64],
+    create_vars: bool,
 ) -> io::Result<()> {
     let (cell_quality, grid_spacing): (Vec<f64>, Vec<f64>) = (1..edges_on_cell.len())
         .into_par_iter()
@@ -826,16 +996,37 @@ fn write_mpas_ocean_quality_fields_slices<E1: AsRef<[i32]> + Sync, E2: AsRef<[i3
         obtuse_triangle.push(obtuse);
     }
 
-    write_f64_1d(file, "cellQuality", "nCells", &cell_quality)?;
-    write_f64_1d(file, "gridSpacing", "nCells", &grid_spacing)?;
-    write_f64_1d(file, "triangleQuality", "nVertices", &triangle_quality)?;
-    write_f64_1d(
-        file,
-        "triangleAngleQuality",
-        "nVertices",
-        &triangle_angle_quality,
-    )?;
-    write_i32_1d(file, "obtuseTriangle", "nVertices", &obtuse_triangle)
+    if create_vars {
+        write_f64_1d(file, "cellQuality", "nCells", &cell_quality)?;
+        write_f64_1d(file, "gridSpacing", "nCells", &grid_spacing)?;
+        write_f64_1d(file, "triangleQuality", "nVertices", &triangle_quality)?;
+        write_f64_1d(
+            file,
+            "triangleAngleQuality",
+            "nVertices",
+            &triangle_angle_quality,
+        )?;
+        write_i32_1d(file, "obtuseTriangle", "nVertices", &obtuse_triangle)
+    } else {
+        {
+            let mut var = existing_var(file, "cellQuality")?;
+            put_f64_1d(&mut var, &cell_quality)?;
+        }
+        {
+            let mut var = existing_var(file, "gridSpacing")?;
+            put_f64_1d(&mut var, &grid_spacing)?;
+        }
+        {
+            let mut var = existing_var(file, "triangleQuality")?;
+            put_f64_1d(&mut var, &triangle_quality)?;
+        }
+        {
+            let mut var = existing_var(file, "triangleAngleQuality")?;
+            put_f64_1d(&mut var, &triangle_angle_quality)?;
+        }
+        let mut var = existing_var(file, "obtuseTriangle")?;
+        put_i32_1d(&mut var, &obtuse_triangle)
+    }
 }
 
 fn mpas_edge_index(edge_id: i32, len: usize, field: &str) -> io::Result<usize> {
@@ -916,36 +1107,6 @@ fn write_scaled_f64_matrix_rows(
     Ok(())
 }
 
-fn write_scaled_f64_fixed_rows<const W: usize>(
-    file: &mut netcdf::FileMut,
-    name: &str,
-    dims: &[&str],
-    rows: &[[f64; W]],
-    scale: f64,
-) -> io::Result<()> {
-    if scale == 1.0 {
-        return write_f64_fixed_rows(file, name, dims, rows);
-    }
-    let mut var = file
-        .add_variable::<f64>(name, dims)
-        .map_err(netcdf_to_io_error)?;
-    if rows.is_empty() || W == 0 {
-        return Ok(());
-    }
-    enable_nofill(&mut var);
-    let mut buf = Vec::with_capacity(MPAS_WRITE_CHUNK_ROWS.min(rows.len()) * W);
-    for start in (0..rows.len()).step_by(MPAS_WRITE_CHUNK_ROWS) {
-        let end = (start + MPAS_WRITE_CHUNK_ROWS).min(rows.len());
-        buf.clear();
-        for row in &rows[start..end] {
-            buf.extend(row.iter().map(|value| value * scale));
-        }
-        var.put_values(&buf, (start..end, ..))
-            .map_err(netcdf_to_io_error)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,7 +1115,7 @@ mod tests {
         build_mpas_mesh_from_unstructured_one_based,
         mpas_graph_info_writer::{write_compact_mpas_graph_info, write_mpas_graph_info},
         mpas_subset::{
-            subset_compact_mpas_mesh_in_cell_order_owned, subset_mpas_mesh_in_cell_order_owned,
+            subset_compact_mpas_mesh_with_maps_owned, subset_mpas_mesh_in_cell_order_owned,
         },
         LonLatPoint, UnstructuredMesh,
     };
@@ -1076,12 +1237,30 @@ mod tests {
 
         let subset_cells = [2usize, 3, 4];
         let ref_sub = subset_mpas_mesh_in_cell_order_owned(ref_mpas, &subset_cells).unwrap();
-        let cmp_sub =
-            subset_compact_mpas_mesh_in_cell_order_owned(cmp_mpas, &subset_cells).unwrap();
         let ref_ocean = root.join("ref_ocean.nc4");
-        let cmp_ocean = root.join("cmp_ocean.nc4");
         write_mpas_ocean_mesh_netcdf(&ref_ocean, &ref_sub).unwrap();
-        write_compact_mpas_ocean_mesh_netcdf_owned(&cmp_ocean, cmp_sub).unwrap();
+
+        let maps =
+            crate::mpas_subset::compute_compact_subset_maps(&cmp_mpas, &subset_cells).unwrap();
+        let cmp_ocean = root.join("cmp_ocean.nc4");
+        let mut nc_file = begin_compact_mpas_netcdf_file(
+            &cmp_ocean,
+            maps.kept_cells.len(),
+            maps.kept_vertices.len(),
+            maps.kept_edges.len(),
+            true,
+        )
+        .unwrap();
+        stream_compact_edge_weights_to_netcdf(&mut nc_file, &cmp_mpas, Some(&maps)).unwrap();
+        let cmp_sub = subset_compact_mpas_mesh_with_maps_owned(cmp_mpas, &maps).unwrap();
+        finish_compact_mpas_netcdf_file_owned(
+            nc_file,
+            cmp_sub,
+            MPAS_OCEAN_SPHERE_RADIUS_METERS,
+            true,
+            &cmp_ocean,
+        )
+        .unwrap();
         assert_netcdf_bit_exact(&ref_ocean, &cmp_ocean);
 
         std::fs::remove_dir_all(&root).unwrap();

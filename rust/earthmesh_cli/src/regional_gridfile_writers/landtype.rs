@@ -84,7 +84,7 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
             eprintln!(
                 "earthmesh_cli: cmrc_timing phase={phase} elapsed_ms={}{}",
                 started.elapsed().as_millis(),
-                earthmesh_refine_certified::construction::format_cmrc_memory_suffix()
+                earthmesh_delivery::format_cmrc_memory_suffix()
             );
             *started = Instant::now();
         }

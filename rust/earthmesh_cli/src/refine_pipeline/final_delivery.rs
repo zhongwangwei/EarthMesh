@@ -174,7 +174,7 @@ pub fn run_refine_pipeline_with_delivery(
             eprintln!(
                 "earthmesh_cli: cmrc_timing phase=final_admission elapsed_ms={}{}",
                 admission_started.elapsed().as_millis(),
-                earthmesh_refine_certified::construction::format_cmrc_memory_suffix()
+                earthmesh_delivery::format_cmrc_memory_suffix()
             );
         }
         if models.is_empty() {
@@ -190,7 +190,7 @@ pub fn run_refine_pipeline_with_delivery(
                 eprintln!(
                     "earthmesh_cli: cmrc_timing phase=model_delivery elapsed_ms={}{}",
                     delivery_started.elapsed().as_millis(),
-                    earthmesh_refine_certified::construction::format_cmrc_memory_suffix()
+                    earthmesh_delivery::format_cmrc_memory_suffix()
                 );
             }
             skipped_reason = reason;

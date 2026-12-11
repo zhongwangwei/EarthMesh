@@ -68,18 +68,15 @@ pub(crate) struct CompactMpasMesh {
     pub edges_on_vertex: Vec<[i32; 3]>,
     pub cells_on_edge: Vec<[i32; 2]>,
     pub vertices_on_edge: Vec<[i32; 2]>,
-    pub n_edges_on_edge: Vec<i32>,
-    pub edges_on_edge: Vec<[i32; 20]>,
     pub area_cell: Vec<f64>,
     pub area_triangle: Vec<f64>,
+    pub kite_cells_on_vertex: Vec<[i32; 3]>,
     pub kite_areas_on_vertex: Vec<[f64; 3]>,
     pub dv_edge: Vec<f64>,
     pub dc_edge: Vec<f64>,
     pub angle_edge: Vec<f64>,
-    pub weights_on_edge: Vec<[f64; 20]>,
     pub mesh_density: Vec<f64>,
     pub nominal_min_dc: f64,
-    pub error_segment: Vec<f64>,
 }
 
 /// Evidence report from writing `MOD_file_preprocess.F90:MPAS_Mesh_Save` output.

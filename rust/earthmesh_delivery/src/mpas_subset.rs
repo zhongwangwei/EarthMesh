@@ -20,13 +20,13 @@ pub fn subset_mpas_mesh(global: &MpasMesh, keep_cell: &[bool]) -> io::Result<Mpa
     subset_mpas_mesh_in_cell_order(global, &cells)
 }
 
-struct SubsetMaps {
-    new_cell: Vec<usize>,
-    new_vertex: Vec<usize>,
-    new_edge: Vec<usize>,
-    kept_cells: Vec<usize>,
-    kept_vertices: Vec<usize>,
-    kept_edges: Vec<usize>,
+pub(crate) struct SubsetMaps {
+    pub new_cell: Vec<usize>,
+    pub new_vertex: Vec<usize>,
+    pub new_edge: Vec<usize>,
+    pub kept_cells: Vec<usize>,
+    pub kept_vertices: Vec<usize>,
+    pub kept_edges: Vec<usize>,
 }
 
 fn compute_subset_maps<R: AsRef<[i32]>>(
@@ -82,7 +82,7 @@ fn compute_subset_maps<R: AsRef<[i32]>>(
 }
 
 #[inline]
-fn remap_id(v: i32, map: &[usize]) -> i32 {
+pub(crate) fn remap_id(v: i32, map: &[usize]) -> i32 {
     if v <= 0 {
         0
     } else {
@@ -438,48 +438,26 @@ fn gather_f64_fixed_par<const W: usize>(src: &[[f64; W]], kept: &[usize]) -> Vec
     out
 }
 
-fn remap_edges_and_weights_fixed_par(
-    src_edges: &[[i32; 20]],
-    src_weights: &[[f64; 20]],
-    kept: &[usize],
-    new_edge: &[usize],
-) -> (Vec<[i32; 20]>, Vec<[f64; 20]>) {
-    let mut edges_on_edge = Vec::with_capacity(kept.len() + 1);
-    let mut weights_on_edge = Vec::with_capacity(kept.len() + 1);
-    edges_on_edge.push(src_edges[0]);
-    weights_on_edge.push(src_weights[0]);
-    let (mapped_edges, mapped_weights): (Vec<[i32; 20]>, Vec<[f64; 20]>) = kept
-        .par_iter()
-        .map(|&e| {
-            let eoe = src_edges[e].map(|x| remap_id(x, new_edge));
-            let mut woe = src_weights[e];
-            for slot in 0..20 {
-                if eoe[slot] == 0 {
-                    woe[slot] = 0.0;
-                }
-            }
-            (eoe, woe)
-        })
-        .unzip();
-    edges_on_edge.extend(mapped_edges);
-    weights_on_edge.extend(mapped_weights);
-    (edges_on_edge, weights_on_edge)
-}
-
-/// Owned fixed-width subsetting variant that frees each parent field immediately after remapping.
-pub(crate) fn subset_compact_mpas_mesh_in_cell_order_owned(
-    global: CompactMpasMesh,
+pub(crate) fn compute_compact_subset_maps(
+    global: &CompactMpasMesh,
     cells: &[usize],
-) -> io::Result<CompactMpasMesh> {
-    let maps = compute_subset_maps(
+) -> io::Result<SubsetMaps> {
+    compute_subset_maps(
         global.lat_cell.len(),
         global.lat_vertex.len(),
         global.lat_edge.len(),
         &global.cells_on_vertex,
         &global.cells_on_edge,
         cells,
-    )?;
+    )
+}
 
+/// Subset a [`CompactMpasMesh`] in `cells` order using precomputed [`SubsetMaps`],
+/// releasing each parent field immediately after remapping it.
+pub(crate) fn subset_compact_mpas_mesh_with_maps_owned(
+    global: CompactMpasMesh,
+    maps: &SubsetMaps,
+) -> io::Result<CompactMpasMesh> {
     let CompactMpasMesh {
         lat_cell: g_lat_cell,
         lon_cell: g_lon_cell,
@@ -504,28 +482,16 @@ pub(crate) fn subset_compact_mpas_mesh_in_cell_order_owned(
         edges_on_vertex: g_edges_on_vertex,
         cells_on_edge: g_cells_on_edge,
         vertices_on_edge: g_vertices_on_edge,
-        n_edges_on_edge: g_n_edges_on_edge,
-        edges_on_edge: g_edges_on_edge,
         area_cell: g_area_cell,
         area_triangle: g_area_triangle,
+        kite_cells_on_vertex: g_kite_cells_on_vertex,
         kite_areas_on_vertex: g_kite_areas_on_vertex,
         dv_edge: g_dv_edge,
         dc_edge: g_dc_edge,
         angle_edge: g_angle_edge,
-        weights_on_edge: g_weights_on_edge,
         mesh_density: g_mesh_density,
         nominal_min_dc,
-        error_segment: g_error_segment,
     } = global;
-
-    let (edges_on_edge, weights_on_edge) = remap_edges_and_weights_fixed_par(
-        &g_edges_on_edge,
-        &g_weights_on_edge,
-        &maps.kept_edges,
-        &maps.new_edge,
-    );
-    drop(g_edges_on_edge);
-    drop(g_weights_on_edge);
 
     let cells_on_cell = remap_i32_fixed_par(&g_cells_on_cell, &maps.kept_cells, &maps.new_cell);
     drop(g_cells_on_cell);
@@ -540,6 +506,9 @@ pub(crate) fn subset_compact_mpas_mesh_in_cell_order_owned(
     let edges_on_vertex =
         remap_i32_fixed_par(&g_edges_on_vertex, &maps.kept_vertices, &maps.new_edge);
     drop(g_edges_on_vertex);
+    let kite_cells_on_vertex =
+        remap_i32_fixed_par(&g_kite_cells_on_vertex, &maps.kept_vertices, &maps.new_cell);
+    drop(g_kite_cells_on_vertex);
     let cells_on_edge = remap_i32_pairs_par(&g_cells_on_edge, &maps.kept_edges, &maps.new_cell);
     drop(g_cells_on_edge);
     let vertices_on_edge =
@@ -584,8 +553,6 @@ pub(crate) fn subset_compact_mpas_mesh_in_cell_order_owned(
 
     let n_edges_on_cell = gather_i32_par(&g_n_edges_on_cell, &maps.kept_cells);
     drop(g_n_edges_on_cell);
-    let n_edges_on_edge = gather_i32_par(&g_n_edges_on_edge, &maps.kept_edges);
-    drop(g_n_edges_on_edge);
     let area_cell = gather_f64_par(&g_area_cell, &maps.kept_cells);
     drop(g_area_cell);
     let area_triangle = gather_f64_par(&g_area_triangle, &maps.kept_vertices);
@@ -598,8 +565,6 @@ pub(crate) fn subset_compact_mpas_mesh_in_cell_order_owned(
     drop(g_angle_edge);
     let mesh_density = gather_f64_par(&g_mesh_density, &maps.kept_cells);
     drop(g_mesh_density);
-    let error_segment = gather_f64_par(&g_error_segment, &maps.kept_edges);
-    drop(g_error_segment);
 
     Ok(CompactMpasMesh {
         lat_cell,
@@ -625,17 +590,14 @@ pub(crate) fn subset_compact_mpas_mesh_in_cell_order_owned(
         edges_on_vertex,
         cells_on_edge,
         vertices_on_edge,
-        n_edges_on_edge,
-        edges_on_edge,
         area_cell,
         area_triangle,
+        kite_cells_on_vertex,
         kite_areas_on_vertex,
         dv_edge,
         dc_edge,
         angle_edge,
-        weights_on_edge,
         mesh_density,
         nominal_min_dc,
-        error_segment,
     })
 }

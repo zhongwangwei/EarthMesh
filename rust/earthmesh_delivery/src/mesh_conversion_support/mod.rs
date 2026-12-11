@@ -7,7 +7,8 @@ pub use mesh_connectivity::{
     triangles_on_cell_one_based_from_mesh,
 };
 pub(crate) use netcdf_rows::{
-    enable_nofill, write_f64_fixed_rows, write_i32_fixed_rows, write_one_to_n_i32_chunked,
+    enable_nofill, put_f64_1d, put_f64_fixed_rows, put_i32_1d, put_i32_fixed_rows,
+    put_one_to_n_i32_chunked, write_one_to_n_i32_chunked, NETCDF_WRITE_CHUNK_ROWS,
 };
 pub use netcdf_rows::{
     f64_matrix_width, flatten_i32_rows, i32_matrix_from_flat, matrix_width, one_to_n_i32,

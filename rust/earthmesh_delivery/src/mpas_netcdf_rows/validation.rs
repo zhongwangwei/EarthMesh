@@ -118,6 +118,11 @@ pub(crate) fn validate_compact_mpas_mesh(mesh: &crate::CompactMpasMesh) -> io::R
         ("edges_on_vertex", mesh.edges_on_vertex.len(), n_vertices),
         ("area_triangle", mesh.area_triangle.len(), n_vertices),
         (
+            "kite_cells_on_vertex",
+            mesh.kite_cells_on_vertex.len(),
+            n_vertices,
+        ),
+        (
             "kite_areas_on_vertex",
             mesh.kite_areas_on_vertex.len(),
             n_vertices,
@@ -128,13 +133,9 @@ pub(crate) fn validate_compact_mpas_mesh(mesh: &crate::CompactMpasMesh) -> io::R
         ("z_edge", mesh.z_edge.len(), n_edges),
         ("cells_on_edge", mesh.cells_on_edge.len(), n_edges),
         ("vertices_on_edge", mesh.vertices_on_edge.len(), n_edges),
-        ("n_edges_on_edge", mesh.n_edges_on_edge.len(), n_edges),
-        ("edges_on_edge", mesh.edges_on_edge.len(), n_edges),
         ("dv_edge", mesh.dv_edge.len(), n_edges),
         ("dc_edge", mesh.dc_edge.len(), n_edges),
         ("angle_edge", mesh.angle_edge.len(), n_edges),
-        ("weights_on_edge", mesh.weights_on_edge.len(), n_edges),
-        ("error_segment", mesh.error_segment.len(), n_edges),
     ] {
         if actual != required {
             return Err(io::Error::new(

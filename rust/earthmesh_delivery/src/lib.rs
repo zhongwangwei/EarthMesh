@@ -180,9 +180,11 @@ pub use mpas_topology::{
 pub(crate) use mpas_topology::{
     validate_compact_mpas_mesh, zero_based_fixed_rows, zero_based_fixed_triplets,
 };
+#[cfg(test)]
+pub(crate) use mpas_unstructured_mesh_builders::build_compact_mpas_mesh_from_unstructured_one_based;
 pub(crate) use mpas_unstructured_mesh_builders::{
-    build_compact_mpas_mesh_from_open_parent_one_based,
-    build_compact_mpas_mesh_from_unstructured_one_based,
+    build_compact_mpas_mesh_from_open_parent_one_based_owned,
+    build_compact_mpas_mesh_from_unstructured_one_based_owned,
 };
 pub use mpas_unstructured_mesh_builders::{
     build_mpas_mesh_from_open_parent_one_based, build_mpas_mesh_from_unstructured_one_based,
@@ -220,7 +222,7 @@ fn parse_proc_status_kib(status: &str, key: &str) -> Option<u64> {
     })
 }
 
-pub(crate) fn format_cmrc_memory_suffix() -> String {
+pub fn format_cmrc_memory_suffix() -> String {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {

@@ -25,7 +25,6 @@ use earthmesh_mesh::get_edge_production_one_based;
 use earthmesh_mesh::lonlat_points_to_unit_xyz;
 use earthmesh_mesh::order_vertices_on_cell_by_shared_edges_one_based;
 use earthmesh_mesh::order_vertices_on_cell_one_based;
-use earthmesh_mesh::set_weights_on_edge_fixed_one_based;
 use earthmesh_mesh::set_weights_on_edge_one_based;
 use earthmesh_mesh::standardize_vertices_on_cell_rotation_one_based;
 use earthmesh_mesh::triangle_neighbors_from_cell_membership_one_based;
@@ -40,8 +39,9 @@ use std::io;
 use std::time::Instant;
 
 use super::placeholder_rows::{
-    normalize_mpas_placeholder_inputs_cow, normalized_mpas_output_trim_counts,
-    trim_compact_mpas_inserted_placeholder_rows, trim_mpas_inserted_placeholder_rows,
+    normalize_mpas_placeholder_inputs_cow, normalize_mpas_placeholder_inputs_owned,
+    normalized_mpas_output_trim_counts, trim_compact_mpas_inserted_placeholder_rows,
+    trim_mpas_inserted_placeholder_rows,
 };
 
 /// Build the in-memory payload produced by `MOD_mask_postproc.F90:MPAS_Mesh_Cal`
@@ -75,22 +75,35 @@ pub fn build_mpas_mesh_from_open_parent_one_based(
     build_mpas_mesh(mesh, cellwidth, nxp, step, true)
 }
 
+#[cfg(test)]
 pub(crate) fn build_compact_mpas_mesh_from_unstructured_one_based(
     mesh: &UnstructuredMesh,
     cellwidth: &[f64],
     nxp: usize,
     step: usize,
 ) -> io::Result<CompactMpasMesh> {
-    build_compact_mpas_mesh(mesh, cellwidth, nxp, step, false)
+    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_cow(mesh, cellwidth)?;
+    build_compact_mpas_mesh(mesh_cow, cellwidth_cow, nxp, step, false)
 }
 
-pub(crate) fn build_compact_mpas_mesh_from_open_parent_one_based(
-    mesh: &UnstructuredMesh,
+pub(crate) fn build_compact_mpas_mesh_from_unstructured_one_based_owned(
+    mesh: UnstructuredMesh,
     cellwidth: &[f64],
     nxp: usize,
     step: usize,
 ) -> io::Result<CompactMpasMesh> {
-    build_compact_mpas_mesh(mesh, cellwidth, nxp, step, true)
+    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_owned(mesh, cellwidth)?;
+    build_compact_mpas_mesh(mesh_cow, cellwidth_cow, nxp, step, false)
+}
+
+pub(crate) fn build_compact_mpas_mesh_from_open_parent_one_based_owned(
+    mesh: UnstructuredMesh,
+    cellwidth: &[f64],
+    nxp: usize,
+    step: usize,
+) -> io::Result<CompactMpasMesh> {
+    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_owned(mesh, cellwidth)?;
+    build_compact_mpas_mesh(mesh_cow, cellwidth_cow, nxp, step, true)
 }
 
 struct PreparedMpasBuild<'a> {
@@ -123,15 +136,14 @@ fn log_cmrc_phase(timing_enabled: bool, phase: &str, started: &mut Instant) {
 }
 
 fn prepare_mpas_build<'a>(
-    mesh: &'a UnstructuredMesh,
-    cellwidth: &'a [f64],
+    mesh_cow: Cow<'a, UnstructuredMesh>,
+    cellwidth_cow: Cow<'a, [f64]>,
     nxp: usize,
     step: usize,
     open: bool,
     timing_enabled: bool,
     phase_started: &mut Instant,
 ) -> io::Result<PreparedMpasBuild<'a>> {
-    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_cow(mesh, cellwidth)?;
     let (trim_cell_rows, trim_vertex_rows) = normalized_mpas_output_trim_counts(&mesh_cow);
     if matches!(mesh_cow, Cow::Owned(_)) {
         validate_unstructured_mesh(&mesh_cow)?;
@@ -385,9 +397,10 @@ fn build_mpas_mesh(
 ) -> io::Result<MpasMesh> {
     let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
     let mut phase_started = Instant::now();
+    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_cow(mesh, cellwidth)?;
     let mut prep = prepare_mpas_build(
-        mesh,
-        cellwidth,
+        mesh_cow,
+        cellwidth_cow,
         nxp,
         step,
         open,
@@ -515,9 +528,9 @@ fn build_mpas_mesh(
     Ok(mpas)
 }
 
-fn build_compact_mpas_mesh(
-    mesh: &UnstructuredMesh,
-    cellwidth: &[f64],
+fn build_compact_mpas_mesh<'a>(
+    mesh_cow: Cow<'a, UnstructuredMesh>,
+    cellwidth_cow: Cow<'a, [f64]>,
     nxp: usize,
     step: usize,
     open: bool,
@@ -525,39 +538,14 @@ fn build_compact_mpas_mesh(
     let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
     let mut phase_started = Instant::now();
     let mut prep = prepare_mpas_build(
-        mesh,
-        cellwidth,
+        mesh_cow,
+        cellwidth_cow,
         nxp,
         step,
         open,
         timing_enabled,
         &mut phase_started,
     )?;
-
-    let weighed_cells_on_edge =
-        weighed_cells_on_edge_cow(&prep.edge_output.cells_on_edge, &prep.n_edges_on_cell, open);
-    let weights = set_weights_on_edge_fixed_one_based(
-        &prep.area.area_cell,
-        &prep.edge_metrics.angle_edge,
-        &prep.edge_metrics.dc_edge,
-        &prep.edge_metrics.dv_edge,
-        &prep.area.kite_areas_on_vertex,
-        &prep.cell_connectivity.edges_on_cell,
-        &prep.cells_on_triangle,
-        weighed_cells_on_edge.as_ref(),
-        &prep.ordered_vertices_on_cell,
-        &prep.edge_output.vertices_on_edge,
-        &prep.n_edges_on_cell,
-    )
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "failed to compute MPAS weightsOnEdge payload",
-        )
-    })?;
-    drop(weighed_cells_on_edge);
-    prep.cells_on_triangle = Vec::new();
-    log_cmrc_phase(timing_enabled, "mpas_build_weights", &mut phase_started);
 
     let (x_vertex, y_vertex, z_vertex) = split_cartesian_components(&prep.vertices);
     prep.vertices = Vec::new();
@@ -592,6 +580,9 @@ fn build_compact_mpas_mesh(
     let edges_on_vertex =
         zero_based_fixed_triplets("edges_on_vertex", &prep.edge_output.edges_on_vertex)?;
     prep.edge_output.edges_on_vertex = Vec::new();
+    let kite_cells_on_vertex =
+        zero_based_fixed_triplets("kite_cells_on_vertex", &prep.cells_on_triangle)?;
+    prep.cells_on_triangle = Vec::new();
     let cells_on_edge = zero_based_pair_rows("cells_on_edge", &prep.edge_output.cells_on_edge)?;
     prep.edge_output.cells_on_edge = Vec::new();
     let vertices_on_edge =
@@ -622,18 +613,15 @@ fn build_compact_mpas_mesh(
         edges_on_vertex,
         cells_on_edge,
         vertices_on_edge,
-        n_edges_on_edge: weights.n_edges_on_edge,
-        edges_on_edge: weights.edges_on_edge,
         area_cell: prep.area.area_cell,
         area_triangle: prep.area.area_triangle,
+        kite_cells_on_vertex,
         kite_areas_on_vertex: prep.area.kite_areas_on_vertex,
         dv_edge: prep.edge_metrics.dv_edge,
         dc_edge: prep.edge_metrics.dc_edge,
         angle_edge: prep.edge_metrics.angle_edge,
-        weights_on_edge: weights.weights_on_edge,
         mesh_density,
         nominal_min_dc,
-        error_segment: weights.error_segment,
     };
     trim_compact_mpas_inserted_placeholder_rows(
         &mut mpas,
