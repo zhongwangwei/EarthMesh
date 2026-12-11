@@ -159,7 +159,36 @@ pub fn write_mpas_from_final_gridfile(
     output_dir: impl AsRef<Path>,
     format: earthmesh_project::ModelFormat,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
-    write_final_mpas(gridfile.as_ref(), None, output_dir.as_ref(), format)
+    write_final_mpas(
+        gridfile.as_ref(),
+        None,
+        output_dir.as_ref(),
+        format,
+        None,
+        None,
+        false,
+    )
+}
+
+/// Deliver an admitted global grid while reusing already-read/admitted
+/// `GridfileMeshPoints` so final delivery skips redundant NetCDF reads and
+/// duplicate closed-sphere topology validation.
+pub fn write_mpas_from_admitted_gridfile(
+    gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    points: crate::GridfileMeshPoints,
+    topology_verified: bool,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_final_mpas(
+        gridfile.as_ref(),
+        None,
+        output_dir.as_ref(),
+        format,
+        Some(points),
+        None,
+        topology_verified,
+    )
 }
 
 /// Deliver an exact whole-cell selection using an explicit parent: a closed
@@ -178,6 +207,29 @@ pub fn write_mpas_from_final_gridfile_with_parent(
         Some(parent_gridfile.as_ref()),
         output_dir.as_ref(),
         format,
+        None,
+        None,
+        false,
+    )
+}
+
+/// Deliver an exact whole-cell selection with an explicit parent while reusing
+/// already-read `GridfileMeshPoints` for the selected gridfile.
+pub fn write_mpas_from_admitted_gridfile_with_parent(
+    gridfile: impl AsRef<Path>,
+    parent_gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    selected_points: crate::GridfileMeshPoints,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_final_mpas(
+        gridfile.as_ref(),
+        Some(parent_gridfile.as_ref()),
+        output_dir.as_ref(),
+        format,
+        None,
+        Some(selected_points),
+        false,
     )
 }
 
@@ -186,6 +238,9 @@ fn write_final_mpas(
     parent: Option<&Path>,
     output_dir: &Path,
     format: earthmesh_project::ModelFormat,
+    preloaded_source: Option<crate::GridfileMeshPoints>,
+    preloaded_selected: Option<crate::GridfileMeshPoints>,
+    source_topology_verified: bool,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     use crate::atomic_output::{publish_artifacts, validate_output_path};
     use earthmesh_project::ModelFormat;
@@ -221,11 +276,25 @@ fn write_final_mpas(
         None => None,
     };
     let (selection, points) = {
-        let points = crate::read_gridfile_mesh_points(source)?;
-        validate_final_mpas_topology(&points, open_sites.is_none())?;
+        let points = match preloaded_source {
+            Some(points) => {
+                if !source_topology_verified {
+                    validate_final_mpas_topology(&points, open_sites.is_none())?;
+                }
+                points
+            }
+            None => {
+                let points = crate::read_gridfile_mesh_points(source)?;
+                validate_final_mpas_topology(&points, open_sites.is_none())?;
+                points
+            }
+        };
         let selection = if parent.is_some() {
             let selected_context = required_mpas_context(gridfile)?;
-            let selected_points = crate::read_gridfile_mesh_points(gridfile)?;
+            let selected_points = match preloaded_selected {
+                Some(selected_points) => selected_points,
+                None => crate::read_gridfile_mesh_points(gridfile)?,
+            };
             validate_final_mpas_topology(&selected_points, false)?;
             let rows = crate::gridfile_lineage::verify_whole_cell_lineage(
                 source,

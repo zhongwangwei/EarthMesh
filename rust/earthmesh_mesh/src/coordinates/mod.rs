@@ -1,6 +1,7 @@
 use std::io;
 
 use earthmesh_core::{deg_to_rad, rad_to_deg};
+use rayon::prelude::*;
 
 /// Earth-centered Cartesian point using the same axis convention as `mkgrd.F90`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,7 +65,7 @@ pub fn lonlat_degrees_to_unit_xyz(lonlat: LonLatDegrees) -> CartesianPoint {
 /// Batch port of `MOD_grid_preprocess:lonlat2xyz`, preserving input order.
 pub fn lonlat_points_to_unit_xyz(points: &[LonLatDegrees]) -> Vec<CartesianPoint> {
     points
-        .iter()
+        .par_iter()
         .copied()
         .map(lonlat_degrees_to_unit_xyz)
         .collect()

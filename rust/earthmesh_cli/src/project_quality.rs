@@ -175,6 +175,7 @@ pub fn write_project_quality_report_with_namelist(
 ) -> Result<earthmesh_quality::MeshQualityReport, String> {
     let spec = project_final_admission_spec(project)?;
     write_quality_report_impl(&spec, gridfile, gridfile, out_dir, target_namelist, false)
+        .map(|(report, _)| report)
 }
 
 /// Final admission for a selected gridfile, after algorithm selection and
@@ -188,6 +189,7 @@ pub fn admit_final_gridfile(
     target_namelist: Option<&Path>,
 ) -> Result<earthmesh_quality::MeshQualityReport, String> {
     write_quality_report_impl(spec, gridfile, gridfile, out_dir, target_namelist, true)
+        .map(|(report, _)| report)
 }
 
 pub(crate) fn admit_staged_final_gridfile(
@@ -196,6 +198,22 @@ pub(crate) fn admit_staged_final_gridfile(
     published: &Path,
     out_dir: &Path,
 ) -> Result<earthmesh_quality::MeshQualityReport, String> {
+    write_quality_report_impl(spec, staged, published, out_dir, None, true)
+        .map(|(report, _)| report)
+}
+
+pub(crate) fn admit_staged_final_gridfile_with_points(
+    spec: &FinalAdmissionSpec,
+    staged: &Path,
+    published: &Path,
+    out_dir: &Path,
+) -> Result<
+    (
+        earthmesh_quality::MeshQualityReport,
+        crate::GridfileMeshPoints,
+    ),
+    String,
+> {
     write_quality_report_impl(spec, staged, published, out_dir, None, true)
 }
 
@@ -402,7 +420,13 @@ fn write_quality_report_impl(
     out_dir: &Path,
     target_namelist: Option<&Path>,
     final_admission: bool,
-) -> Result<earthmesh_quality::MeshQualityReport, String> {
+) -> Result<
+    (
+        earthmesh_quality::MeshQualityReport,
+        crate::GridfileMeshPoints,
+    ),
+    String,
+> {
     let mesh = crate::grid_quality_pipeline::read_gridfile_mesh_points(gridfile)
         .map_err(|err| format!("project quality read {}: {err}", gridfile.display()))?;
     let mut input = match spec.cell_kind {
@@ -592,7 +616,7 @@ fn write_quality_report_impl(
             out_dir.join("quality_summary.json").display()
         )
     })?;
-    Ok(report)
+    Ok((report, mesh))
 }
 
 #[cfg(test)]

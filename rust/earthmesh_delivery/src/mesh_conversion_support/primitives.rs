@@ -1,6 +1,7 @@
 use std::io;
 
 use earthmesh_mesh::{CartesianPoint, LonLatDegrees};
+use rayon::prelude::*;
 
 use crate::{LonLatPoint, MaskPostprocLayout};
 
@@ -220,7 +221,7 @@ pub fn usize_to_i32(name: &str, value: usize) -> io::Result<i32> {
 
 pub fn lonlat_degrees_from_points(points: &[LonLatPoint]) -> Vec<LonLatDegrees> {
     points
-        .iter()
+        .par_iter()
         .map(|point| LonLatDegrees {
             lon_degrees: point.lon,
             lat_degrees: point.lat,
@@ -229,23 +230,24 @@ pub fn lonlat_degrees_from_points(points: &[LonLatPoint]) -> Vec<LonLatDegrees> 
 }
 
 pub fn split_cartesian_components(points: &[CartesianPoint]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut x = Vec::with_capacity(points.len());
-    let mut y = Vec::with_capacity(points.len());
-    let mut z = Vec::with_capacity(points.len());
-    for point in points {
-        x.push(point.x);
-        y.push(point.y);
-        z.push(point.z);
-    }
+    let (x, (y, z)) = rayon::join(
+        || points.par_iter().map(|point| point.x).collect(),
+        || {
+            rayon::join(
+                || points.par_iter().map(|point| point.y).collect(),
+                || points.par_iter().map(|point| point.z).collect(),
+            )
+        },
+    );
     (x, y, z)
 }
 
 pub fn scale_cartesian_points_by_earth_radius(points: &mut [CartesianPoint]) {
-    for point in points {
+    points.par_iter_mut().for_each(|point| {
         point.x *= earthmesh_core::EARTH_RADIUS_METERS;
         point.y *= earthmesh_core::EARTH_RADIUS_METERS;
         point.z *= earthmesh_core::EARTH_RADIUS_METERS;
-    }
+    });
 }
 
 pub fn rad_to_deg(radians: f64) -> f64 {
@@ -264,7 +266,7 @@ pub fn normalize_degrees(mut degrees: f64) -> f64 {
 
 pub fn usize_values_to_i32(name: &str, values: &[usize]) -> io::Result<Vec<i32>> {
     values
-        .iter()
+        .par_iter()
         .map(|&value| usize_to_i32(name, value))
         .collect()
 }

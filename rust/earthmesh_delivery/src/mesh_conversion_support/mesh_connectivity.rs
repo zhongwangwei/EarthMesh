@@ -1,12 +1,14 @@
 use std::io;
 
+use rayon::prelude::*;
+
 use crate::UnstructuredMesh;
 
 pub fn cells_on_triangle_one_based_from_mesh(
     mesh: &UnstructuredMesh,
 ) -> io::Result<Vec<[usize; 3]>> {
     mesh.m_to_w
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(row_idx, row)| {
             let mut out = [0usize; 3];
@@ -37,36 +39,40 @@ pub fn cells_on_triangle_one_based_from_mesh(
 pub fn triangles_on_cell_one_based_from_mesh(
     mesh: &UnstructuredMesh,
 ) -> io::Result<Vec<Vec<usize>>> {
-    let mut rows = Vec::with_capacity(mesh.w_to_m.len());
-    for (row_idx, row) in mesh.w_to_m.iter().enumerate() {
-        let mut out = Vec::with_capacity(row.len());
-        for (slot, value) in row.iter().copied().enumerate() {
-            if value < 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("w_to_m row {row_idx} slot {slot} has negative triangle id {value}"),
-                ));
+    mesh.w_to_m
+        .par_iter()
+        .enumerate()
+        .map(|(row_idx, row)| {
+            let mut out = Vec::with_capacity(row.len());
+            for (slot, value) in row.iter().copied().enumerate() {
+                if value < 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "w_to_m row {row_idx} slot {slot} has negative triangle id {value}"
+                        ),
+                    ));
+                }
+                let value = value as usize;
+                if value >= mesh.m_points.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "w_to_m row {row_idx} canonicals triangle id {value}, but only {} triangle rows exist",
+                            mesh.m_points.len()
+                        ),
+                    ));
+                }
+                out.push(value);
             }
-            let value = value as usize;
-            if value >= mesh.m_points.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "w_to_m row {row_idx} canonicals triangle id {value}, but only {} triangle rows exist",
-                        mesh.m_points.len()
-                    ),
-                ));
-            }
-            out.push(value);
-        }
-        rows.push(out);
-    }
-    Ok(rows)
+            Ok(out)
+        })
+        .collect()
 }
 
 pub fn n_edges_on_cell_usize_from_mesh(mesh: &UnstructuredMesh) -> io::Result<Vec<usize>> {
     mesh.n_w_to_m
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(idx, value)| {
             if *value < 0 {

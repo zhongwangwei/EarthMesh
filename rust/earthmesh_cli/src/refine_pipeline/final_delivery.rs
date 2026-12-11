@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 #[doc(hidden)]
@@ -127,38 +128,69 @@ pub fn run_refine_pipeline_with_delivery(
         earthmesh_project::MeshCellKind::Hex
     };
     let mut quality = None;
+    let mut admitted_points = None;
     let mut skipped_reason = None;
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
     if !cartesian {
+        let admission_started = Instant::now();
         for (index, (source, full_sphere)) in checks.iter().enumerate() {
             let diagnostics = if index == 0 {
                 quality_dir.clone()
             } else {
                 scratch.join("checked_auxiliary").join(index.to_string())
             };
-            let result = crate::project_quality::admit_staged_final_gridfile(
-                &crate::project_quality::FinalAdmissionSpec {
-                    cell_kind,
-                    land_surface: config.mesh_type.trim() == "landmesh",
-                    expected_euler_characteristic: full_sphere.then_some(2),
-                    thresholds: earthmesh_quality::QualityThresholds::default(),
-                    repair_level_cap: None,
-                },
-                source,
-                &files[source],
-                &diagnostics,
-            )
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if index == 0 {
+            let spec = crate::project_quality::FinalAdmissionSpec {
+                cell_kind,
+                land_surface: config.mesh_type.trim() == "landmesh",
+                expected_euler_characteristic: full_sphere.then_some(2),
+                thresholds: earthmesh_quality::QualityThresholds::default(),
+                repair_level_cap: None,
+            };
+            if index == 0 && models.is_empty() {
+                let (result, points) =
+                    crate::project_quality::admit_staged_final_gridfile_with_points(
+                        &spec,
+                        source,
+                        &files[source],
+                        &diagnostics,
+                    )
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 quality = Some(result);
+                admitted_points = Some(points);
+            } else {
+                let result = crate::project_quality::admit_staged_final_gridfile(
+                    &spec,
+                    source,
+                    &files[source],
+                    &diagnostics,
+                )
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if index == 0 {
+                    quality = Some(result);
+                }
             }
         }
+        if timing_enabled {
+            eprintln!(
+                "earthmesh_cli: cmrc_timing phase=final_admission elapsed_ms={}",
+                admission_started.elapsed().as_millis()
+            );
+        }
         if models.is_empty() {
+            let delivery_started = Instant::now();
             let (generated, reason) = super::model_delivery::write_available_models(
                 &config,
                 &native,
                 parent.as_deref(),
                 quality.as_ref().unwrap(),
+                admitted_points,
             )?;
+            if timing_enabled {
+                eprintln!(
+                    "earthmesh_cli: cmrc_timing phase=model_delivery elapsed_ms={}",
+                    delivery_started.elapsed().as_millis()
+                );
+            }
             skipped_reason = reason;
             for (role, mut path) in generated {
                 collect_path(&mut path, &scratch, &file_dir, &mut files)?;

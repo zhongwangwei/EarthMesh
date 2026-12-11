@@ -20,6 +20,7 @@ pub(super) fn write_available_models(
     gridfile: &Path,
     parent: Option<&Path>,
     quality: &MeshQualityReport,
+    admitted_points: Option<crate::GridfileMeshPoints>,
 ) -> io::Result<(BTreeMap<&'static str, PathBuf>, Option<&'static str>)> {
     if legacy_unset(config.output_format.trim()) {
         return Ok((
@@ -40,7 +41,13 @@ pub(super) fn write_available_models(
 
     match (target.cell, target.model_format) {
         (MeshCellKind::Hex, ModelFormat::Mpas | ModelFormat::MpasOcean | ModelFormat::MpasSimple) => {
-            write_mpas_models(gridfile, parent, quality, target.model_format)
+            write_mpas_models(
+                gridfile,
+                parent,
+                quality,
+                target.model_format,
+                admitted_points,
+            )
         }
         (MeshCellKind::Tri, ModelFormat::Fvcom) => write_fvcom_model(gridfile, quality),
         (MeshCellKind::Tri, ModelFormat::Icon) => write_icon_model(config, gridfile, parent, quality),
@@ -57,6 +64,7 @@ fn write_mpas_models(
     parent: Option<&Path>,
     quality: &MeshQualityReport,
     format: ModelFormat,
+    admitted_points: Option<crate::GridfileMeshPoints>,
 ) -> io::Result<(BTreeMap<&'static str, PathBuf>, Option<&'static str>)> {
     if crate::mpas_gridfile_context::read_mpas_gridfile_context(gridfile)?.is_none() {
         return Ok((
@@ -88,12 +96,34 @@ fn write_mpas_models(
     }
 
     let output = standard_output_dir(gridfile, "MPAS")?;
-    let (mesh, graph) = if let Some(parent) = parent {
-        crate::mpas_gridfile_writers::write_mpas_from_final_gridfile_with_parent(
-            gridfile, parent, &output, format,
-        )?
-    } else {
-        crate::mpas_gridfile_writers::write_mpas_from_final_gridfile(gridfile, &output, format)?
+    let topology_verified = quality.topology.boundary_edge_count == 0
+        && quality.topology.euler_characteristic == 2
+        && quality.topology.connected_component_count == 1
+        && !quality
+            .topology_issues
+            .iter()
+            .any(|issue| issue.severity == earthmesh_quality::topology::Severity::Fail);
+    let (mesh, graph) = match (parent, admitted_points) {
+        (Some(parent), Some(points)) => {
+            crate::mpas_gridfile_writers::write_mpas_from_admitted_gridfile_with_parent(
+                gridfile, parent, &output, format, points,
+            )?
+        }
+        (Some(parent), None) => {
+            crate::mpas_gridfile_writers::write_mpas_from_final_gridfile_with_parent(
+                gridfile, parent, &output, format,
+            )?
+        }
+        (None, Some(points)) => crate::mpas_gridfile_writers::write_mpas_from_admitted_gridfile(
+            gridfile,
+            &output,
+            format,
+            points,
+            topology_verified,
+        )?,
+        (None, None) => {
+            crate::mpas_gridfile_writers::write_mpas_from_final_gridfile(gridfile, &output, format)?
+        }
     };
     let mut artifacts = BTreeMap::from([("mpas_mesh_input", mesh)]);
     if let Some(graph) = graph {
@@ -295,9 +325,14 @@ mod tests {
     fn legacy_atmos_alias_and_unset_grid_defaults_are_native_only_when_format_unset() {
         let mut config = config("/tmp", "/tmp");
         config.mesh_type = "atmos".to_string();
-        let (artifacts, reason) =
-            write_available_models(&config, Path::new("/no/such/native.nc4"), None, &quality(0))
-                .unwrap();
+        let (artifacts, reason) = write_available_models(
+            &config,
+            Path::new("/no/such/native.nc4"),
+            None,
+            &quality(0),
+            None,
+        )
+        .unwrap();
         assert!(artifacts.is_empty());
         assert_eq!(
             reason,
@@ -317,9 +352,14 @@ mod tests {
     fn defer_model_exports_returns_native_only_reason_without_touching_gridfile() {
         let mut config = config("hex", "MPAS");
         config.defer_model_exports = true;
-        let (artifacts, reason) =
-            write_available_models(&config, Path::new("/no/such/native.nc4"), None, &quality(0))
-                .unwrap();
+        let (artifacts, reason) = write_available_models(
+            &config,
+            Path::new("/no/such/native.nc4"),
+            None,
+            &quality(0),
+            None,
+        )
+        .unwrap();
         assert!(artifacts.is_empty());
         assert_eq!(
             reason,
@@ -334,6 +374,7 @@ mod tests {
             Path::new("/no/such/native.nc4"),
             None,
             &quality(0),
+            None,
         )
         .unwrap();
         assert!(artifacts.is_empty());
@@ -354,7 +395,8 @@ mod tests {
         let gridfile = root.join("native.nc4");
         netcdf::create(&gridfile).unwrap().close().unwrap();
         let (artifacts, reason) =
-            write_available_models(&config("hex", "MPAS"), &gridfile, None, &quality(0)).unwrap();
+            write_available_models(&config("hex", "MPAS"), &gridfile, None, &quality(0), None)
+                .unwrap();
         assert!(artifacts.is_empty());
         assert_eq!(
             reason,

@@ -1,6 +1,7 @@
 use std::io;
 use std::path::Path;
 
+use crate::mesh_conversion_support::enable_nofill;
 use crate::{
     lat_values, lon_values, netcdf_to_io_error, unstructured_dimc, validate_unstructured_mesh,
     GridfileMetadataSlices, UnstructuredMesh, UnstructuredMeshWriteReport,
@@ -20,6 +21,9 @@ fn write_f64_points_chunked(
     let mut var = file
         .add_variable::<f64>(name, &[dim])
         .map_err(netcdf_to_io_error)?;
+    if !points.is_empty() {
+        enable_nofill(&mut var);
+    }
     for start in (0..points.len()).step_by(WRITE_CHUNK_ROWS) {
         let end = (start + WRITE_CHUNK_ROWS).min(points.len());
         var.put_values(&extract(&points[start..end]), start..end)
@@ -118,6 +122,9 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
         let mut var = file
             .add_variable::<i32>("itab_m%iw", &["sjx_points", "dimb"])
             .map_err(netcdf_to_io_error)?;
+        if !mesh.m_to_w.is_empty() {
+            enable_nofill(&mut var);
+        }
         for start in (0..mesh.m_to_w.len()).step_by(WRITE_CHUNK_ROWS) {
             let end = (start + WRITE_CHUNK_ROWS).min(mesh.m_to_w.len());
             var.put_values(&flatten_m_to_w(&mesh.m_to_w[start..end]), (start..end, ..))
@@ -129,6 +136,9 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
             .add_variable::<i32>("itab_w%im", &["lbx_points", "dimc"])
             .map_err(netcdf_to_io_error)?;
         if dimc > 0 {
+            if !mesh.w_to_m.is_empty() {
+                enable_nofill(&mut var);
+            }
             for start in (0..mesh.w_to_m.len()).step_by(WRITE_CHUNK_ROWS) {
                 let end = (start + WRITE_CHUNK_ROWS).min(mesh.w_to_m.len());
                 var.put_values(
@@ -143,6 +153,9 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
         let mut var = file
             .add_variable::<i32>("n_ngrwm", &["lbx_points"])
             .map_err(netcdf_to_io_error)?;
+        if !mesh.n_w_to_m.is_empty() {
+            enable_nofill(&mut var);
+        }
         var.put_values(&mesh.n_w_to_m, ..)
             .map_err(netcdf_to_io_error)?;
     }
@@ -174,6 +187,9 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
             let mut var = file
                 .add_variable::<i32>(name, &[dimension])
                 .map_err(netcdf_to_io_error)?;
+            if !values.is_empty() {
+                enable_nofill(&mut var);
+            }
             var.put_values(values, ..).map_err(netcdf_to_io_error)?;
         }
     }
@@ -185,6 +201,9 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
             let mut var = file
                 .add_variable::<i64>(name, &[dimension])
                 .map_err(netcdf_to_io_error)?;
+            if !values.is_empty() {
+                enable_nofill(&mut var);
+            }
             var.put_values(values, ..).map_err(netcdf_to_io_error)?;
         }
     }

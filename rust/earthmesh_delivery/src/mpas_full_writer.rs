@@ -1,4 +1,4 @@
-use crate::mesh_conversion_support::write_one_to_n_i32_chunked;
+use crate::mesh_conversion_support::{enable_nofill, write_one_to_n_i32_chunked};
 use crate::netcdf_to_io_error;
 use crate::validate_mpas_mesh;
 use crate::write_f64_1d;
@@ -440,6 +440,7 @@ fn write_scaled_f64_1d(
     if values.is_empty() {
         return Ok(());
     }
+    enable_nofill(&mut var);
     let mut buf = Vec::with_capacity(MPAS_WRITE_CHUNK_ROWS.min(values.len()));
     for start in (0..values.len()).step_by(MPAS_WRITE_CHUNK_ROWS) {
         let end = (start + MPAS_WRITE_CHUNK_ROWS).min(values.len());
@@ -471,6 +472,7 @@ fn write_scaled_f64_matrix_rows(
     if width == 0 {
         return Ok(());
     }
+    enable_nofill(&mut var);
     let mut buf = Vec::with_capacity(MPAS_WRITE_CHUNK_ROWS.min(rows.len()) * width);
     for start in (0..rows.len()).step_by(MPAS_WRITE_CHUNK_ROWS) {
         let end = (start + MPAS_WRITE_CHUNK_ROWS).min(rows.len());

@@ -1,5 +1,4 @@
 use crate::cells_on_triangle_one_based_from_mesh;
-use crate::get_edge_from_unstructured_mesh;
 use crate::lonlat_degrees_from_points;
 use crate::mpas_lat_lon_radians;
 use crate::n_edges_on_cell_usize_from_mesh;
@@ -18,15 +17,18 @@ use earthmesh_mesh::connect_on_cell_one_based;
 use earthmesh_mesh::edge_distance_angle_one_based;
 use earthmesh_mesh::get_area_production_one_based;
 use earthmesh_mesh::get_area_unit_one_based;
+use earthmesh_mesh::get_edge_production_one_based;
 use earthmesh_mesh::lonlat_points_to_unit_xyz;
 use earthmesh_mesh::order_vertices_on_cell_by_shared_edges_one_based;
 use earthmesh_mesh::order_vertices_on_cell_one_based;
 use earthmesh_mesh::set_weights_on_edge_one_based;
 use earthmesh_mesh::standardize_vertices_on_cell_rotation_one_based;
+use earthmesh_mesh::triangle_neighbors_from_cell_membership_one_based;
 use earthmesh_mesh::GetAreaUnitInput;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io;
+use std::time::Instant;
 
 use super::placeholder_rows::{
     normalize_mpas_placeholder_inputs_cow, normalized_mpas_output_trim_counts,
@@ -71,6 +73,17 @@ fn build_mpas_mesh(
     step: usize,
     open: bool,
 ) -> io::Result<MpasMesh> {
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let log_phase = |phase: &str, started: &mut Instant| {
+        if timing_enabled {
+            eprintln!(
+                "earthmesh_delivery: cmrc_timing phase={phase} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            *started = Instant::now();
+        }
+    };
+    let mut phase_started = Instant::now();
     let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_cow(mesh, cellwidth)?;
     let (trim_cell_rows, trim_vertex_rows) = normalized_mpas_output_trim_counts(&mesh_cow);
     if matches!(mesh_cow, Cow::Owned(_)) {
@@ -107,12 +120,39 @@ fn build_mpas_mesh(
     let n_edges_on_cell = n_edges_on_cell_usize_from_mesh(&mesh_cow)?;
     let triangle_lonlat = lonlat_degrees_from_points(&mesh_cow.m_points);
     let cell_lonlat = lonlat_degrees_from_points(&mesh_cow.w_points);
-    let edge_output = get_edge_from_unstructured_mesh(&mesh_cow)?;
     drop(mesh_cow);
+    log_phase("mpas_build_prepare", &mut phase_started);
+
+    let triangle_neighbors = triangle_neighbors_from_cell_membership_one_based(
+        &cells_on_triangle,
+        &vertices_on_cell,
+        &n_edges_on_cell,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to derive triangle neighbors for GetEdge adapter",
+        )
+    })?;
+    let edge_output = get_edge_production_one_based(
+        &triangle_neighbors,
+        &cells_on_triangle,
+        &triangle_lonlat,
+        &cell_lonlat,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to run GetEdge production adapter from unstructured mesh",
+        )
+    })?;
+    drop(triangle_neighbors);
+    log_phase("mpas_build_get_edge", &mut phase_started);
 
     let vertices = lonlat_points_to_unit_xyz(&triangle_lonlat);
     let cells = lonlat_points_to_unit_xyz(&cell_lonlat);
     let edge_points = lonlat_points_to_unit_xyz(&edge_output.edge_points);
+    log_phase("mpas_build_unit_xyz", &mut phase_started);
 
     let ordered_vertices_on_cell =
         order_vertices_on_cell_one_based(&cells, &vertices, &vertices_on_cell, &n_edges_on_cell)
@@ -161,6 +201,7 @@ fn build_mpas_mesh(
         )
     })?;
     drop(vertices_on_cell);
+    log_phase("mpas_build_connectivity", &mut phase_started);
 
     let area_input = GetAreaUnitInput {
         vertices: &vertices,
@@ -185,19 +226,20 @@ fn build_mpas_mesh(
             "failed to compute MPAS area payload from unstructured mesh",
         )
     })?;
+    log_phase("mpas_build_area", &mut phase_started);
 
     let lon_edge_degrees = edge_output
         .edge_points
-        .iter()
+        .par_iter()
         .map(|point| point.lon_degrees)
         .collect::<Vec<_>>();
     let lat_edge_degrees = edge_output
         .edge_points
-        .iter()
+        .par_iter()
         .map(|point| point.lat_degrees)
         .collect::<Vec<_>>();
     let lat_vertex_degrees = triangle_lonlat
-        .iter()
+        .par_iter()
         .map(|point| point.lat_degrees)
         .collect::<Vec<_>>();
     let edge_metrics = edge_distance_angle_one_based(
@@ -219,6 +261,7 @@ fn build_mpas_mesh(
     drop(lon_edge_degrees);
     drop(lat_edge_degrees);
     drop(lat_vertex_degrees);
+    log_phase("mpas_build_edge_angle", &mut phase_started);
 
     // An open site has no cell to weigh: its edges are left without weights,
     // as an edge with no second cell is.
@@ -226,7 +269,7 @@ fn build_mpas_mesh(
         Cow::Owned(
             edge_output
                 .cells_on_edge
-                .iter()
+                .par_iter()
                 .map(|cells| cells.map(|cell| if n_edges_on_cell[cell] == 0 { 0 } else { cell }))
                 .collect::<Vec<_>>(),
         )
@@ -254,6 +297,7 @@ fn build_mpas_mesh(
     })?;
     drop(weighed_cells_on_edge);
     drop(cells_on_triangle);
+    log_phase("mpas_build_weights", &mut phase_started);
 
     let (x_vertex, y_vertex, z_vertex) = split_cartesian_components(&vertices);
     drop(vertices);
@@ -364,5 +408,6 @@ fn build_mpas_mesh(
     if !open {
         validate_mpas_mesh(&mpas)?;
     }
+    log_phase("mpas_build_pack", &mut phase_started);
     Ok(mpas)
 }
