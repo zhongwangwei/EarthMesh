@@ -1,4 +1,5 @@
 use crate::MpasMesh;
+use rayon::prelude::*;
 use std::io;
 
 /// Subset a global [`MpasMesh`] to the cells selected by `keep_cell`, producing
@@ -19,12 +20,23 @@ pub fn subset_mpas_mesh(global: &MpasMesh, keep_cell: &[bool]) -> io::Result<Mpa
     subset_mpas_mesh_in_cell_order(global, &cells)
 }
 
-/// Preserve the supplied physical cell order while reindexing regional connectivity.
-/// As with the mask adapter, `global` must be a valid one-based MPAS mesh.
-pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io::Result<MpasMesh> {
-    let nc = global.lat_cell.len();
-    let nv = global.lat_vertex.len();
-    let ne = global.lat_edge.len();
+struct SubsetMaps {
+    new_cell: Vec<usize>,
+    new_vertex: Vec<usize>,
+    new_edge: Vec<usize>,
+    kept_cells: Vec<usize>,
+    kept_vertices: Vec<usize>,
+    kept_edges: Vec<usize>,
+}
+
+fn compute_subset_maps(
+    nc: usize,
+    nv: usize,
+    ne: usize,
+    cells_on_vertex: &[Vec<i32>],
+    cells_on_edge: &[[i32; 2]],
+    cells: &[usize],
+) -> io::Result<SubsetMaps> {
     let mut new_cell = vec![0usize; nc];
     for (i, &c) in cells.iter().enumerate() {
         if c == 0 || c >= nc || new_cell[c] != 0 {
@@ -39,7 +51,7 @@ pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io:
     let mut new_vertex = vec![0usize; nv];
     let mut kept_vertices = Vec::new();
     for v in 1..nv {
-        if global.cells_on_vertex[v]
+        if cells_on_vertex[v]
             .iter()
             .any(|&c| c > 0 && new_cell[c as usize] != 0)
         {
@@ -50,7 +62,7 @@ pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io:
     let mut new_edge = vec![0usize; ne];
     let mut kept_edges = Vec::new();
     for e in 1..ne {
-        if global.cells_on_edge[e]
+        if cells_on_edge[e]
             .iter()
             .any(|&c| c > 0 && new_cell[c as usize] != 0)
         {
@@ -58,107 +70,328 @@ pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io:
             kept_edges.push(e);
         }
     }
+    Ok(SubsetMaps {
+        new_cell,
+        new_vertex,
+        new_edge,
+        kept_cells,
+        kept_vertices,
+        kept_edges,
+    })
+}
 
-    let remap = |v: i32, map: &[usize]| -> i32 {
-        if v <= 0 {
-            0
-        } else {
-            map[v as usize] as i32
-        }
-    };
-    let gather_f64 = |src: &[f64], kept: &[usize]| {
-        let mut out = Vec::with_capacity(kept.len() + 1);
-        out.push(src[0]);
-        out.extend(kept.iter().map(|&i| src[i]));
-        out
-    };
-
-    let cell_f64 = |src: &[f64]| gather_f64(src, &kept_cells);
-    let mut cells_on_cell = vec![global.cells_on_cell[0].clone()];
-    let mut vertices_on_cell = vec![global.vertices_on_cell[0].clone()];
-    let mut edges_on_cell = vec![global.edges_on_cell[0].clone()];
-    let mut n_edges_on_cell = vec![global.n_edges_on_cell[0]];
-    for &c in &kept_cells {
-        cells_on_cell.push(
-            global.cells_on_cell[c]
-                .iter()
-                .map(|&x| remap(x, &new_cell))
-                .collect(),
-        );
-        vertices_on_cell.push(
-            global.vertices_on_cell[c]
-                .iter()
-                .map(|&x| remap(x, &new_vertex))
-                .collect(),
-        );
-        edges_on_cell.push(
-            global.edges_on_cell[c]
-                .iter()
-                .map(|&x| remap(x, &new_edge))
-                .collect(),
-        );
-        n_edges_on_cell.push(global.n_edges_on_cell[c]);
+#[inline]
+fn remap_id(v: i32, map: &[usize]) -> i32 {
+    if v <= 0 {
+        0
+    } else {
+        map[v as usize] as i32
     }
+}
 
-    let mut cells_on_vertex = vec![global.cells_on_vertex[0].clone()];
-    let mut edges_on_vertex = vec![global.edges_on_vertex[0].clone()];
-    let mut kite_areas_on_vertex = vec![global.kite_areas_on_vertex[0].clone()];
-    for &v in &kept_vertices {
-        cells_on_vertex.push(
-            global.cells_on_vertex[v]
-                .iter()
-                .map(|&x| remap(x, &new_cell))
-                .collect(),
-        );
-        edges_on_vertex.push(
-            global.edges_on_vertex[v]
-                .iter()
-                .map(|&x| remap(x, &new_edge))
-                .collect(),
-        );
-        kite_areas_on_vertex.push(global.kite_areas_on_vertex[v].clone());
-    }
+fn gather_f64_par(src: &[f64], kept: &[usize]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    out.push(src[0]);
+    out.par_extend(kept.par_iter().map(|&i| src[i]));
+    out
+}
 
-    let mut cells_on_edge = vec![global.cells_on_edge[0]];
-    let mut vertices_on_edge = vec![global.vertices_on_edge[0]];
-    let mut edges_on_edge = vec![global.edges_on_edge[0].clone()];
-    let mut weights_on_edge = vec![global.weights_on_edge[0].clone()];
-    let mut n_edges_on_edge = vec![global.n_edges_on_edge[0]];
-    for &e in &kept_edges {
-        let coe = global.cells_on_edge[e];
-        cells_on_edge.push([remap(coe[0], &new_cell), remap(coe[1], &new_cell)]);
-        let voe = global.vertices_on_edge[e];
-        vertices_on_edge.push([remap(voe[0], &new_vertex), remap(voe[1], &new_vertex)]);
-        let eoe: Vec<i32> = global.edges_on_edge[e]
+fn gather_i32_par(src: &[i32], kept: &[usize]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    out.push(src[0]);
+    out.par_extend(kept.par_iter().map(|&i| src[i]));
+    out
+}
+
+fn remap_i32_rows_par(src: &[Vec<i32>], kept: &[usize], map: &[usize]) -> Vec<Vec<i32>> {
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    out.push(src[0].clone());
+    out.par_extend(kept.par_iter().map(|&idx| {
+        src[idx]
             .iter()
-            .map(|&x| remap(x, &new_edge))
-            .collect();
-        let woe: Vec<f64> = global.weights_on_edge[e]
-            .iter()
-            .zip(eoe.iter())
-            .map(|(&w, &edge)| if edge == 0 { 0.0 } else { w })
-            .collect();
+            .map(|&x| remap_id(x, map))
+            .collect::<Vec<_>>()
+    }));
+    out
+}
+
+fn gather_f64_rows_par(src: &[Vec<f64>], kept: &[usize]) -> Vec<Vec<f64>> {
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    out.push(src[0].clone());
+    out.par_extend(kept.par_iter().map(|&idx| src[idx].clone()));
+    out
+}
+
+fn remap_i32_pairs_par(src: &[[i32; 2]], kept: &[usize], map: &[usize]) -> Vec<[i32; 2]> {
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    out.push(src[0]);
+    out.par_extend(
+        kept.par_iter()
+            .map(|&idx| [remap_id(src[idx][0], map), remap_id(src[idx][1], map)]),
+    );
+    out
+}
+
+fn remap_edges_and_weights_par(
+    src_edges: &[Vec<i32>],
+    src_weights: &[Vec<f64>],
+    kept: &[usize],
+    new_edge: &[usize],
+) -> (Vec<Vec<i32>>, Vec<Vec<f64>>) {
+    let mut edges_on_edge = Vec::with_capacity(kept.len() + 1);
+    let mut weights_on_edge = Vec::with_capacity(kept.len() + 1);
+    edges_on_edge.push(src_edges[0].clone());
+    weights_on_edge.push(src_weights[0].clone());
+    let pairs: Vec<(Vec<i32>, Vec<f64>)> = kept
+        .par_iter()
+        .map(|&e| {
+            let eoe: Vec<i32> = src_edges[e]
+                .iter()
+                .map(|&x| remap_id(x, new_edge))
+                .collect();
+            let woe: Vec<f64> = src_weights[e]
+                .iter()
+                .zip(eoe.iter())
+                .map(|(&w, &edge)| if edge == 0 { 0.0 } else { w })
+                .collect();
+            (eoe, woe)
+        })
+        .collect();
+    for (eoe, woe) in pairs {
         edges_on_edge.push(eoe);
         weights_on_edge.push(woe);
-        n_edges_on_edge.push(global.n_edges_on_edge[e]);
     }
+    (edges_on_edge, weights_on_edge)
+}
+
+/// Preserve the supplied physical cell order while reindexing regional connectivity.
+/// As with the mask adapter, `global` must be a valid one-based MPAS mesh.
+pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io::Result<MpasMesh> {
+    let maps = compute_subset_maps(
+        global.lat_cell.len(),
+        global.lat_vertex.len(),
+        global.lat_edge.len(),
+        &global.cells_on_vertex,
+        &global.cells_on_edge,
+        cells,
+    )?;
+
+    let (edges_on_edge, weights_on_edge) = remap_edges_and_weights_par(
+        &global.edges_on_edge,
+        &global.weights_on_edge,
+        &maps.kept_edges,
+        &maps.new_edge,
+    );
 
     Ok(MpasMesh {
-        lat_cell: cell_f64(&global.lat_cell),
-        lon_cell: cell_f64(&global.lon_cell),
-        x_cell: cell_f64(&global.x_cell),
-        y_cell: cell_f64(&global.y_cell),
-        z_cell: cell_f64(&global.z_cell),
-        lat_vertex: gather_f64(&global.lat_vertex, &kept_vertices),
-        lon_vertex: gather_f64(&global.lon_vertex, &kept_vertices),
-        x_vertex: gather_f64(&global.x_vertex, &kept_vertices),
-        y_vertex: gather_f64(&global.y_vertex, &kept_vertices),
-        z_vertex: gather_f64(&global.z_vertex, &kept_vertices),
-        lat_edge: gather_f64(&global.lat_edge, &kept_edges),
-        lon_edge: gather_f64(&global.lon_edge, &kept_edges),
-        x_edge: gather_f64(&global.x_edge, &kept_edges),
-        y_edge: gather_f64(&global.y_edge, &kept_edges),
-        z_edge: gather_f64(&global.z_edge, &kept_edges),
+        lat_cell: gather_f64_par(&global.lat_cell, &maps.kept_cells),
+        lon_cell: gather_f64_par(&global.lon_cell, &maps.kept_cells),
+        x_cell: gather_f64_par(&global.x_cell, &maps.kept_cells),
+        y_cell: gather_f64_par(&global.y_cell, &maps.kept_cells),
+        z_cell: gather_f64_par(&global.z_cell, &maps.kept_cells),
+        lat_vertex: gather_f64_par(&global.lat_vertex, &maps.kept_vertices),
+        lon_vertex: gather_f64_par(&global.lon_vertex, &maps.kept_vertices),
+        x_vertex: gather_f64_par(&global.x_vertex, &maps.kept_vertices),
+        y_vertex: gather_f64_par(&global.y_vertex, &maps.kept_vertices),
+        z_vertex: gather_f64_par(&global.z_vertex, &maps.kept_vertices),
+        lat_edge: gather_f64_par(&global.lat_edge, &maps.kept_edges),
+        lon_edge: gather_f64_par(&global.lon_edge, &maps.kept_edges),
+        x_edge: gather_f64_par(&global.x_edge, &maps.kept_edges),
+        y_edge: gather_f64_par(&global.y_edge, &maps.kept_edges),
+        z_edge: gather_f64_par(&global.z_edge, &maps.kept_edges),
+        n_edges_on_cell: gather_i32_par(&global.n_edges_on_cell, &maps.kept_cells),
+        cells_on_cell: remap_i32_rows_par(&global.cells_on_cell, &maps.kept_cells, &maps.new_cell),
+        vertices_on_cell: remap_i32_rows_par(
+            &global.vertices_on_cell,
+            &maps.kept_cells,
+            &maps.new_vertex,
+        ),
+        edges_on_cell: remap_i32_rows_par(&global.edges_on_cell, &maps.kept_cells, &maps.new_edge),
+        cells_on_vertex: remap_i32_rows_par(
+            &global.cells_on_vertex,
+            &maps.kept_vertices,
+            &maps.new_cell,
+        ),
+        edges_on_vertex: remap_i32_rows_par(
+            &global.edges_on_vertex,
+            &maps.kept_vertices,
+            &maps.new_edge,
+        ),
+        cells_on_edge: remap_i32_pairs_par(&global.cells_on_edge, &maps.kept_edges, &maps.new_cell),
+        vertices_on_edge: remap_i32_pairs_par(
+            &global.vertices_on_edge,
+            &maps.kept_edges,
+            &maps.new_vertex,
+        ),
+        n_edges_on_edge: gather_i32_par(&global.n_edges_on_edge, &maps.kept_edges),
+        edges_on_edge,
+        area_cell: gather_f64_par(&global.area_cell, &maps.kept_cells),
+        area_triangle: gather_f64_par(&global.area_triangle, &maps.kept_vertices),
+        kite_areas_on_vertex: gather_f64_rows_par(
+            &global.kite_areas_on_vertex,
+            &maps.kept_vertices,
+        ),
+        dv_edge: gather_f64_par(&global.dv_edge, &maps.kept_edges),
+        dc_edge: gather_f64_par(&global.dc_edge, &maps.kept_edges),
+        angle_edge: gather_f64_par(&global.angle_edge, &maps.kept_edges),
+        weights_on_edge,
+        mesh_density: gather_f64_par(&global.mesh_density, &maps.kept_cells),
+        nominal_min_dc: global.nominal_min_dc,
+        error_segment: gather_f64_par(&global.error_segment, &maps.kept_edges),
+    })
+}
+
+/// Owned variant that releases each field of `global` immediately after subsetting it.
+pub(crate) fn subset_mpas_mesh_in_cell_order_owned(
+    global: MpasMesh,
+    cells: &[usize],
+) -> io::Result<MpasMesh> {
+    let maps = compute_subset_maps(
+        global.lat_cell.len(),
+        global.lat_vertex.len(),
+        global.lat_edge.len(),
+        &global.cells_on_vertex,
+        &global.cells_on_edge,
+        cells,
+    )?;
+
+    let MpasMesh {
+        lat_cell: g_lat_cell,
+        lon_cell: g_lon_cell,
+        x_cell: g_x_cell,
+        y_cell: g_y_cell,
+        z_cell: g_z_cell,
+        lat_vertex: g_lat_vertex,
+        lon_vertex: g_lon_vertex,
+        x_vertex: g_x_vertex,
+        y_vertex: g_y_vertex,
+        z_vertex: g_z_vertex,
+        lat_edge: g_lat_edge,
+        lon_edge: g_lon_edge,
+        x_edge: g_x_edge,
+        y_edge: g_y_edge,
+        z_edge: g_z_edge,
+        n_edges_on_cell: g_n_edges_on_cell,
+        cells_on_cell: g_cells_on_cell,
+        vertices_on_cell: g_vertices_on_cell,
+        edges_on_cell: g_edges_on_cell,
+        cells_on_vertex: g_cells_on_vertex,
+        edges_on_vertex: g_edges_on_vertex,
+        cells_on_edge: g_cells_on_edge,
+        vertices_on_edge: g_vertices_on_edge,
+        n_edges_on_edge: g_n_edges_on_edge,
+        edges_on_edge: g_edges_on_edge,
+        area_cell: g_area_cell,
+        area_triangle: g_area_triangle,
+        kite_areas_on_vertex: g_kite_areas_on_vertex,
+        dv_edge: g_dv_edge,
+        dc_edge: g_dc_edge,
+        angle_edge: g_angle_edge,
+        weights_on_edge: g_weights_on_edge,
+        mesh_density: g_mesh_density,
+        nominal_min_dc,
+        error_segment: g_error_segment,
+    } = global;
+
+    let (edges_on_edge, weights_on_edge) = remap_edges_and_weights_par(
+        &g_edges_on_edge,
+        &g_weights_on_edge,
+        &maps.kept_edges,
+        &maps.new_edge,
+    );
+    drop(g_edges_on_edge);
+    drop(g_weights_on_edge);
+
+    let cells_on_cell = remap_i32_rows_par(&g_cells_on_cell, &maps.kept_cells, &maps.new_cell);
+    drop(g_cells_on_cell);
+    let vertices_on_cell =
+        remap_i32_rows_par(&g_vertices_on_cell, &maps.kept_cells, &maps.new_vertex);
+    drop(g_vertices_on_cell);
+    let edges_on_cell = remap_i32_rows_par(&g_edges_on_cell, &maps.kept_cells, &maps.new_edge);
+    drop(g_edges_on_cell);
+    let cells_on_vertex =
+        remap_i32_rows_par(&g_cells_on_vertex, &maps.kept_vertices, &maps.new_cell);
+    drop(g_cells_on_vertex);
+    let edges_on_vertex =
+        remap_i32_rows_par(&g_edges_on_vertex, &maps.kept_vertices, &maps.new_edge);
+    drop(g_edges_on_vertex);
+    let cells_on_edge = remap_i32_pairs_par(&g_cells_on_edge, &maps.kept_edges, &maps.new_cell);
+    drop(g_cells_on_edge);
+    let vertices_on_edge =
+        remap_i32_pairs_par(&g_vertices_on_edge, &maps.kept_edges, &maps.new_vertex);
+    drop(g_vertices_on_edge);
+
+    let kite_areas_on_vertex = gather_f64_rows_par(&g_kite_areas_on_vertex, &maps.kept_vertices);
+    drop(g_kite_areas_on_vertex);
+
+    let lat_cell = gather_f64_par(&g_lat_cell, &maps.kept_cells);
+    drop(g_lat_cell);
+    let lon_cell = gather_f64_par(&g_lon_cell, &maps.kept_cells);
+    drop(g_lon_cell);
+    let x_cell = gather_f64_par(&g_x_cell, &maps.kept_cells);
+    drop(g_x_cell);
+    let y_cell = gather_f64_par(&g_y_cell, &maps.kept_cells);
+    drop(g_y_cell);
+    let z_cell = gather_f64_par(&g_z_cell, &maps.kept_cells);
+    drop(g_z_cell);
+
+    let lat_vertex = gather_f64_par(&g_lat_vertex, &maps.kept_vertices);
+    drop(g_lat_vertex);
+    let lon_vertex = gather_f64_par(&g_lon_vertex, &maps.kept_vertices);
+    drop(g_lon_vertex);
+    let x_vertex = gather_f64_par(&g_x_vertex, &maps.kept_vertices);
+    drop(g_x_vertex);
+    let y_vertex = gather_f64_par(&g_y_vertex, &maps.kept_vertices);
+    drop(g_y_vertex);
+    let z_vertex = gather_f64_par(&g_z_vertex, &maps.kept_vertices);
+    drop(g_z_vertex);
+
+    let lat_edge = gather_f64_par(&g_lat_edge, &maps.kept_edges);
+    drop(g_lat_edge);
+    let lon_edge = gather_f64_par(&g_lon_edge, &maps.kept_edges);
+    drop(g_lon_edge);
+    let x_edge = gather_f64_par(&g_x_edge, &maps.kept_edges);
+    drop(g_x_edge);
+    let y_edge = gather_f64_par(&g_y_edge, &maps.kept_edges);
+    drop(g_y_edge);
+    let z_edge = gather_f64_par(&g_z_edge, &maps.kept_edges);
+    drop(g_z_edge);
+
+    let n_edges_on_cell = gather_i32_par(&g_n_edges_on_cell, &maps.kept_cells);
+    drop(g_n_edges_on_cell);
+    let n_edges_on_edge = gather_i32_par(&g_n_edges_on_edge, &maps.kept_edges);
+    drop(g_n_edges_on_edge);
+    let area_cell = gather_f64_par(&g_area_cell, &maps.kept_cells);
+    drop(g_area_cell);
+    let area_triangle = gather_f64_par(&g_area_triangle, &maps.kept_vertices);
+    drop(g_area_triangle);
+    let dv_edge = gather_f64_par(&g_dv_edge, &maps.kept_edges);
+    drop(g_dv_edge);
+    let dc_edge = gather_f64_par(&g_dc_edge, &maps.kept_edges);
+    drop(g_dc_edge);
+    let angle_edge = gather_f64_par(&g_angle_edge, &maps.kept_edges);
+    drop(g_angle_edge);
+    let mesh_density = gather_f64_par(&g_mesh_density, &maps.kept_cells);
+    drop(g_mesh_density);
+    let error_segment = gather_f64_par(&g_error_segment, &maps.kept_edges);
+    drop(g_error_segment);
+
+    Ok(MpasMesh {
+        lat_cell,
+        lon_cell,
+        x_cell,
+        y_cell,
+        z_cell,
+        lat_vertex,
+        lon_vertex,
+        x_vertex,
+        y_vertex,
+        z_vertex,
+        lat_edge,
+        lon_edge,
+        x_edge,
+        y_edge,
+        z_edge,
         n_edges_on_cell,
         cells_on_cell,
         vertices_on_cell,
@@ -169,15 +402,15 @@ pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io:
         vertices_on_edge,
         n_edges_on_edge,
         edges_on_edge,
-        area_cell: cell_f64(&global.area_cell),
-        area_triangle: gather_f64(&global.area_triangle, &kept_vertices),
+        area_cell,
+        area_triangle,
         kite_areas_on_vertex,
-        dv_edge: gather_f64(&global.dv_edge, &kept_edges),
-        dc_edge: gather_f64(&global.dc_edge, &kept_edges),
-        angle_edge: gather_f64(&global.angle_edge, &kept_edges),
+        dv_edge,
+        dc_edge,
+        angle_edge,
         weights_on_edge,
-        mesh_density: cell_f64(&global.mesh_density),
-        nominal_min_dc: global.nominal_min_dc,
-        error_segment: gather_f64(&global.error_segment, &kept_edges),
+        mesh_density,
+        nominal_min_dc,
+        error_segment,
     })
 }

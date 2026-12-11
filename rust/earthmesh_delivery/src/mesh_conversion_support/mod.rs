@@ -6,6 +6,7 @@ pub use mesh_connectivity::{
     cells_on_triangle_one_based_from_mesh, n_edges_on_cell_usize_from_mesh,
     triangles_on_cell_one_based_from_mesh,
 };
+pub(crate) use netcdf_rows::write_one_to_n_i32_chunked;
 pub use netcdf_rows::{
     f64_matrix_width, flatten_i32_rows, i32_matrix_from_flat, matrix_width, one_to_n_i32,
     rows_from_flat_i32, usize_values_to_i32, write_f64_1d, write_f64_matrix_rows, write_i32_1d,

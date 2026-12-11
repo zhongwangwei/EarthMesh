@@ -1,6 +1,27 @@
+use rayon::prelude::*;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+const GRAPH_INFO_CHUNK_CELLS: usize = 65_536;
+const GRAPH_INFO_BATCH_CHUNKS: usize = 32;
+
+#[inline]
+fn push_width10_i32(buf: &mut Vec<u8>, value: i32) {
+    if value <= 0 {
+        let _ = write!(buf, "{value:10}");
+        return;
+    }
+    let mut digits = [b' '; 10];
+    let mut x = value as u32;
+    let mut pos = 10;
+    while x > 0 {
+        pos -= 1;
+        digits[pos] = b'0' + (x % 10) as u8;
+        x /= 10;
+    }
+    buf.extend_from_slice(&digits);
+}
 
 /// Evidence report from writing `MOD_file_preprocess.F90:MPAS_info_Save` graph.info.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,66 +67,86 @@ pub fn write_mpas_graph_info(
             ),
         ));
     }
-    for (idx, row) in cells_on_cell.iter().enumerate() {
-        if row.len() < max_edges {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "cells_on_cell row {idx} width {} must be at least max_edges {max_edges}",
-                    row.len()
-                ),
-            ));
-        }
+    if let Some((idx, row)) = cells_on_cell
+        .par_iter()
+        .enumerate()
+        .find_first(|(_, row)| row.len() < max_edges)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cells_on_cell row {idx} width {} must be at least max_edges {max_edges}",
+                row.len()
+            ),
+        ));
     }
-    if n_edges_on_cell.iter().any(|&value| value < 0) {
+    if n_edges_on_cell.par_iter().any(|&value| value < 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "n_edges_on_cell values must be non-negative",
         ));
     }
 
-    let mut n_edges_on_cell_usize = Vec::with_capacity(n_edges_on_cell.len());
-    for (idx, &value) in n_edges_on_cell.iter().enumerate() {
-        let count = usize::try_from(value).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("n_edges_on_cell row {idx} is out of range"),
-            )
-        })?;
-        if count > max_edges {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("n_edges_on_cell row {idx} exceeds max_edges {max_edges}"),
-            ));
-        }
-        n_edges_on_cell_usize.push(count);
-    }
+    let n_edges_on_cell_usize = n_edges_on_cell
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &value)| {
+            let count = usize::try_from(value).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("n_edges_on_cell row {idx} is out of range"),
+                )
+            })?;
+            if count > max_edges {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("n_edges_on_cell row {idx} exceeds max_edges {max_edges}"),
+                ));
+            }
+            Ok(count)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
 
-    let interior_edges = cells_on_edge
-        .iter()
-        .skip(1)
+    let interior_edges = cells_on_edge[1..]
+        .par_iter()
         .filter(|edge| edge[0] != 0 && edge[1] != 0)
         .count();
     let output = output.as_ref();
     crate::ensure_parent_dir(output)?;
-    let mut file = io::BufWriter::new(fs::File::create(output)?);
+    let mut file = io::BufWriter::with_capacity(8 * 1024 * 1024, fs::File::create(output)?);
     writeln!(file, "{:10}{:10}", cells_on_cell.len() - 1, interior_edges)?;
 
     let mut cells_with_boundary_edges = 0;
-    for cell_id in 1..cells_on_cell.len() {
-        let expected_edges = n_edges_on_cell_usize[cell_id];
-        let mut neighbors = Vec::new();
-        for &neighbor in cells_on_cell[cell_id].iter().take(expected_edges) {
-            if neighbor > 0 {
-                neighbors.push(neighbor);
-            }
-        }
-        for neighbor in &neighbors {
-            write!(file, "{:10}", neighbor)?;
-        }
-        writeln!(file)?;
-        if neighbors.len() < expected_edges {
-            cells_with_boundary_edges += 1;
+    let phys_cells = &cells_on_cell[1..];
+    let phys_counts = &n_edges_on_cell_usize[1..];
+    let batch_cells = GRAPH_INFO_CHUNK_CELLS * GRAPH_INFO_BATCH_CHUNKS;
+    for batch_start in (0..phys_cells.len()).step_by(batch_cells) {
+        let batch_end = (batch_start + batch_cells).min(phys_cells.len());
+        let formatted_chunks: Vec<(Vec<u8>, usize)> = phys_cells[batch_start..batch_end]
+            .par_chunks(GRAPH_INFO_CHUNK_CELLS)
+            .zip(phys_counts[batch_start..batch_end].par_chunks(GRAPH_INFO_CHUNK_CELLS))
+            .map(|(chunk_rows, chunk_counts)| {
+                let mut buf = Vec::with_capacity(chunk_rows.len() * 64);
+                let mut boundary_cells = 0usize;
+                for (row, &expected_edges) in chunk_rows.iter().zip(chunk_counts) {
+                    let mut written_neighbors = 0usize;
+                    for &neighbor in row.iter().take(expected_edges) {
+                        if neighbor > 0 {
+                            push_width10_i32(&mut buf, neighbor);
+                            written_neighbors += 1;
+                        }
+                    }
+                    buf.push(b'\n');
+                    if written_neighbors < expected_edges {
+                        boundary_cells += 1;
+                    }
+                }
+                (buf, boundary_cells)
+            })
+            .collect();
+        for (buf, boundary_cells) in formatted_chunks {
+            file.write_all(&buf)?;
+            cells_with_boundary_edges += boundary_cells;
         }
     }
     file.flush()?;
@@ -116,4 +157,56 @@ pub fn write_mpas_graph_info(
         interior_edges,
         cells_with_boundary_edges,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn push_width10_i32_matches_std_format() {
+        for value in [1, 9, 10, 99, 123456, 999_999_999, 1_000_000_000, i32::MAX] {
+            let mut buf = Vec::new();
+            push_width10_i32(&mut buf, value);
+            assert_eq!(
+                String::from_utf8(buf).unwrap(),
+                format!("{value:10}"),
+                "mismatch for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_write_mpas_graph_info_matches_reference_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "earthmesh_graph_info_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("graph.info");
+        let cells_on_cell = vec![
+            vec![0; 10],
+            vec![2, 3, 4, 5, 6, 0, 0, 0, 0, 0],
+            vec![1, 3, 0, 5, 6, 7, 0, 0, 0, 0],
+        ];
+        let n_edges_on_cell = vec![0, 5, 6];
+        let cells_on_edge = vec![[0, 0], [1, 2], [2, 3], [0, 3]];
+        let report =
+            write_mpas_graph_info(&path, 10, &cells_on_cell, &cells_on_edge, &n_edges_on_cell)
+                .unwrap();
+        assert_eq!(report.n_cells_written, 2);
+        assert_eq!(report.interior_edges, 2);
+        assert_eq!(report.cells_with_boundary_edges, 1);
+        let written = fs::read_to_string(&path).unwrap();
+        let expected = format!(
+            "{:10}{:10}\n{:10}{:10}{:10}{:10}{:10}\n{:10}{:10}{:10}{:10}{:10}\n",
+            2, 2, 2, 3, 4, 5, 6, 1, 3, 5, 6, 7
+        );
+        assert_eq!(written, expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

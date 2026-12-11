@@ -8,6 +8,26 @@ use crate::{
 
 use super::rows::{flatten_m_to_w, flatten_w_to_m};
 
+const WRITE_CHUNK_ROWS: usize = 262_144;
+
+fn write_f64_points_chunked(
+    file: &mut netcdf::FileMut,
+    name: &str,
+    dim: &str,
+    points: &[crate::LonLatPoint],
+    extract: fn(&[crate::LonLatPoint]) -> Vec<f64>,
+) -> io::Result<()> {
+    let mut var = file
+        .add_variable::<f64>(name, &[dim])
+        .map_err(netcdf_to_io_error)?;
+    for start in (0..points.len()).step_by(WRITE_CHUNK_ROWS) {
+        let end = (start + WRITE_CHUNK_ROWS).min(points.len());
+        var.put_values(&extract(&points[start..end]), start..end)
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
 pub fn write_unstructured_mesh_netcdf(
     output: impl AsRef<Path>,
     mesh: &UnstructuredMesh,
@@ -90,47 +110,34 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
     file.add_dimension("dimc", dimc)
         .map_err(netcdf_to_io_error)?;
 
-    {
-        let mut var = file
-            .add_variable::<f64>("GLONM", &["sjx_points"])
-            .map_err(netcdf_to_io_error)?;
-        var.put_values(&lon_values(&mesh.m_points), ..)
-            .map_err(netcdf_to_io_error)?;
-    }
-    {
-        let mut var = file
-            .add_variable::<f64>("GLATM", &["sjx_points"])
-            .map_err(netcdf_to_io_error)?;
-        var.put_values(&lat_values(&mesh.m_points), ..)
-            .map_err(netcdf_to_io_error)?;
-    }
-    {
-        let mut var = file
-            .add_variable::<f64>("GLONW", &["lbx_points"])
-            .map_err(netcdf_to_io_error)?;
-        var.put_values(&lon_values(&mesh.w_points), ..)
-            .map_err(netcdf_to_io_error)?;
-    }
-    {
-        let mut var = file
-            .add_variable::<f64>("GLATW", &["lbx_points"])
-            .map_err(netcdf_to_io_error)?;
-        var.put_values(&lat_values(&mesh.w_points), ..)
-            .map_err(netcdf_to_io_error)?;
-    }
+    write_f64_points_chunked(&mut file, "GLONM", "sjx_points", &mesh.m_points, lon_values)?;
+    write_f64_points_chunked(&mut file, "GLATM", "sjx_points", &mesh.m_points, lat_values)?;
+    write_f64_points_chunked(&mut file, "GLONW", "lbx_points", &mesh.w_points, lon_values)?;
+    write_f64_points_chunked(&mut file, "GLATW", "lbx_points", &mesh.w_points, lat_values)?;
     {
         let mut var = file
             .add_variable::<i32>("itab_m%iw", &["sjx_points", "dimb"])
             .map_err(netcdf_to_io_error)?;
-        var.put_values(&flatten_m_to_w(&mesh.m_to_w), (.., ..))
-            .map_err(netcdf_to_io_error)?;
+        for start in (0..mesh.m_to_w.len()).step_by(WRITE_CHUNK_ROWS) {
+            let end = (start + WRITE_CHUNK_ROWS).min(mesh.m_to_w.len());
+            var.put_values(&flatten_m_to_w(&mesh.m_to_w[start..end]), (start..end, ..))
+                .map_err(netcdf_to_io_error)?;
+        }
     }
     {
         let mut var = file
             .add_variable::<i32>("itab_w%im", &["lbx_points", "dimc"])
             .map_err(netcdf_to_io_error)?;
-        var.put_values(&flatten_w_to_m(&mesh.w_to_m, dimc), (.., ..))
-            .map_err(netcdf_to_io_error)?;
+        if dimc > 0 {
+            for start in (0..mesh.w_to_m.len()).step_by(WRITE_CHUNK_ROWS) {
+                let end = (start + WRITE_CHUNK_ROWS).min(mesh.w_to_m.len());
+                var.put_values(
+                    &flatten_w_to_m(&mesh.w_to_m[start..end], dimc),
+                    (start..end, ..),
+                )
+                .map_err(netcdf_to_io_error)?;
+            }
+        }
     }
     {
         let mut var = file

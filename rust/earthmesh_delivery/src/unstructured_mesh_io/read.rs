@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::io;
 use std::path::Path;
 
@@ -48,28 +49,26 @@ pub fn read_unstructured_mesh_netcdf(input: impl AsRef<Path>) -> io::Result<Unst
     let n_w_to_m = required_values_i32(&file, "n_ngrwm")?;
     require_len("n_ngrwm", n_w_to_m.len(), lbx_points)?;
 
-    let m_points = (0..sjx_points)
-        .map(|idx| LonLatPoint {
-            lon: glonm[idx],
-            lat: glatm[idx],
-        })
+    let m_points = glonm
+        .into_par_iter()
+        .zip(glatm)
+        .map(|(lon, lat)| LonLatPoint { lon, lat })
         .collect();
-    let w_points = (0..lbx_points)
-        .map(|idx| LonLatPoint {
-            lon: glonw[idx],
-            lat: glatw[idx],
-        })
+    let w_points = glonw
+        .into_par_iter()
+        .zip(glatw)
+        .map(|(lon, lat)| LonLatPoint { lon, lat })
         .collect();
     let m_to_w = m_to_w_values
-        .as_chunks::<3>()
-        .0
-        .iter()
+        .par_chunks_exact(3)
         .map(|row| [row[0], row[1], row[2]])
         .collect();
+    drop(m_to_w_values);
     let w_to_m = w_to_m_values
-        .chunks_exact(dimc)
+        .par_chunks_exact(dimc)
         .map(trim_trailing_zero_connectivity)
         .collect();
+    drop(w_to_m_values);
 
     let mesh = UnstructuredMesh {
         m_points,

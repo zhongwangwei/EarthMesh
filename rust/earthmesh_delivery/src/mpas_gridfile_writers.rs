@@ -8,8 +8,10 @@ use crate::write_mpas_ocean_mesh_netcdf;
 use crate::GridRegion;
 use crate::MpasFullMeshPipelineReport;
 use crate::{build_mpas_simple_mesh_from_unstructured_one_based, write_mpas_simple_mesh_netcdf};
+use rayon::prelude::*;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 /// Write an ICON triangular C-grid from the same validated dual connectivity
 /// used by the MPAS adapters.
@@ -201,13 +203,24 @@ fn write_final_mpas(
             "expected an MPAS model format",
         ));
     }
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let log_phase = |phase: &str, started: &mut Instant| {
+        if timing_enabled {
+            eprintln!(
+                "earthmesh_cli: cmrc_timing phase={phase} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            *started = Instant::now();
+        }
+    };
+    let mut phase_started = Instant::now();
     let source = parent.unwrap_or(gridfile);
     let context = required_mpas_context(source)?;
     let open_sites = match parent {
         Some(parent) => crate::open_boundary_sites::read_open_boundary_sites(parent)?,
         None => None,
     };
-    let (source_first, selection) = {
+    let (selection, points) = {
         let points = crate::read_gridfile_mesh_points(source)?;
         validate_final_mpas_topology(&points, open_sites.is_none())?;
         let selection = if parent.is_some() {
@@ -239,14 +252,16 @@ fn write_final_mpas(
         } else {
             None
         };
-        (
-            crate::gridfile_w_row_layout(&points).first_physical_row,
-            selection,
-        )
+        (selection, points)
     };
-    let _ = source_first;
-    let mesh = read_unstructured_mesh_netcdf(source)?;
+    let mesh = if !points.w_to_m.is_empty() && !points.n_w.is_empty() && points.w_to_m_width > 0 {
+        unstructured_mesh_from_gridfile_points(points)?
+    } else {
+        drop(points);
+        read_unstructured_mesh_netcdf(source)?
+    };
     crate::validate_published_cell_degrees(&mesh, "hex")?;
+    log_phase("mpas_read_and_validate", &mut phase_started);
     let first =
         crate::unstructured_mesh_support::unstructured_w_row_layout(&mesh).first_physical_row;
     // An open parent's edge sites join as W rows without a ring, so every
@@ -264,14 +279,14 @@ fn write_final_mpas(
     // The builder's local-min normalization is not the producer-global reference.
     // Never infer nominal sizes from final geometry. Only the explicit HField
     // source below uses its generation-demand reference for nominalMinDc.
-    let density = std::iter::once(1.0)
-        .chain(
-            cellwidth_km[first..]
-                .iter()
-                .map(|width| (context.density_reference_width_km / width).powi(4)),
-        )
-        .collect::<Vec<_>>();
-    if density.iter().any(|d| !d.is_finite() || *d <= 0.0) {
+    let mut density = Vec::with_capacity(cellwidth_km.len().saturating_sub(first) + 1);
+    density.push(1.0);
+    density.par_extend(
+        cellwidth_km[first..]
+            .par_iter()
+            .map(|width| (context.density_reference_width_km / width).powi(4)),
+    );
+    if density.par_iter().any(|d| !d.is_finite() || *d <= 0.0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MPAS density must be finite and positive",
@@ -347,14 +362,16 @@ fn write_final_mpas(
             full.mesh_density = density;
             drop(mesh);
             drop(cellwidth_km);
+            log_phase("mpas_build_full", &mut phase_started);
             if let Some(rows) = &selection {
                 if let Some(first_open) = first_open_row {
                     selected_cells_are_interior(&full, rows, first_open - first + 1)?;
                 }
-                full = crate::mpas_subset::subset_mpas_mesh_in_cell_order(&full, rows)?;
+                full = crate::mpas_subset::subset_mpas_mesh_in_cell_order_owned(full, rows)?;
                 if first_open_row.is_some() {
                     crate::validate_mpas_mesh(&full)?;
                 }
+                log_phase("mpas_subset", &mut phase_started);
             }
             if format == ModelFormat::MpasSimple {
                 let simple = crate::MpasSimpleMesh {
@@ -378,6 +395,7 @@ fn write_final_mpas(
                 write_mpas_mesh_netcdf(&staged_mesh, &full)?;
             }
             context.write_delivery_provenance(&staged_mesh)?;
+            log_phase("mpas_write_netcdf", &mut phase_started);
             write_mpas_graph_info(
                 &staged_graph,
                 10,
@@ -385,6 +403,7 @@ fn write_final_mpas(
                 &full.cells_on_edge,
                 &full.n_edges_on_cell,
             )?;
+            log_phase("mpas_write_graph_info", &mut phase_started);
             // Mesh is the readiness marker: publish it after graph, restore last.
             publish_artifacts(
                 &[(&staged_graph, &graph_output), (&staged_mesh, &mesh_output)],
@@ -484,4 +503,85 @@ fn validate_final_mpas_topology(
         ));
     }
     Ok(())
+}
+
+fn unstructured_mesh_from_gridfile_points(
+    points: crate::GridfileMeshPoints,
+) -> io::Result<crate::UnstructuredMesh> {
+    let sjx_points = points.m_lon.len();
+    let lbx_points = points.w_lon.len();
+    let dimc = points.w_to_m_width;
+    if points.m_to_w.len() != sjx_points.saturating_mul(3) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "itab_m%iw length {} does not match {sjx_points}x3",
+                points.m_to_w.len()
+            ),
+        ));
+    }
+    if dimc == 0 || points.w_to_m.len() != lbx_points.saturating_mul(dimc) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "itab_w%im length {} does not match {lbx_points}x{dimc}",
+                points.w_to_m.len()
+            ),
+        ));
+    }
+    if points.n_w.len() != lbx_points {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "n_ngrwm length {} does not match lbx_points {lbx_points}",
+                points.n_w.len()
+            ),
+        ));
+    }
+    let crate::GridfileMeshPoints {
+        m_lon,
+        m_lat,
+        w_lon,
+        w_lat,
+        m_to_w: m_to_w_flat,
+        w_to_m: w_to_m_flat,
+        n_w,
+        ..
+    } = points;
+    let m_points = m_lon
+        .into_par_iter()
+        .zip(m_lat)
+        .map(|(lon, lat)| crate::LonLatPoint { lon, lat })
+        .collect();
+    let w_points = w_lon
+        .into_par_iter()
+        .zip(w_lat)
+        .map(|(lon, lat)| crate::LonLatPoint { lon, lat })
+        .collect();
+    let m_to_w = m_to_w_flat
+        .par_chunks_exact(3)
+        .map(|row| [row[0], row[1], row[2]])
+        .collect();
+    drop(m_to_w_flat);
+    let w_to_m = w_to_m_flat
+        .par_chunks_exact(dimc)
+        .map(|row| {
+            let end = row
+                .iter()
+                .rposition(|&value| value != 0)
+                .map(|idx| idx + 1)
+                .unwrap_or(row.len());
+            row[..end].to_vec()
+        })
+        .collect();
+    drop(w_to_m_flat);
+    let mesh = crate::UnstructuredMesh {
+        m_points,
+        w_points,
+        m_to_w,
+        w_to_m,
+        n_w_to_m: n_w,
+    };
+    crate::validate_unstructured_mesh(&mesh)?;
+    Ok(mesh)
 }
