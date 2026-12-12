@@ -323,28 +323,21 @@ fn canonical_cell_footprint(
     Ok((edges, canonical, h))
 }
 
-fn final_mesh_contract(
+fn verify_unique_cell_footprints<T: Copy + Ord + Send + Sync>(
     spec: &FinalAdmissionSpec,
     input: &earthmesh_quality::QualityMeshInput,
-    report: &earthmesh_quality::MeshQualityReport,
+    to_usize: fn(T) -> usize,
+    from_usize: fn(usize) -> T,
 ) -> Result<(), String> {
-    let per_cell: Vec<Result<(u64, usize), (usize, String)>> = input
+    let mut footprints: Vec<(u64, T)> = input
         .cells
         .par_iter()
         .enumerate()
         .map(|(cell, polygon)| {
             canonical_cell_footprint(cell, &polygon.vertices, &input.vertices, spec.cell_kind)
-                .map(|(_, _, h)| (h, cell))
-                .map_err(|err| (cell, err))
+                .map(|(_, _, h)| (h, from_usize(cell)))
         })
-        .collect();
-    let mut footprints = Vec::with_capacity(per_cell.len());
-    for entry in per_cell {
-        match entry {
-            Ok(pair) => footprints.push(pair),
-            Err((_, err)) => return Err(err),
-        }
-    }
+        .collect::<Result<Vec<_>, String>>()?;
     footprints.par_sort_unstable_by_key(|&(h, cell)| (h, cell));
     let mut i = 0usize;
     while i < footprints.len() {
@@ -355,7 +348,8 @@ fn final_mesh_contract(
         }
         if j - i > 1 {
             let mut seen = Vec::with_capacity(j - i);
-            for &(_, cell) in &footprints[i..j] {
+            for &(_, cell_id) in &footprints[i..j] {
+                let cell = to_usize(cell_id);
                 let (edges, canonical, _) = canonical_cell_footprint(
                     cell,
                     &input.cells[cell].vertices,
@@ -375,6 +369,19 @@ fn final_mesh_contract(
             }
         }
         i = j;
+    }
+    Ok(())
+}
+
+fn final_mesh_contract(
+    spec: &FinalAdmissionSpec,
+    input: &earthmesh_quality::QualityMeshInput,
+    report: &earthmesh_quality::MeshQualityReport,
+) -> Result<(), String> {
+    if input.cells.len() <= u32::MAX as usize {
+        verify_unique_cell_footprints::<u32>(spec, input, |c| c as usize, |c| c as u32)?;
+    } else {
+        verify_unique_cell_footprints::<usize>(spec, input, |c| c, |c| c)?;
     }
     let topology = &report.topology;
     if spec.expected_euler_characteristic == Some(2)

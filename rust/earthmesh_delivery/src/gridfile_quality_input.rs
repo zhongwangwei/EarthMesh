@@ -37,7 +37,7 @@ pub fn quality_input_from_gridfile(
         return Err(invalid("triangle quality input contains no physical cells"));
     }
     let mut cells = cells;
-    derive_shared_edge_neighbors(&mut cells);
+    derive_shared_edge_neighbors(vertices.len(), &mut cells);
     Ok(earthmesh_quality::QualityMeshInput { vertices, cells })
 }
 
@@ -101,7 +101,7 @@ fn quality_input_from_hex_cells(
     if cells.is_empty() {
         return Err(invalid("hex quality input contains no physical cells"));
     }
-    derive_shared_edge_neighbors(&mut cells);
+    derive_shared_edge_neighbors(vertices.len(), &mut cells);
     Ok(earthmesh_quality::QualityMeshInput { vertices, cells })
 }
 
@@ -497,10 +497,125 @@ fn refine_level_at(levels: &[i32], index: usize) -> Option<u32> {
         .map(|level| level as u32)
 }
 
-fn derive_shared_edge_neighbors(cells: &mut [earthmesh_quality::QualityCell]) {
+fn derive_shared_edge_neighbors(nv: usize, cells: &mut [earthmesh_quality::QualityCell]) {
     if cells.is_empty() {
         return;
     }
+    if nv > 0
+        && nv <= u32::MAX as usize
+        && cells.len() <= u32::MAX as usize
+        && derive_shared_edge_neighbors_bucketed(nv, cells)
+    {
+        return;
+    }
+    derive_shared_edge_neighbors_fallback(cells);
+}
+
+fn derive_shared_edge_neighbors_bucketed(
+    nv: usize,
+    cells: &mut [earthmesh_quality::QualityCell],
+) -> bool {
+    let mut v0_half_counts = vec![0u32; nv];
+    for cell in cells.iter() {
+        let v = &cell.vertices;
+        for k in 0..v.len() {
+            let (a, b) = (v[k], v[(k + 1) % v.len()]);
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            if hi >= nv {
+                return false;
+            }
+            v0_half_counts[lo] += 1;
+        }
+    }
+
+    let mut v0_half_offsets = Vec::with_capacity(nv + 1);
+    v0_half_offsets.push(0usize);
+    let mut total_uses = 0usize;
+    for &count in &v0_half_counts {
+        total_uses += count as usize;
+        v0_half_offsets.push(total_uses);
+    }
+    drop(v0_half_counts);
+
+    let mut cursor = v0_half_offsets[..nv].to_vec();
+    let mut uses = vec![(0u32, 0u32); total_uses];
+    for (ci, cell) in cells.iter().enumerate() {
+        let ci = ci as u32;
+        let v = &cell.vertices;
+        for k in 0..v.len() {
+            let (a, b) = (v[k], v[(k + 1) % v.len()]);
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let slot = cursor[lo];
+            uses[slot] = (hi as u32, ci);
+            cursor[lo] = slot + 1;
+        }
+    }
+    drop(cursor);
+
+    const VERTEX_BUCKET_CHUNK: usize = 4096;
+    struct BucketSlice<'a> {
+        v_start: usize,
+        base_offset: usize,
+        data: &'a mut [(u32, u32)],
+    }
+    let mut slices = Vec::with_capacity(nv.div_ceil(VERTEX_BUCKET_CHUNK));
+    {
+        let mut rest = uses.as_mut_slice();
+        let mut prev_offset = 0usize;
+        for v_start in (0..nv).step_by(VERTEX_BUCKET_CHUNK) {
+            let v_end = (v_start + VERTEX_BUCKET_CHUNK).min(nv);
+            let end_offset = v0_half_offsets[v_end];
+            let (head, tail) = rest.split_at_mut(end_offset - prev_offset);
+            slices.push(BucketSlice {
+                v_start,
+                base_offset: prev_offset,
+                data: head,
+            });
+            rest = tail;
+            prev_offset = end_offset;
+        }
+    }
+    slices.into_par_iter().for_each(|slice| {
+        let chunk_verts = nv.min(slice.v_start + VERTEX_BUCKET_CHUNK) - slice.v_start;
+        for local_v in 0..chunk_verts {
+            let v0 = slice.v_start + local_v;
+            let start = v0_half_offsets[v0] - slice.base_offset;
+            let end = v0_half_offsets[v0 + 1] - slice.base_offset;
+            let bucket = &mut slice.data[start..end];
+            if bucket.len() > 1 {
+                bucket.sort_unstable_by_key(|u| u.0);
+            }
+        }
+    });
+
+    for v0 in 0..nv {
+        let bucket = &uses[v0_half_offsets[v0]..v0_half_offsets[v0 + 1]];
+        let mut i = 0usize;
+        while i < bucket.len() {
+            let hi = bucket[i].0;
+            let mut end = i + 1;
+            while end < bucket.len() && bucket[end].0 == hi {
+                end += 1;
+            }
+            if end - i == 2 {
+                let (x, y) = (bucket[i].1 as usize, bucket[i + 1].1 as usize);
+                cells[x].neighbors.push(y);
+                cells[y].neighbors.push(x);
+            }
+            i = end;
+        }
+    }
+    drop(uses);
+    drop(v0_half_offsets);
+
+    cells.par_iter_mut().for_each(|cell| {
+        cell.neighbors.sort_unstable();
+        cell.neighbors.dedup();
+    });
+    true
+}
+
+fn derive_shared_edge_neighbors_fallback(cells: &mut [earthmesh_quality::QualityCell]) {
     let mut half_edges: Vec<(usize, usize, usize)> = if cells.len() >= 1024 {
         cells
             .par_chunks(1024)

@@ -8,7 +8,8 @@ pub use mesh_connectivity::{
 };
 pub(crate) use netcdf_rows::{
     enable_nofill, put_f64_1d, put_f64_fixed_rows, put_i32_1d, put_i32_fixed_rows,
-    put_one_to_n_i32_chunked, write_one_to_n_i32_chunked, NETCDF_WRITE_CHUNK_ROWS,
+    put_one_to_n_i32_chunked, write_one_to_n_i32_chunked, NETCDF_WRITE_1D_CHUNK_ROWS,
+    NETCDF_WRITE_CHUNK_ROWS,
 };
 pub use netcdf_rows::{
     f64_matrix_width, flatten_i32_rows, i32_matrix_from_flat, matrix_width, one_to_n_i32,
