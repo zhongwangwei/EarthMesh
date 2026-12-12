@@ -198,11 +198,19 @@ impl MpasGridfileContext {
 
     pub fn write_delivery_provenance(&self, path: &Path) -> io::Result<()> {
         let mut file = netcdf::append(path).map_err(netcdf_to_io_error)?;
+        self.write_delivery_provenance_to_open_file(&mut file)?;
+        file.close().map_err(netcdf_to_io_error)
+    }
+
+    pub fn write_delivery_provenance_to_open_file(
+        &self,
+        file: &mut netcdf::FileMut,
+    ) -> io::Result<()> {
         file.add_attribute(SOURCE, self.source.as_str())
             .map_err(netcdf_to_io_error)?;
         file.add_attribute(REFERENCE, self.density_reference_width_km)
             .map_err(netcdf_to_io_error)?;
-        file.close().map_err(netcdf_to_io_error)
+        Ok(())
     }
 
     pub fn write(&self, file: &mut netcdf::FileMut) -> io::Result<()> {

@@ -19,9 +19,11 @@ use crate::MpasMeshWriteReport;
 use rayon::prelude::*;
 use std::io;
 use std::path::Path;
+use std::sync::mpsc::sync_channel;
+use std::time::Instant;
 
 const MPAS_WRITE_CHUNK_ROWS: usize = NETCDF_WRITE_CHUNK_ROWS;
-const MPAS_WEIGHT_STREAM_CHUNK_ROWS: usize = 2_097_152;
+const MPAS_WEIGHT_STREAM_CHUNK_ROWS: usize = 1_048_576;
 
 pub const MPAS_OCEAN_SPHERE_RADIUS_METERS: f64 = 6_371_220.0;
 
@@ -74,7 +76,9 @@ fn write_compact_mpas_mesh_netcdf_with_radius(
         n_cells,
         n_vertices,
         n_edges,
+        sphere_radius,
         write_ocean_diagnostics,
+        None,
     )?;
     stream_compact_edge_weights_to_netcdf(&mut file, &mesh, None)?;
     finish_compact_mpas_netcdf_file_owned(
@@ -109,7 +113,11 @@ fn add_mpas_netcdf_header(
     Ok(file)
 }
 
-fn finish_mpas_netcdf_file(mut file: netcdf::FileMut, sphere_radius: f64) -> io::Result<()> {
+fn write_mpas_global_attributes(
+    file: &mut netcdf::FileMut,
+    sphere_radius: f64,
+    provenance: Option<&crate::mpas_gridfile_context::MpasGridfileContext>,
+) -> io::Result<()> {
     file.add_attribute("mesh_spec", "1.0")
         .map_err(netcdf_to_io_error)?;
     file.add_attribute("on_a_sphere", "YES")
@@ -128,7 +136,10 @@ fn finish_mpas_netcdf_file(mut file: netcdf::FileMut, sphere_radius: f64) -> io:
         .map_err(netcdf_to_io_error)?;
     file.add_attribute("Conventions", "MPAS")
         .map_err(netcdf_to_io_error)?;
-    file.close().map_err(netcdf_to_io_error)
+    if let Some(ctx) = provenance {
+        ctx.write_delivery_provenance_to_open_file(file)?;
+    }
+    Ok(())
 }
 
 fn define_i32_var(
@@ -214,7 +225,9 @@ pub(crate) fn begin_compact_mpas_netcdf_file(
     n_cells: usize,
     n_vertices: usize,
     n_edges: usize,
+    sphere_radius: f64,
     write_ocean_diagnostics: bool,
+    provenance: Option<&crate::mpas_gridfile_context::MpasGridfileContext>,
 ) -> io::Result<netcdf::FileMut> {
     usize_to_i32("indexToCellID", n_cells)?;
     usize_to_i32("indexToVertexID", n_vertices)?;
@@ -293,7 +306,105 @@ pub(crate) fn begin_compact_mpas_netcdf_file(
     }
     define_f64_var(&mut file, "nominalMinDc", &[], false)?;
     define_f64_var(&mut file, "error_segment", &["nEdges"], has_edges)?;
+    write_mpas_global_attributes(&mut file, sphere_radius, provenance)?;
     Ok(file)
+}
+
+struct WeightChunkBuf {
+    start: usize,
+    end: usize,
+    n: Vec<u8>,
+    e: Vec<[i32; 20]>,
+    w: Vec<[f64; 20]>,
+    err: Vec<f64>,
+}
+
+impl WeightChunkBuf {
+    fn new(capacity_rows: usize) -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            n: vec![0u8; capacity_rows],
+            e: vec![[0i32; 20]; capacity_rows],
+            w: vec![[0.0f64; 20]; capacity_rows],
+            err: vec![0.0f64; capacity_rows],
+        }
+    }
+}
+
+fn fill_weight_chunk(
+    parent: &CompactMpasMesh,
+    subset_maps: Option<&SubsetMaps>,
+    start: usize,
+    end: usize,
+    buf: &mut WeightChunkBuf,
+) -> io::Result<()> {
+    let len = end - start;
+    buf.start = start;
+    buf.end = end;
+    (start..end)
+        .into_par_iter()
+        .zip(buf.n[..len].par_iter_mut())
+        .zip(buf.e[..len].par_iter_mut())
+        .zip(buf.w[..len].par_iter_mut())
+        .zip(buf.err[..len].par_iter_mut())
+        .try_for_each(
+            |((((out_idx, n_out), e_out), w_out), err_out)| -> io::Result<()> {
+                let parent_edge = subset_maps.map_or(out_idx + 1, |maps| maps.kept_edges[out_idx]);
+                let (nw, mut eoe, mut woe, err) = earthmesh_mesh::compute_compact_edge_weights_row(
+                    parent_edge,
+                    &parent.area_cell,
+                    &parent.angle_edge,
+                    &parent.dc_edge,
+                    &parent.dv_edge,
+                    &parent.kite_areas_on_vertex,
+                    &parent.edges_on_cell,
+                    &parent.kite_cells_on_vertex,
+                    &parent.cells_on_edge,
+                    &parent.vertices_on_cell,
+                    &parent.vertices_on_edge,
+                    &parent.n_edges_on_cell,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "failed to compute MPAS weightsOnEdge payload",
+                    )
+                })?;
+                if let Some(maps) = subset_maps {
+                    eoe = eoe.map(|x| remap_id(x, &maps.new_edge));
+                    for slot in 0..20 {
+                        if eoe[slot] == 0 {
+                            woe[slot] = 0.0;
+                        }
+                    }
+                }
+                *n_out = nw as u8;
+                *e_out = eoe;
+                *w_out = woe;
+                *err_out = err;
+                Ok(())
+            },
+        )
+}
+
+fn write_weight_chunk(
+    file: &mut netcdf::FileMut,
+    buf: &WeightChunkBuf,
+    n_edges_on_edge: &mut [u8],
+) -> io::Result<()> {
+    let len = buf.end - buf.start;
+    n_edges_on_edge[buf.start..buf.end].copy_from_slice(&buf.n[..len]);
+    existing_var(file, "edgesOnEdge")?
+        .put_values(buf.e[..len].as_flattened(), (buf.start..buf.end, ..))
+        .map_err(netcdf_to_io_error)?;
+    existing_var(file, "weightsOnEdge")?
+        .put_values(buf.w[..len].as_flattened(), (buf.start..buf.end, ..))
+        .map_err(netcdf_to_io_error)?;
+    existing_var(file, "error_segment")?
+        .put_values(&buf.err[..len], buf.start..buf.end)
+        .map_err(netcdf_to_io_error)?;
+    Ok(())
 }
 
 pub(crate) fn stream_compact_edge_weights_to_netcdf(
@@ -310,74 +421,48 @@ pub(crate) fn stream_compact_edge_weights_to_netcdf(
     }
     let chunk_max = MPAS_WEIGHT_STREAM_CHUNK_ROWS.min(n_edges);
     let mut n_edges_on_edge = vec![0u8; n_edges];
-    let mut chunk_e = vec![[0i32; 20]; chunk_max];
-    let mut chunk_w = vec![[0.0f64; 20]; chunk_max];
-    let mut chunk_err = vec![0.0f64; chunk_max];
 
-    for start in (0..n_edges).step_by(MPAS_WEIGHT_STREAM_CHUNK_ROWS) {
-        let end = (start + MPAS_WEIGHT_STREAM_CHUNK_ROWS).min(n_edges);
-        let len = end - start;
-        (start..end)
-            .into_par_iter()
-            .zip(n_edges_on_edge[start..end].par_iter_mut())
-            .zip(chunk_e[..len].par_iter_mut())
-            .zip(chunk_w[..len].par_iter_mut())
-            .zip(chunk_err[..len].par_iter_mut())
-            .try_for_each(
-                |((((out_idx, n_out), e_out), w_out), err_out)| -> io::Result<()> {
-                    let parent_edge =
-                        subset_maps.map_or(out_idx + 1, |maps| maps.kept_edges[out_idx]);
-                    let (nw, mut eoe, mut woe, err) =
-                        earthmesh_mesh::compute_compact_edge_weights_row(
-                            parent_edge,
-                            &parent.area_cell,
-                            &parent.angle_edge,
-                            &parent.dc_edge,
-                            &parent.dv_edge,
-                            &parent.kite_areas_on_vertex,
-                            &parent.edges_on_cell,
-                            &parent.kite_cells_on_vertex,
-                            &parent.cells_on_edge,
-                            &parent.vertices_on_cell,
-                            &parent.vertices_on_edge,
-                            &parent.n_edges_on_cell,
-                        )
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "failed to compute MPAS weightsOnEdge payload",
-                            )
-                        })?;
-                    if let Some(maps) = subset_maps {
-                        eoe = eoe.map(|x| remap_id(x, &maps.new_edge));
-                        for slot in 0..20 {
-                            if eoe[slot] == 0 {
-                                woe[slot] = 0.0;
-                            }
-                        }
+    if n_edges <= MPAS_WEIGHT_STREAM_CHUNK_ROWS {
+        let mut buf = WeightChunkBuf::new(chunk_max);
+        fill_weight_chunk(parent, subset_maps, 0, n_edges, &mut buf)?;
+        write_weight_chunk(file, &buf, &mut n_edges_on_edge)?;
+    } else {
+        std::thread::scope(|scope| -> io::Result<()> {
+            let (filled_tx, filled_rx) = sync_channel::<io::Result<WeightChunkBuf>>(1);
+            let (free_tx, free_rx) = sync_channel::<WeightChunkBuf>(2);
+            let _ = free_tx.send(WeightChunkBuf::new(chunk_max));
+            let _ = free_tx.send(WeightChunkBuf::new(chunk_max));
+
+            scope.spawn(move || {
+                for start in (0..n_edges).step_by(MPAS_WEIGHT_STREAM_CHUNK_ROWS) {
+                    let end = (start + MPAS_WEIGHT_STREAM_CHUNK_ROWS).min(n_edges);
+                    let Ok(mut buf) = free_rx.recv() else {
+                        break;
+                    };
+                    if let Err(err) = fill_weight_chunk(parent, subset_maps, start, end, &mut buf) {
+                        let _ = filled_tx.send(Err(err));
+                        break;
                     }
-                    *n_out = nw as u8;
-                    *e_out = eoe;
-                    *w_out = woe;
-                    *err_out = err;
-                    Ok(())
-                },
-            )?;
+                    if filled_tx.send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+            });
 
-        existing_var(file, "edgesOnEdge")?
-            .put_values(chunk_e[..len].as_flattened(), (start..end, ..))
-            .map_err(netcdf_to_io_error)?;
-        existing_var(file, "weightsOnEdge")?
-            .put_values(chunk_w[..len].as_flattened(), (start..end, ..))
-            .map_err(netcdf_to_io_error)?;
-        existing_var(file, "error_segment")?
-            .put_values(&chunk_err[..len], start..end)
-            .map_err(netcdf_to_io_error)?;
+            let write_result: io::Result<()> = (|| {
+                while let Ok(item) = filled_rx.recv() {
+                    let buf = item?;
+                    write_weight_chunk(file, &buf, &mut n_edges_on_edge)?;
+                    let _ = free_tx.send(buf);
+                }
+                Ok(())
+            })();
+            // Drop both channel handles before returning so the producer wakes on early write error.
+            drop(free_tx);
+            drop(filled_rx);
+            write_result
+        })?;
     }
-
-    drop(chunk_e);
-    drop(chunk_w);
-    drop(chunk_err);
 
     {
         let mut var = existing_var(file, "nEdgesOnEdge")?;
@@ -442,6 +527,19 @@ pub(crate) fn finish_compact_mpas_netcdf_file_owned(
     let n_vertices = x_vertex.len() - 1;
     let n_edges = x_edge.len() - 1;
 
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let mut sub_started = Instant::now();
+    let log_sub = |phase: &str, started: &mut Instant| {
+        if timing_enabled {
+            eprintln!(
+                "earthmesh_delivery: cmrc_timing phase={phase} elapsed_ms={}{}",
+                started.elapsed().as_millis(),
+                crate::format_cmrc_memory_suffix()
+            );
+            *started = Instant::now();
+        }
+    };
+
     {
         let mut var = existing_var(&mut file, "indexToCellID")?;
         put_one_to_n_i32_chunked(&mut var, n_cells)?;
@@ -471,6 +569,7 @@ pub(crate) fn finish_compact_mpas_netcdf_file_owned(
     put_existing_scaled_f64_1d_owned(&mut file, "xEdge", x_edge, sphere_radius)?;
     put_existing_scaled_f64_1d_owned(&mut file, "yEdge", y_edge, sphere_radius)?;
     put_existing_scaled_f64_1d_owned(&mut file, "zEdge", z_edge, sphere_radius)?;
+    log_sub("mpas_nc_coords", &mut sub_started);
 
     if write_ocean_diagnostics {
         write_mpas_ocean_quality_fields_slices_impl(
@@ -483,6 +582,7 @@ pub(crate) fn finish_compact_mpas_netcdf_file_owned(
             &dv_edge,
             false,
         )?;
+        log_sub("mpas_nc_ocean_diag", &mut sub_started);
     }
 
     {
@@ -535,6 +635,7 @@ pub(crate) fn finish_compact_mpas_netcdf_file_owned(
         put_i32_fixed_rows(&mut var, &vertices_on_edge[1..])?;
     }
     drop(vertices_on_edge);
+    log_sub("mpas_nc_connectivity", &mut sub_started);
 
     let area_scale = sphere_radius * sphere_radius;
     put_existing_scaled_f64_1d_owned(&mut file, "areaCell", area_cell, area_scale)?;
@@ -553,8 +654,10 @@ pub(crate) fn finish_compact_mpas_netcdf_file_owned(
     existing_var(&mut file, "nominalMinDc")?
         .put_values(&[nominal_min_dc * sphere_radius], ..)
         .map_err(netcdf_to_io_error)?;
+    log_sub("mpas_nc_metrics", &mut sub_started);
 
-    finish_mpas_netcdf_file(file, sphere_radius)?;
+    file.close().map_err(netcdf_to_io_error)?;
+    log_sub("mpas_nc_close", &mut sub_started);
 
     Ok(MpasMeshWriteReport {
         output: output.to_path_buf(),
@@ -1110,6 +1213,23 @@ mod tests {
     fn assert_netcdf_bit_exact(a: &Path, b: &Path) {
         let fa = netcdf::open(a).unwrap();
         let fb = netcdf::open(b).unwrap();
+        let attrs_a: Vec<(String, netcdf::AttributeValue)> = fa
+            .attributes()
+            .map(|att| (att.name().to_string(), att.value().unwrap()))
+            .collect();
+        let attrs_b: Vec<(String, netcdf::AttributeValue)> = fb
+            .attributes()
+            .map(|att| (att.name().to_string(), att.value().unwrap()))
+            .collect();
+        assert_eq!(attrs_a.len(), attrs_b.len());
+        for (name, val_a) in &attrs_a {
+            let val_b = &attrs_b
+                .iter()
+                .find(|(other, _)| other == name)
+                .unwrap_or_else(|| panic!("missing global attr {name}"))
+                .1;
+            assert_eq!(val_a, val_b, "global attribute mismatch for {name}");
+        }
         let names_a: Vec<String> = fa.variables().map(|v| v.name()).collect();
         let names_b: Vec<String> = fb.variables().map(|v| v.name()).collect();
         assert_eq!(names_a, names_b);
@@ -1196,7 +1316,9 @@ mod tests {
             maps.kept_cells.len(),
             maps.kept_vertices.len(),
             maps.kept_edges.len(),
+            MPAS_OCEAN_SPHERE_RADIUS_METERS,
             true,
+            None,
         )
         .unwrap();
         stream_compact_edge_weights_to_netcdf(&mut nc_file, &cmp_mpas, Some(&maps)).unwrap();

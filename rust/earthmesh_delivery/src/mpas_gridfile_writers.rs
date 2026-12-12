@@ -549,7 +549,9 @@ fn write_final_mpas(
                 n_cells,
                 n_vertices,
                 n_edges,
+                sphere_radius,
                 write_ocean_diagnostics,
+                Some(&context),
             )?;
             stream_compact_edge_weights_to_netcdf(&mut nc_file, &full, subset_maps.as_ref())?;
             log_phase("mpas_stream_weights", &mut phase_started);
@@ -577,7 +579,6 @@ fn write_final_mpas(
                 write_ocean_diagnostics,
                 &staged_mesh,
             )?;
-            context.write_delivery_provenance(&staged_mesh)?;
             log_phase("mpas_write_netcdf", &mut phase_started);
             // Mesh is the readiness marker: publish it after graph, restore last.
             publish_artifacts(

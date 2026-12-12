@@ -32,6 +32,10 @@ pub fn open_netcdf(path: impl AsRef<Path>) -> Result<netcdf::File, netcdf::Error
 pub fn create_netcdf(path: impl AsRef<Path>) -> Result<netcdf::FileMut, netcdf::Error> {
     let _guard = hdf5_sys::LOCK.lock();
     suppress_hdf5_error_stack();
+    // On Unix/ext4, pre-creating an empty file before `netcdf::create` (which opens with
+    // O_TRUNC) triggers ext4's `auto_da_alloc` heuristic and forces synchronous full-file
+    // writeback inside `close()`.
+    #[cfg(windows)]
     if !path.as_ref().exists() {
         let _ = std::fs::File::create(path.as_ref());
     }
@@ -79,6 +83,30 @@ mod tests {
             message.contains("could not be opened as NetCDF"),
             "{message}"
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn create_netcdf_creates_new_file_and_roundtrips_variable() {
+        let path = std::env::temp_dir().join(format!(
+            "earthmesh_netcdf_direct_create_{}.nc4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut file = create_netcdf(&path).expect("direct create_netcdf must succeed");
+        file.add_dimension("n", 3).unwrap();
+        let mut var = file.add_variable::<i32>("ids", &["n"]).unwrap();
+        var.put_values(&[10_i32, 20, 30], ..).unwrap();
+        file.close().unwrap();
+
+        let reopened = open_netcdf(&path).unwrap();
+        let values = reopened
+            .variable("ids")
+            .unwrap()
+            .get_values::<i32, _>(..)
+            .unwrap();
+        assert_eq!(values, vec![10, 20, 30]);
         let _ = std::fs::remove_file(path);
     }
 }

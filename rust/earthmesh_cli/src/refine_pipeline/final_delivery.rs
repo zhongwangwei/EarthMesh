@@ -203,6 +203,7 @@ pub fn run_refine_pipeline_with_delivery(
     }
     // References inside producer manifests/reports must survive scratch cleanup.
     // Only exact current-attempt artifact paths are rewritten, never input paths.
+    let stage_publish_started = Instant::now();
     for (source, published) in &files {
         let staged = stage.path(published)?;
         if source.extension().is_some_and(|ext| ext == "json") {
@@ -214,7 +215,7 @@ pub fn run_refine_pipeline_with_delivery(
                 serde_json::to_vec_pretty(&document).map_err(io::Error::other)?,
             )?;
         } else {
-            fs::copy(source, staged)?;
+            move_or_copy_staged_artifact(source, &staged)?;
         }
     }
     if let Some(certified) = &report.certified_run {
@@ -300,7 +301,21 @@ pub fn run_refine_pipeline_with_delivery(
             "skipped_reason":skipped_reason,
         }), &report.output.output, quality.unwrap().verdict, &models, &auxiliary_refs)?;
     }
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_cli: cmrc_timing phase=delivery_stage_publish elapsed_ms={}{}",
+            stage_publish_started.elapsed().as_millis(),
+            earthmesh_delivery::format_cmrc_memory_suffix()
+        );
+    }
     Ok(report)
+}
+
+fn move_or_copy_staged_artifact(source: &Path, destination: &Path) -> io::Result<()> {
+    if fs::rename(source, destination).is_ok() {
+        return Ok(());
+    }
+    fs::copy(source, destination).map(|_| ())
 }
 
 fn refinement_inputs(
@@ -581,4 +596,45 @@ pub(super) fn generate_carrier(
         gridfile,
         fvcom_2dm: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn move_or_copy_staged_artifact_renames_within_same_filesystem() {
+        let root = std::env::temp_dir().join(format!(
+            "earthmesh-move-staged-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("mesh.nc4");
+        let dst = dst_dir.join("mesh.nc4");
+        fs::write(&src, b"earthmesh-zero-copy-stage").unwrap();
+        #[cfg(unix)]
+        let src_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&src).unwrap().ino()
+        };
+
+        move_or_copy_staged_artifact(&src, &dst).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"earthmesh-zero-copy-stage");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&dst).unwrap().ino(), src_ino);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }
