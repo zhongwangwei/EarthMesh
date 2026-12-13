@@ -94,6 +94,13 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
     let mesh = read_unstructured_mesh_netcdf(input_gridfile)?;
     log_phase("landtype_read", &mut phase_started);
     let raw_layout = mask_postproc_layout_from_unstructured_mesh(&mesh, mode_grid)?;
+    let write_empty_obc = if !keep_land && mode_grid.trim() == "tri" {
+        let input = crate::unstructured_mesh_support::check_unstructured_mesh_topology(&mesh);
+        input.is_consistent() && input.boundary_loop_count == 0
+    } else {
+        false
+    };
+    drop(mesh);
     let raw_points = raw_layout.ustr_points;
     let layout = ensure_leading_mask_postproc_placeholder(raw_layout);
     log_phase("landtype_layout", &mut phase_started);
@@ -178,6 +185,8 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
     log_phase("landtype_components", &mut phase_started);
     let mut report =
         finalize_mask_postproc_layout_with_reindex_report(&layout, &is_in_domain, mode_grid)?;
+    let ustr_points = layout.ustr_points;
+    drop(layout);
     log_phase("landtype_finalize", &mut phase_started);
     let mut source_metadata = refine_levels_from_gridfile(input_gridfile)?;
     if let Some(levels) = m_refine_level {
@@ -190,9 +199,25 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
         mode_grid,
         &report,
         &is_in_domain,
-        layout.ustr_points,
+        ustr_points,
         &source_metadata,
     )?;
+    drop(is_in_domain);
+    drop(source_metadata);
+    report.final_data = earthmesh_mesh::MaskPostprocFinalData {
+        points_final: 0,
+        bounds_final: 0,
+        center_coordinates_final: Vec::new(),
+        vertex_coordinates_final: Vec::new(),
+        center_neighbors_final: Vec::new(),
+        vertex_neighbors_final: Vec::new(),
+        center_neighbor_counts_final: Vec::new(),
+        vertex_neighbor_counts_final: Vec::new(),
+    };
+    report.vertex_reindex = earthmesh_mesh::VertexReindex {
+        sorted_vertices: Vec::new(),
+        vertex_mapping: Vec::new(),
+    };
     if mode_grid.trim() == "tri" {
         // A carve can leave a vertex where the surviving cells fall into more
         // than one fan -- the mesh pinches to a point there, which the
@@ -213,17 +238,14 @@ pub fn write_landtype_masked_gridfile_with_refine_levels(
         final_metadata.slices(),
     )?;
     log_phase("landtype_write", &mut phase_started);
-    if !keep_land && mode_grid.trim() == "tri" {
+    if write_empty_obc {
         // Carving a closed sphere leaves only coastline: no boundary is open,
         // and FVCOM treats every unlisted boundary as a wall. Say so in the
         // file, because final delivery refuses a bounded mesh whose context is
         // absent -- absent means "never classified", not "none open". A
         // bounded input keeps it absent: its inherited cut edges may be open,
         // and nothing here can tell.
-        let input = crate::unstructured_mesh_support::check_unstructured_mesh_topology(&mesh);
-        if input.is_consistent() && input.boundary_loop_count == 0 {
-            crate::obc_boundary_io::write_gridfile_obc_order(output_gridfile.as_ref(), &[])?;
-        }
+        crate::obc_boundary_io::write_gridfile_obc_order(output_gridfile.as_ref(), &[])?;
     }
     Ok(kept)
 }

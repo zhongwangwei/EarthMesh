@@ -468,9 +468,27 @@ pub struct TopologyAuditSummary {
 }
 
 pub fn audit_topology_summary(mesh: &QualityMeshInput) -> TopologyAuditSummary {
+    audit_topology_summary_inner(mesh, false)
+}
+
+/// Same as [`audit_topology_summary`], deriving cell-neighbor continuity from
+/// shared edges rather than comparing against pre-populated `cell.neighbors`.
+pub fn audit_topology_summary_derived_neighbors(mesh: &QualityMeshInput) -> TopologyAuditSummary {
+    audit_topology_summary_inner(mesh, true)
+}
+
+fn audit_topology_summary_inner(
+    mesh: &QualityMeshInput,
+    derived_neighbors_only: bool,
+) -> TopologyAuditSummary {
     let edges = CompactEdgeTable::build(mesh);
     let pre = PrecomputedTopology::compute(mesh, &edges);
-    let issues = MeshTopologyValidator::new(mesh).validate_all_from_precomputed(&edges, &pre);
+    let validator = MeshTopologyValidator::new(mesh);
+    let issues = if derived_neighbors_only {
+        validator.validate_derived_topology_from_precomputed(&edges, &pre)
+    } else {
+        validator.validate_all_from_precomputed(&edges, &pre)
+    };
     let nv = mesh.vertices.len();
     let genus_zero_euler_expectation = if !mesh.cells.is_empty()
         && pre.boundary.invalid_vertex_degrees.is_empty()
@@ -1487,6 +1505,92 @@ impl<'a> MeshTopologyValidator<'a> {
         issues
     }
 
+    pub(crate) fn validate_transition_continuity_from_edges(
+        &self,
+        edges: &CompactEdgeTable,
+    ) -> Vec<TopologyIssue> {
+        let max_jump = self.max_adjacent_level_jump;
+        let has_discontinuity = edges.edges.par_iter().any(|entry| {
+            if entry.count() < 2 {
+                return false;
+            }
+            let mut tmp = [0u32; 2];
+            let cells = edges.entry_cells(entry, &mut tmp);
+            for (idx, &a) in cells.iter().enumerate() {
+                let Some(la) = self.mesh.cells.get(a as usize).and_then(|c| c.refine_level) else {
+                    continue;
+                };
+                for &b in &cells[idx + 1..] {
+                    if a == b {
+                        continue;
+                    }
+                    if self
+                        .mesh
+                        .cells
+                        .get(b as usize)
+                        .and_then(|c| c.refine_level)
+                        .is_some_and(|lb| la.abs_diff(lb) > max_jump)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        if !has_discontinuity {
+            return Vec::new();
+        }
+        let mut issues = Vec::new();
+        for ci in 0..self.nc() {
+            if issues.len() >= MAX_ISSUES_PER_TYPE {
+                break;
+            }
+            let cell = &self.mesh.cells[ci];
+            let Some(la) = cell.refine_level else {
+                continue;
+            };
+            let m = cell.vertices.len();
+            let mut neighbors = Vec::with_capacity(m);
+            for k in 0..m {
+                let a = cell.vertices[k];
+                let b = cell.vertices[(k + 1) % m];
+                if let Some(entry) = edges.get(a, b) {
+                    let mut tmp = [0u32; 2];
+                    for &other in edges.entry_cells(entry, &mut tmp) {
+                        let nb = other as usize;
+                        if nb != ci && !neighbors.contains(&nb) {
+                            neighbors.push(nb);
+                        }
+                    }
+                }
+            }
+            neighbors.sort_unstable();
+            for nb in neighbors {
+                let Some(lb) = self.mesh.cells.get(nb).and_then(|o| o.refine_level) else {
+                    continue;
+                };
+                if la.abs_diff(lb) > max_jump {
+                    push_capped(
+                        &mut issues,
+                        0,
+                        TopologyIssue::new(
+                            TopologyIssueType::TransitionDiscontinuity,
+                            Some(ci),
+                            None,
+                            None,
+                            format!(
+                                "cells {ci}/{nb} differ by {} refinement levels (> {max_jump})",
+                                la.abs_diff(lb)
+                            ),
+                            "insert transition cells or smooth target levels",
+                        ),
+                    );
+                }
+            }
+        }
+        issues
+    }
+
     pub fn validate_connected_components(&self) -> Vec<TopologyIssue> {
         let edges = CompactEdgeTable::build(self.mesh);
         self.validate_connected_components_count(connected_component_count_from_edges(
@@ -1665,6 +1769,27 @@ impl<'a> MeshTopologyValidator<'a> {
         all.extend(self.validate_orphan_cells_from_edges(edges));
         all.extend(self.validate_refinement_levels());
         all.extend(self.validate_transition_continuity());
+        all.extend(self.validate_connected_components_count(pre.components));
+        all.extend(self.validate_non_manifold_vertex_fans_list(&pre.non_manifold_fans));
+        all.extend(self.validate_boundary_contract_from_precomputed(edges, pre));
+        all
+    }
+
+    pub(crate) fn validate_derived_topology_from_precomputed(
+        &self,
+        edges: &CompactEdgeTable,
+        pre: &PrecomputedTopology,
+    ) -> Vec<TopologyIssue> {
+        let mut all = Vec::new();
+        all.extend(self.validate_indices());
+        all.extend(self.validate_dangling_edges());
+        all.extend(self.validate_duplicate_edges_from_edges(edges));
+        all.extend(self.validate_shared_edge_orientation_from_edges(edges));
+        all.extend(self.validate_cell_vertex_incidence());
+        all.extend(self.validate_polygon_edge_counts());
+        all.extend(self.validate_orphan_cells_from_edges(edges));
+        all.extend(self.validate_refinement_levels());
+        all.extend(self.validate_transition_continuity_from_edges(edges));
         all.extend(self.validate_connected_components_count(pre.components));
         all.extend(self.validate_non_manifold_vertex_fans_list(&pre.non_manifold_fans));
         all.extend(self.validate_boundary_contract_from_precomputed(edges, pre));

@@ -1209,6 +1209,135 @@ pub fn compute(input: &QualityMeshInput, thresholds: &QualityThresholds) -> Mesh
     compute_with_options(input, thresholds, QualityComputationOptions::default())
 }
 
+/// Lightweight geometry/topology audit for domain publication prior to final admission.
+///
+/// Matches the `min_angle_deg`, `max_angle_deg`, polygon validity counts,
+/// `connected_component_count`, and `topology_issues` of [`compute`] without
+/// computing full statistical distributions, edge lengths, CV, or gates.
+#[derive(Debug, Clone)]
+pub struct DomainPublicationAudit {
+    pub cell_count: usize,
+    pub min_angle_deg: f64,
+    pub max_angle_deg: f64,
+    pub non_finite_cell_count: usize,
+    pub invalid_polygon_count: usize,
+    pub zero_area_cell_count: usize,
+    pub negative_area_cell_count: usize,
+    pub self_intersection_count: usize,
+    pub connected_component_count: usize,
+    pub topology_issues: Vec<topology::TopologyIssue>,
+}
+
+/// Compute the lightweight domain-publication audit (parallel geometry validity
+/// and angle extrema plus topology summary).
+pub fn audit_domain_publication(input: &QualityMeshInput) -> DomainPublicationAudit {
+    #[derive(Clone, Copy)]
+    struct ChunkAudit {
+        non_finite_cell_count: usize,
+        invalid_polygon_count: usize,
+        zero_area_cell_count: usize,
+        negative_area_cell_count: usize,
+        self_intersection_count: usize,
+        min_angle_deg: f64,
+        max_angle_deg: f64,
+    }
+
+    impl Default for ChunkAudit {
+        fn default() -> Self {
+            Self {
+                non_finite_cell_count: 0,
+                invalid_polygon_count: 0,
+                zero_area_cell_count: 0,
+                negative_area_cell_count: 0,
+                self_intersection_count: 0,
+                min_angle_deg: f64::INFINITY,
+                max_angle_deg: f64::NEG_INFINITY,
+            }
+        }
+    }
+
+    let topo = topology::audit_topology_summary_derived_neighbors(input);
+    let reduced = input
+        .cells
+        .par_chunks(QUALITY_CELL_CHUNK)
+        .map(|chunk| {
+            let mut acc = ChunkAudit::default();
+            let mut ring_buf = Vec::<Point>::with_capacity(16);
+            let mut xyz_scratch = Vec::<[f64; 3]>::with_capacity(16);
+            for cell in chunk {
+                if !fill_cell_ring(input, cell, &mut ring_buf) {
+                    continue;
+                }
+                let spherical = match try_spherical_polygon_area(&ring_buf) {
+                    Ok(area) => area,
+                    Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => {
+                        acc.non_finite_cell_count += 1;
+                        continue;
+                    }
+                    Err(SphericalPolygonError::SelfIntersection { .. }) => {
+                        acc.self_intersection_count += 1;
+                        acc.invalid_polygon_count += 1;
+                        continue;
+                    }
+                    Err(SphericalPolygonError::DegenerateArea) => {
+                        acc.zero_area_cell_count += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        acc.invalid_polygon_count += 1;
+                        continue;
+                    }
+                };
+                if spherical.winding == SphericalWinding::Clockwise {
+                    acc.negative_area_cell_count += 1;
+                }
+                let area = spherical.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM;
+                if !area.is_finite() || area <= 1.0e-12 {
+                    acc.zero_area_cell_count += 1;
+                    continue;
+                }
+                if let Some((c_min, c_max, _)) =
+                    interior_angle_stats(&ring_buf, spherical.winding, 0.0, &mut xyz_scratch)
+                {
+                    acc.min_angle_deg = acc.min_angle_deg.min(c_min);
+                    acc.max_angle_deg = acc.max_angle_deg.max(c_max);
+                }
+            }
+            acc
+        })
+        .reduce(ChunkAudit::default, |mut a, b| {
+            a.non_finite_cell_count += b.non_finite_cell_count;
+            a.invalid_polygon_count += b.invalid_polygon_count;
+            a.zero_area_cell_count += b.zero_area_cell_count;
+            a.negative_area_cell_count += b.negative_area_cell_count;
+            a.self_intersection_count += b.self_intersection_count;
+            a.min_angle_deg = a.min_angle_deg.min(b.min_angle_deg);
+            a.max_angle_deg = a.max_angle_deg.max(b.max_angle_deg);
+            a
+        });
+
+    DomainPublicationAudit {
+        cell_count: input.cells.len(),
+        min_angle_deg: if reduced.min_angle_deg.is_finite() {
+            reduced.min_angle_deg
+        } else {
+            f64::NAN
+        },
+        max_angle_deg: if reduced.max_angle_deg.is_finite() {
+            reduced.max_angle_deg
+        } else {
+            f64::NAN
+        },
+        non_finite_cell_count: reduced.non_finite_cell_count,
+        invalid_polygon_count: reduced.invalid_polygon_count,
+        zero_area_cell_count: reduced.zero_area_cell_count,
+        negative_area_cell_count: reduced.negative_area_cell_count,
+        self_intersection_count: reduced.self_intersection_count,
+        connected_component_count: topo.components,
+        topology_issues: topo.issues,
+    }
+}
+
 const QUALITY_CELL_CHUNK: usize = 4096;
 
 #[derive(Default)]
@@ -3514,5 +3643,117 @@ mod tests {
         assert!((m.mean - expected.mean).abs() / expected.mean.abs() <= 1e-12);
         assert!((m.std - expected.std).abs() / expected.std.abs() <= 1e-12);
         assert!((m.cv - expected.cv).abs() / expected.cv.abs() <= 1e-12);
+    }
+
+    #[test]
+    fn audit_domain_publication_matches_full_compute() {
+        let vertices = vec![
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(0.0, 1.0),
+            Point::new(1.0, 1.0),
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(f64::NAN, 0.0),
+        ];
+        let cells_with_neighbors = vec![
+            QualityCell {
+                vertices: vec![0, 1, 2],
+                refine_level: Some(0),
+                neighbors: vec![1],
+            },
+            // Clockwise winding -> negative_area_cell_count, plus >1 level jump vs cell 0.
+            QualityCell {
+                vertices: vec![1, 2, 3],
+                refine_level: Some(2),
+                neighbors: vec![0],
+            },
+            // Degenerate zero-area cell.
+            QualityCell {
+                vertices: vec![4, 5, 6],
+                refine_level: Some(0),
+                neighbors: vec![],
+            },
+            // Non-finite coordinate cell.
+            QualityCell {
+                vertices: vec![0, 1, 7],
+                refine_level: Some(0),
+                neighbors: vec![],
+            },
+        ];
+        let cells_without_neighbors: Vec<QualityCell> = cells_with_neighbors
+            .iter()
+            .map(|c| QualityCell {
+                vertices: c.vertices.clone(),
+                refine_level: c.refine_level,
+                neighbors: Vec::new(),
+            })
+            .collect();
+        let full = compute(
+            &QualityMeshInput {
+                vertices: vertices.clone(),
+                cells: cells_with_neighbors,
+            },
+            &QualityThresholds::default(),
+        );
+        let audit = audit_domain_publication(&QualityMeshInput {
+            vertices,
+            cells: cells_without_neighbors,
+        });
+
+        assert_eq!(audit.cell_count, full.geometry.cell_count);
+        assert_eq!(audit.min_angle_deg, full.geometry.min_angle_deg);
+        assert_eq!(audit.max_angle_deg, full.geometry.max_angle_deg);
+        assert_eq!(
+            audit.non_finite_cell_count,
+            full.geometry.non_finite_cell_count
+        );
+        assert_eq!(
+            audit.invalid_polygon_count,
+            full.geometry.invalid_polygon_count
+        );
+        assert_eq!(
+            audit.zero_area_cell_count,
+            full.geometry.zero_area_cell_count
+        );
+        assert_eq!(
+            audit.negative_area_cell_count,
+            full.geometry.negative_area_cell_count
+        );
+        assert_eq!(
+            audit.self_intersection_count,
+            full.geometry.self_intersection_count
+        );
+        assert_eq!(
+            audit.connected_component_count,
+            full.topology.connected_component_count
+        );
+        let audit_issues: Vec<_> = audit
+            .topology_issues
+            .iter()
+            .map(|i| {
+                (
+                    i.issue_type.as_str(),
+                    i.severity.as_str(),
+                    i.message.as_str(),
+                )
+            })
+            .collect();
+        let full_issues: Vec<_> = full
+            .topology_issues
+            .iter()
+            .map(|i| {
+                (
+                    i.issue_type.as_str(),
+                    i.severity.as_str(),
+                    i.message.as_str(),
+                )
+            })
+            .collect();
+        assert!(audit_issues
+            .iter()
+            .any(|&(kind, _, _)| kind == "transition_discontinuity"));
+        assert_eq!(audit_issues, full_issues);
     }
 }

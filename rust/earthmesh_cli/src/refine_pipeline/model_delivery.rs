@@ -21,6 +21,7 @@ pub(super) fn write_available_models(
     parent: Option<&Path>,
     quality: &MeshQualityReport,
     admitted_points: Option<crate::GridfileMeshPoints>,
+    parent_topology_verified: bool,
 ) -> io::Result<(BTreeMap<&'static str, PathBuf>, Option<&'static str>)> {
     if legacy_unset(config.output_format.trim()) {
         return Ok((
@@ -47,6 +48,7 @@ pub(super) fn write_available_models(
                 quality,
                 target.model_format,
                 admitted_points,
+                parent_topology_verified,
             )
         }
         (MeshCellKind::Tri, ModelFormat::Fvcom) => write_fvcom_model(gridfile, quality),
@@ -65,6 +67,7 @@ fn write_mpas_models(
     quality: &MeshQualityReport,
     format: ModelFormat,
     admitted_points: Option<crate::GridfileMeshPoints>,
+    parent_topology_verified: bool,
 ) -> io::Result<(BTreeMap<&'static str, PathBuf>, Option<&'static str>)> {
     if crate::mpas_gridfile_context::read_mpas_gridfile_context(gridfile)?.is_none() {
         return Ok((
@@ -125,12 +128,13 @@ fn write_mpas_models(
         });
     let (mesh, graph) = match (parent, admitted_points) {
         (Some(parent), Some(points)) => {
-            crate::mpas_gridfile_writers::write_mpas_from_admitted_gridfile_with_parent_verified(
+            crate::mpas_gridfile_writers::write_mpas_from_admitted_gridfile_with_verified_parent(
                 gridfile,
                 parent,
                 &output,
                 format,
                 points,
+                parent_topology_verified,
                 selected_topology_verified,
             )?
         }
@@ -356,6 +360,7 @@ mod tests {
             None,
             &quality(0),
             None,
+            false,
         )
         .unwrap();
         assert!(artifacts.is_empty());
@@ -383,6 +388,7 @@ mod tests {
             None,
             &quality(0),
             None,
+            false,
         )
         .unwrap();
         assert!(artifacts.is_empty());
@@ -400,6 +406,7 @@ mod tests {
             None,
             &quality(0),
             None,
+            false,
         )
         .unwrap();
         assert!(artifacts.is_empty());
@@ -419,9 +426,15 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let gridfile = root.join("native.nc4");
         netcdf::create(&gridfile).unwrap().close().unwrap();
-        let (artifacts, reason) =
-            write_available_models(&config("hex", "MPAS"), &gridfile, None, &quality(0), None)
-                .unwrap();
+        let (artifacts, reason) = write_available_models(
+            &config("hex", "MPAS"),
+            &gridfile,
+            None,
+            &quality(0),
+            None,
+            false,
+        )
+        .unwrap();
         assert!(artifacts.is_empty());
         assert_eq!(
             reason,

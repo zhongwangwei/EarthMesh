@@ -367,15 +367,18 @@ pub(super) fn publish_certified_domain_gridfile(
         )?;
     }
     let quality_input = match mode_grid {
-        "hex" => crate::grid_quality_pipeline::quality_input_from_gridfile_hex(&quality_mesh)?,
-        _ => crate::grid_quality_pipeline::quality_input_from_gridfile(&quality_mesh)?,
+        "hex" => crate::grid_quality_pipeline::quality_input_from_gridfile_hex_without_neighbors(
+            &quality_mesh,
+        )?,
+        _ => crate::grid_quality_pipeline::quality_input_from_gridfile_without_neighbors(
+            &quality_mesh,
+        )?,
     };
-    let quality_report = earthmesh_quality::compute(
-        &quality_input,
-        &earthmesh_quality::QualityThresholds::default(),
-    );
-    let published_minimum = quality_report.geometry.min_angle_deg;
-    let published_maximum = quality_report.geometry.max_angle_deg;
+    let quality_audit = earthmesh_quality::audit_domain_publication(&quality_input);
+    drop(quality_input);
+    drop(quality_mesh);
+    let published_minimum = quality_audit.min_angle_deg;
+    let published_maximum = quality_audit.max_angle_deg;
     let delivery_window =
         earthmesh_refine_certified::AngleContract::for_id(angle_contract).final_delivery;
     if !published_minimum.is_finite() || !published_maximum.is_finite() {
@@ -394,19 +397,19 @@ pub(super) fn publish_certified_domain_gridfile(
         ));
     }
     if mode_grid == "hex"
-        && (quality_report.geometry.non_finite_cell_count > 0
-            || quality_report.geometry.invalid_polygon_count > 0
-            || quality_report.geometry.zero_area_cell_count > 0
-            || quality_report.geometry.negative_area_cell_count > 0
-            || quality_report.geometry.self_intersection_count > 0)
+        && (quality_audit.non_finite_cell_count > 0
+            || quality_audit.invalid_polygon_count > 0
+            || quality_audit.zero_area_cell_count > 0
+            || quality_audit.negative_area_cell_count > 0
+            || quality_audit.self_intersection_count > 0)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "CMRC published Hex domain contains invalid geometry",
         ));
     }
-    let component_count = quality_report.topology.connected_component_count;
-    let mut quality_issues = quality_report.topology_issues.clone();
+    let component_count = quality_audit.connected_component_count;
+    let mut quality_issues = quality_audit.topology_issues;
     if mesh_type == "landmesh"
         || (domain_region.is_some() && mesh_type != "oceanmesh")
         || (mesh_type == "oceanmesh" && !config.isolated_ocean)
@@ -451,7 +454,7 @@ pub(super) fn publish_certified_domain_gridfile(
         .collect::<Vec<_>>();
     Ok(CertifiedDomainPublication {
         report: crate::unstructured_mesh_write_report_from_file(output_gridfile)?,
-        kept_cells: kept_cells.unwrap_or(quality_report.geometry.cell_count),
+        kept_cells: kept_cells.unwrap_or(quality_audit.cell_count),
         topology: serde_json::json!({
             "boundary_loops": topology.boundary_loop_count,
             "boundary_vertex_degree_violations": topology.boundary_vertex_degree_violation_count,
@@ -462,7 +465,7 @@ pub(super) fn publish_certified_domain_gridfile(
         quality_topology: (component_count, quality_issue_json),
         geometry: serde_json::json!({
             "cell_view": mode_grid,
-            "cells": quality_report.geometry.cell_count,
+            "cells": quality_audit.cell_count,
             "minimum_angle_deg": published_minimum,
             "maximum_angle_deg": published_maximum,
             "contract_minimum_deg": (mode_grid == "tri").then_some(delivery_window.minimum_degrees),

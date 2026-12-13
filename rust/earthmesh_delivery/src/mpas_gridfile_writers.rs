@@ -253,6 +253,29 @@ pub fn write_mpas_from_admitted_gridfile_with_parent_verified(
     selected_points: crate::GridfileMeshPoints,
     selected_topology_verified: bool,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_mpas_from_admitted_gridfile_with_verified_parent(
+        gridfile,
+        parent_gridfile,
+        output_dir,
+        format,
+        selected_points,
+        false,
+        selected_topology_verified,
+    )
+}
+
+/// Same as [`write_mpas_from_admitted_gridfile_with_parent_verified`], also
+/// skipping the redundant closed-parent `audit_topology_summary` when the
+/// closed parent was already certified in the same run.
+pub fn write_mpas_from_admitted_gridfile_with_verified_parent(
+    gridfile: impl AsRef<Path>,
+    parent_gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    selected_points: crate::GridfileMeshPoints,
+    source_topology_verified: bool,
+    selected_topology_verified: bool,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     write_final_mpas(
         gridfile.as_ref(),
         Some(parent_gridfile.as_ref()),
@@ -260,7 +283,7 @@ pub fn write_mpas_from_admitted_gridfile_with_parent_verified(
         format,
         None,
         Some(selected_points),
-        false,
+        source_topology_verified,
         selected_topology_verified,
     )
 }
@@ -319,7 +342,21 @@ fn write_final_mpas(
             }
             None => {
                 let points = crate::read_gridfile_mesh_points(source)?;
-                validate_final_mpas_topology(&points, open_sites.is_none())?;
+                if source_topology_verified && open_sites.is_none() {
+                    crate::gridfile_quality_input::validate_gridfile_hex_native_rings(&points)?;
+                    let source_first = crate::gridfile_w_row_layout(&points).first_physical_row;
+                    if points.n_w[source_first..]
+                        .par_iter()
+                        .any(|&n| !(5..=7).contains(&n))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MPAS final cells require 5..=7 corners",
+                        ));
+                    }
+                } else {
+                    validate_final_mpas_topology(&points, open_sites.is_none())?;
+                }
                 points
             }
         };

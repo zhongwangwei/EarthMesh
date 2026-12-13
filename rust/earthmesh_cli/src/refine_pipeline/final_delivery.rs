@@ -179,12 +179,18 @@ pub fn run_refine_pipeline_with_delivery(
         }
         if models.is_empty() {
             let delivery_started = Instant::now();
+            let parent_topology_verified = config.mask_domain_global
+                && report
+                    .certified_run
+                    .as_ref()
+                    .is_some_and(|c| c.topology_errors == 0 && c.dual_errors == 0);
             let (generated, reason) = super::model_delivery::write_available_models(
                 &config,
                 &native,
                 parent.as_deref(),
                 quality.as_ref().unwrap(),
                 admitted_points,
+                parent_topology_verified,
             )?;
             if timing_enabled {
                 eprintln!(

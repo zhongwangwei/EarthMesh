@@ -1,5 +1,7 @@
 use super::*;
 use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Result of pruning a masked domain down to its largest edge-connected piece.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +112,7 @@ pub fn retain_edge_connected_components_with_hard_demand_one_based(
     let latest = loop {
         // Component selection goes first so the reported count is the carve's
         // own, before any fan pruning has reshaped the domain.
-        let pass = retain_largest_component_pass_one_based(
+        let pass_removed = retain_largest_component_pass_one_based(
             is_in_domain,
             center_neighbors,
             center_neighbor_counts,
@@ -118,9 +120,8 @@ pub fn retain_edge_connected_components_with_hard_demand_one_based(
             vertex_neighbor_counts,
             hard_demand,
         )?;
-        removed_cell_ids.extend(pass.removed_cell_ids.iter().copied());
-        initial_component_count.get_or_insert(pass.component_count);
-        let pass_removed_nothing = pass.removed_cell_ids.is_empty();
+        removed_cell_ids.extend(pass_removed.removed_cell_ids.iter().copied());
+        initial_component_count.get_or_insert(pass_removed.component_count);
 
         let fan_removed = split_non_manifold_vertex_fans_one_based(
             is_in_domain,
@@ -130,16 +131,19 @@ pub fn retain_edge_connected_components_with_hard_demand_one_based(
             vertex_neighbor_counts,
             hard_demand,
         )?;
-        demanded_isolated_removed_cell_count += pass.demanded_isolated_removed_cell_count;
+        demanded_isolated_removed_cell_count += pass_removed.demanded_isolated_removed_cell_count;
         // Accumulated across passes like its sibling: the last pass runs on a
         // domain the earlier ones already pruned, so reading the count from it
         // reports zero however much was given up.
-        demanded_component_removed_cell_count += pass.demanded_component_removed_cell_count;
+        demanded_component_removed_cell_count += pass_removed.demanded_component_removed_cell_count;
         non_manifold_removed_cell_count += fan_removed.len();
         removed_cell_ids.extend(fan_removed.iter().copied());
 
-        if fan_removed.is_empty() && pass_removed_nothing {
-            break pass;
+        // `retain_largest_component_pass_one_based` leaves only one edge-connected
+        // component. If fan splitting removed nothing, a second pass is guaranteed
+        // to find the exact same component with zero changes.
+        if fan_removed.is_empty() {
+            break pass_removed;
         }
     };
 
@@ -151,6 +155,44 @@ pub fn retain_edge_connected_components_with_hard_demand_one_based(
         demanded_isolated_removed_cell_count,
         demanded_component_removed_cell_count,
     })
+}
+
+#[inline]
+fn find_root(parent: &[AtomicU32], mut x: u32) -> u32 {
+    loop {
+        let p = parent[x as usize].load(Ordering::Relaxed);
+        if p == x {
+            return x;
+        }
+        let gp = parent[p as usize].load(Ordering::Relaxed);
+        if gp != p {
+            let _ = parent[x as usize].compare_exchange_weak(
+                p,
+                gp,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        x = gp;
+    }
+}
+
+#[inline]
+fn union_min(parent: &[AtomicU32], mut a: u32, mut b: u32) {
+    loop {
+        a = find_root(parent, a);
+        b = find_root(parent, b);
+        if a == b {
+            return;
+        }
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        if parent[hi as usize]
+            .compare_exchange_weak(hi, lo, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
 }
 
 /// One largest-component selection pass; see the wrapper for the full contract.
@@ -173,6 +215,97 @@ fn retain_largest_component_pass_one_based(
             non_manifold_removed_cell_count: 0,
             demanded_isolated_removed_cell_count: 0,
             demanded_component_removed_cell_count: 0,
+        });
+    }
+
+    if is_in_domain.len() <= u32::MAX as usize {
+        let parent: Vec<AtomicU32> = (0..is_in_domain.len())
+            .into_par_iter()
+            .map(|i| AtomicU32::new(i as u32))
+            .collect();
+        domain_cells
+            .par_chunks(4096)
+            .try_for_each(|chunk| -> io::Result<()> {
+                let mut neighbor_buf = Vec::new();
+                for &cell_id in chunk {
+                    edge_neighbors_into_one_based(
+                        cell_id,
+                        is_in_domain,
+                        center_neighbors,
+                        center_neighbor_counts,
+                        vertex_neighbors,
+                        vertex_neighbor_counts,
+                        &mut neighbor_buf,
+                    )?;
+                    for &neighbor in &neighbor_buf {
+                        union_min(&parent, cell_id as u32, neighbor as u32);
+                    }
+                }
+                Ok(())
+            })?;
+
+        let roots: Vec<u32> = domain_cells
+            .par_iter()
+            .map(|&cell_id| find_root(&parent, cell_id as u32))
+            .collect();
+        let component_stats: HashMap<u32, (usize, bool)> = domain_cells
+            .par_chunks(16_384)
+            .zip(roots.par_chunks(16_384))
+            .fold(
+                HashMap::<u32, (usize, bool)>::new,
+                |mut acc, (cells, chunk_roots)| {
+                    for (&cell_id, &root) in cells.iter().zip(chunk_roots.iter()) {
+                        let demanded = hard_demand.get(cell_id).copied().unwrap_or(false);
+                        let entry = acc.entry(root).or_insert((0, false));
+                        entry.0 += 1;
+                        entry.1 |= demanded;
+                    }
+                    acc
+                },
+            )
+            .reduce(HashMap::new, |mut left, right| {
+                for (root, (size, demanded)) in right {
+                    let entry = left.entry(root).or_insert((0, false));
+                    entry.0 += size;
+                    entry.1 |= demanded;
+                }
+                left
+            });
+
+        // Largest component wins; the smallest canonical cell id breaks ties
+        // because each component root is strictly its minimum `cell_id`.
+        let retained_root = component_stats
+            .iter()
+            .max_by_key(|(&root, &(size, _))| (size, std::cmp::Reverse(root)))
+            .map(|(&root, _)| root)
+            .expect("non-empty domain yields at least one component");
+
+        let mut removed_cell_ids = Vec::new();
+        let mut retained_cell_count = 0usize;
+        let mut demanded_isolated_removed_cell_count = 0usize;
+        let mut demanded_component_removed_cell_count = 0usize;
+        for (&cell_id, &root) in domain_cells.iter().zip(roots.iter()) {
+            if root == retained_root {
+                retained_cell_count += 1;
+            } else {
+                let (size, demanded) = component_stats[&root];
+                if demanded && size < 2 {
+                    demanded_isolated_removed_cell_count += 1;
+                } else if demanded {
+                    demanded_component_removed_cell_count += 1;
+                }
+                is_in_domain[cell_id] = -1;
+                removed_cell_ids.push(cell_id);
+            }
+        }
+
+        return Ok(LargestComponentRetention {
+            component_count: component_stats.len(),
+            retained_cell_count,
+            removed_cell_ids,
+            non_manifold_removed_cell_count: 0,
+            demanded_isolated_removed_cell_count,
+            demanded_component_removed_cell_count,
         });
     }
 

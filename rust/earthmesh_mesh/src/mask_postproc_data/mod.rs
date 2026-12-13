@@ -1,4 +1,6 @@
 use super::*;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Result of `MOD_mask_postproc.F90:Data_Renew`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,33 +133,48 @@ pub(crate) fn mask_postproc_neighbor_widths_for_data(
     center_neighbor_counts: &[usize],
     ustr_bounds: usize,
 ) -> io::Result<(usize, usize)> {
-    let (mut center_width, mut vertex_width) = mask_postproc_neighbor_widths(mode_grid)?;
-    let mut vertex_counts = vec![0usize; ustr_bounds + 1];
-    for center in 2..center_neighbors.len() {
-        if !active_centers[center] {
-            continue;
-        }
-        let count = center_neighbor_counts[center];
-        if count > center_neighbors[center].len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("center {center} neighbor count {count} exceeds available row width"),
-            ));
-        }
-        center_width = center_width.max(count);
-        for &vertex in center_neighbors[center].iter().take(count) {
-            if vertex > ustr_bounds {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "center {center} canonicals vertex {vertex}, outside 0..={ustr_bounds}"
-                    ),
-                ));
-            }
-            vertex_counts[vertex] += 1;
-            vertex_width = vertex_width.max(vertex_counts[vertex]);
-        }
-    }
+    let (base_center_width, base_vertex_width) = mask_postproc_neighbor_widths(mode_grid)?;
+    let vertex_counts: Vec<AtomicU32> = (0..=ustr_bounds)
+        .into_par_iter()
+        .map(|_| AtomicU32::new(0))
+        .collect();
+    let (center_width, vertex_width) = (2..center_neighbors.len())
+        .into_par_iter()
+        .try_fold(
+            || (base_center_width, base_vertex_width),
+            |(mut cw, mut vw), center| -> io::Result<(usize, usize)> {
+                if !active_centers[center] {
+                    return Ok((cw, vw));
+                }
+                let count = center_neighbor_counts[center];
+                if count > center_neighbors[center].len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "center {center} neighbor count {count} exceeds available row width"
+                        ),
+                    ));
+                }
+                cw = cw.max(count);
+                for &vertex in center_neighbors[center].iter().take(count) {
+                    if vertex > ustr_bounds {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "center {center} canonicals vertex {vertex}, outside 0..={ustr_bounds}"
+                            ),
+                        ));
+                    }
+                    let next = vertex_counts[vertex].fetch_add(1, Ordering::Relaxed) + 1;
+                    vw = vw.max(next as usize);
+                }
+                Ok((cw, vw))
+            },
+        )
+        .try_reduce(
+            || (base_center_width, base_vertex_width),
+            |a, b| Ok((a.0.max(b.0), a.1.max(b.1))),
+        )?;
     Ok((center_width, vertex_width))
 }
 

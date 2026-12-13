@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::unstructured_mesh_from_mask_postproc_final;
 use crate::{
@@ -45,14 +46,13 @@ pub fn finalize_mask_postproc_layout_with_reindex_report(
         }
     };
 
-    let active_centers = is_in_domain_ustr
-        .iter()
-        .take(role_points)
+    let active_centers = is_in_domain_ustr[..role_points]
+        .par_iter()
         .map(|&value| value == 1)
         .collect::<Vec<_>>();
     let center_coordinates = lonlat_pairs_from_points(&layout.center_points);
     let vertex_coordinates = lonlat_pairs_from_points(&layout.vertex_points);
-    let mut final_data = earthmesh_mesh::finalize_mask_postproc_data_one_based(
+    let (mut final_data, vertex_width) = earthmesh_mesh::finalize_mask_postproc_centers_one_based(
         mode_grid,
         &active_centers,
         &center_coordinates[..role_points],
@@ -61,6 +61,8 @@ pub fn finalize_mask_postproc_layout_with_reindex_report(
         &layout.center_neighbor_counts[..role_points],
         layout.ustr_bounds.saturating_sub(1),
     )?;
+    drop(active_centers);
+    drop(center_coordinates);
 
     // Check source IDs before reindexing can turn an active placeholder into
     // an apparently physical vertex. Only cyclic direction may change.
@@ -122,34 +124,41 @@ pub fn finalize_mask_postproc_layout_with_reindex_report(
             })?;
     }
 
-    let unique_vertices = earthmesh_mesh::extract_unique_vertices_one_based(
+    let vertex_reindex = earthmesh_mesh::extract_and_reindex_unique_vertices_one_based(
         &final_data.center_neighbors_final,
         &final_data.center_neighbor_counts_final,
         layout.ustr_bounds.saturating_sub(1),
+        layout.ustr_bounds,
     )?;
-    let vertex_reindex =
-        earthmesh_mesh::sort_and_reindex_vertices(&unique_vertices, layout.ustr_bounds)?;
     final_data.bounds_final = vertex_reindex.sorted_vertices.len();
     final_data.vertex_coordinates_final = vec![[0.0, 0.0]; final_data.bounds_final + 1];
-    for (offset, &source_vertex_id) in vertex_reindex.sorted_vertices.iter().enumerate() {
-        let final_vertex_id = offset + 1;
-        if final_vertex_id <= 1 || source_vertex_id <= 1 {
-            continue;
-        }
-        let Some(&coordinates) = vertex_coordinates.get(source_vertex_id) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("sorted final vertex {source_vertex_id} outside vertex coordinate table"),
-            ));
-        };
-        final_data.vertex_coordinates_final[final_vertex_id] = coordinates;
-    }
-    final_data.center_neighbors_final = earthmesh_mesh::reindex_final_center_vertices_one_based(
-        &final_data.center_neighbors_final,
+    final_data.vertex_coordinates_final[1..]
+        .par_iter_mut()
+        .zip(vertex_reindex.sorted_vertices.par_iter())
+        .enumerate()
+        .try_for_each(|(offset, (dest, &source_vertex_id))| -> io::Result<()> {
+            let final_vertex_id = offset + 1;
+            if final_vertex_id <= 1 || source_vertex_id <= 1 {
+                return Ok(());
+            }
+            let Some(&coordinates) = vertex_coordinates.get(source_vertex_id) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "sorted final vertex {source_vertex_id} outside vertex coordinate table"
+                    ),
+                ));
+            };
+            *dest = coordinates;
+            Ok(())
+        })?;
+    drop(vertex_coordinates);
+    earthmesh_mesh::reindex_final_center_vertices_in_place_one_based(
+        &mut final_data.center_neighbors_final,
         &final_data.center_neighbor_counts_final,
         &vertex_reindex.vertex_mapping,
     )?;
-    rebuild_final_vertex_neighbors_from_reindexed_centers(&mut final_data)?;
+    rebuild_final_vertex_neighbors_from_reindexed_centers(&mut final_data, vertex_width)?;
 
     let mesh = unstructured_mesh_from_mask_postproc_final(&final_data, mode_grid)?;
     Ok(MaskPostprocFinalizationReport {
@@ -178,12 +187,8 @@ pub fn finalize_mask_postproc_layout_to_unstructured_mesh(
 
 fn rebuild_final_vertex_neighbors_from_reindexed_centers(
     final_data: &mut earthmesh_mesh::MaskPostprocFinalData,
+    vertex_width: usize,
 ) -> io::Result<()> {
-    let vertex_width = final_data
-        .vertex_neighbors_final
-        .first()
-        .map(|row| row.len())
-        .unwrap_or(0);
     if vertex_width == 0 && final_data.bounds_final > 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -197,6 +202,104 @@ fn rebuild_final_vertex_neighbors_from_reindexed_centers(
             io::ErrorKind::InvalidInput,
             "final center neighbor tables must cover points_final",
         ));
+    }
+
+    if final_data.points_final <= u32::MAX as usize {
+        let vertex_counts: Vec<AtomicU32> = (0..=final_data.bounds_final)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        (2..=final_data.points_final)
+            .into_par_iter()
+            .try_for_each(|center_id| -> io::Result<()> {
+                let count = final_data.center_neighbor_counts_final[center_id];
+                let row = &final_data.center_neighbors_final[center_id];
+                if count > row.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("final center {center_id} neighbor count exceeds row width"),
+                    ));
+                }
+                for &vertex_id in row.iter().take(count) {
+                    if vertex_id > final_data.bounds_final {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "final center {center_id} canonicals vertex {vertex_id}, outside bounds_final {}",
+                                final_data.bounds_final
+                            ),
+                        ));
+                    }
+                    let slot = vertex_counts[vertex_id].fetch_add(1, Ordering::Relaxed) as usize;
+                    if slot >= vertex_width {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "final vertex {vertex_id} has more than {vertex_width} neighboring centers"
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            })?;
+
+        let total_slots = (final_data.bounds_final + 1)
+            .checked_mul(vertex_width)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "vertex neighbor table overflow",
+                )
+            })?;
+        let flat_neighbors: Vec<AtomicU32> = (0..total_slots)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(1))
+            .collect();
+        let fill_pos: Vec<AtomicU32> = (0..=final_data.bounds_final)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        (2..=final_data.points_final)
+            .into_par_iter()
+            .for_each(|center_id| {
+                let count = final_data.center_neighbor_counts_final[center_id];
+                for &vertex_id in final_data.center_neighbors_final[center_id]
+                    .iter()
+                    .take(count)
+                {
+                    let slot = fill_pos[vertex_id].fetch_add(1, Ordering::Relaxed) as usize;
+                    flat_neighbors[vertex_id * vertex_width + slot]
+                        .store(center_id as u32, Ordering::Relaxed);
+                }
+            });
+        drop(fill_pos);
+
+        let (vertex_neighbors_final, vertex_neighbor_counts_final): (Vec<Vec<usize>>, Vec<usize>) =
+            (0..=final_data.bounds_final)
+                .into_par_iter()
+                .map(|vertex_id| {
+                    let count = vertex_counts[vertex_id].load(Ordering::Relaxed) as usize;
+                    let mut row = vec![1usize; vertex_width];
+                    if vertex_id >= 2 && count > 0 {
+                        let base = vertex_id * vertex_width;
+                        for (slot, entry) in row.iter_mut().take(count).enumerate() {
+                            *entry = flat_neighbors[base + slot].load(Ordering::Relaxed) as usize;
+                        }
+                        // Match ascending `2..=points_final` serial insertion order bit-for-bit.
+                        row[..count].sort_unstable();
+                        let fill = row[0];
+                        for entry in &mut row[count..vertex_width] {
+                            *entry = fill;
+                        }
+                    }
+                    (row, count)
+                })
+                .unzip();
+        drop(flat_neighbors);
+        drop(vertex_counts);
+        final_data.vertex_neighbors_final = vertex_neighbors_final;
+        final_data.vertex_neighbor_counts_final = vertex_neighbor_counts_final;
+        return Ok(());
     }
 
     let mut vertex_neighbors_final = vec![vec![1; vertex_width]; final_data.bounds_final + 1];

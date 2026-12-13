@@ -61,32 +61,39 @@ impl RegionIndex {
 
 /// The origin of the lattice point `(i, j)` of base face `face` at level `n`.
 pub fn vertex_origin(n: usize, face: u8, i: usize, j: usize) -> Result<VertexOrigin, String> {
-    let faces = icosahedron_faces();
     if face >= 20 || i.checked_add(j).is_none_or(|sum| sum > n) {
         return Err(format!(
             "lattice point ({face}, {i}, {j}) is outside level {n}"
         ));
     }
+    if i > 0 && j > 0 && i + j < n {
+        return Ok(VertexOrigin { face, i, j });
+    }
+    let faces = icosahedron_faces();
     let corners = faces[face as usize];
     let weights = [n - i - j, i, j];
-    let ends: Vec<(u8, usize)> = corners
-        .into_iter()
-        .zip(weights)
-        .filter(|&(_, weight)| weight > 0)
-        .collect();
-    if ends.len() == 3 {
+    let mut ends = [(0u8, 0usize); 3];
+    let mut ends_len = 0usize;
+    for (corner, weight) in corners.into_iter().zip(weights) {
+        if weight > 0 {
+            ends[ends_len] = (corner, weight);
+            ends_len += 1;
+        }
+    }
+    if ends_len == 3 {
         return Ok(VertexOrigin { face, i, j });
     }
     // On an icosahedron edge or corner: the first base face holding every
     // corner with a weight, and the weights in that face's own order.
     let first = (0..20u8)
         .find(|&candidate| {
-            ends.iter()
+            ends[..ends_len]
+                .iter()
                 .all(|(corner, _)| faces[candidate as usize].contains(corner))
         })
         .expect("every icosahedron vertex and edge lies on a base face");
     let mut first_weights = [0usize; 3];
-    for (corner, weight) in ends {
+    for &(corner, weight) in &ends[..ends_len] {
         let position = faces[first as usize]
             .iter()
             .position(|&candidate| candidate == corner)
@@ -131,7 +138,7 @@ pub fn origin_address(n: usize, origin: VertexOrigin) -> VertexAddress {
 
 /// The coordinates `generate` computes for the vertex at `origin`: the
 /// normalized weighted corners of the origin face, in that face's order.
-fn origin_position_on(
+pub(crate) fn origin_position_on(
     n: usize,
     origin: VertexOrigin,
     base: &[CartesianPoint; 12],

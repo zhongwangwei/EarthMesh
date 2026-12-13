@@ -464,3 +464,24 @@ fn a_demanded_pair_is_reported_as_a_body_not_as_orphans() {
         "{report:?}"
     );
 }
+
+#[test]
+fn equal_size_components_keep_smallest_seed_and_report_demand() {
+    let mut fixture = Fixture::new(&[
+        (2, vec![10, 11, 12]),
+        (3, vec![11, 12, 13]),
+        (10, vec![30, 31, 32]),
+        (11, vec![31, 32, 33]),
+        (20, vec![50, 51, 52]),
+    ]);
+
+    let report = fixture.retain_with_demand(&[10, 20]);
+
+    assert!(fixture.in_domain(2) && fixture.in_domain(3));
+    assert!(!fixture.in_domain(10) && !fixture.in_domain(11) && !fixture.in_domain(20));
+    assert_eq!(report.component_count, 3);
+    assert_eq!(report.retained_cell_count, 2);
+    assert_eq!(report.removed_cell_ids, vec![10, 11, 20]);
+    assert_eq!(report.demanded_component_removed_cell_count, 2);
+    assert_eq!(report.demanded_isolated_removed_cell_count, 1);
+}

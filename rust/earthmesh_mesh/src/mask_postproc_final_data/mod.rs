@@ -1,5 +1,6 @@
 use super::*;
 use crate::mask_postproc_data::mask_postproc_neighbor_widths_for_data;
+use rayon::prelude::*;
 
 /// Result of `MOD_mask_postproc.F90:Data_Finial`.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,4 +148,84 @@ pub fn finalize_mask_postproc_data_one_based(
         center_neighbor_counts_final,
         vertex_neighbor_counts_final,
     })
+}
+
+/// Parallel center-only compaction used by callers that reindex and rebuild final
+/// vertex adjacency in a second pass, avoiding the throwaway `vertex_neighbors`
+/// work and final allocations.
+pub fn finalize_mask_postproc_centers_one_based(
+    mode_grid: &str,
+    active_centers: &[bool],
+    center_coordinates: &[[f64; 2]],
+    vertex_coordinates: &[[f64; 2]],
+    center_neighbors: &[Vec<usize>],
+    center_neighbor_counts: &[usize],
+    ustr_bounds: usize,
+) -> io::Result<(MaskPostprocFinalData, usize)> {
+    if active_centers.len() < center_neighbors.len()
+        || center_coordinates.len() < center_neighbors.len()
+        || center_neighbor_counts.len() < center_neighbors.len()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "active_centers, center_coordinates, and center_neighbor_counts must cover center_neighbors",
+        ));
+    }
+    let (center_width, vertex_width) = mask_postproc_neighbor_widths_for_data(
+        mode_grid,
+        active_centers,
+        center_neighbors,
+        center_neighbor_counts,
+        ustr_bounds,
+    )?;
+    if vertex_coordinates.len() <= ustr_bounds {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "vertex_coordinates length {} must cover Canonical vertex ids 1..={ustr_bounds}",
+                vertex_coordinates.len()
+            ),
+        ));
+    }
+
+    let active_ids: Vec<usize> = (2..center_neighbors.len())
+        .filter(|&center_id| active_centers[center_id])
+        .collect();
+    let points_final = 1 + active_ids.len();
+
+    let mut center_coordinates_final = vec![[0.0, 0.0]; 2];
+    center_coordinates_final.par_extend(
+        active_ids
+            .par_iter()
+            .map(|&source_center_id| center_coordinates[source_center_id]),
+    );
+
+    let mut center_neighbor_counts_final = vec![0usize; 2];
+    center_neighbor_counts_final.par_extend(
+        active_ids
+            .par_iter()
+            .map(|&source_center_id| center_neighbor_counts[source_center_id]),
+    );
+
+    let mut center_neighbors_final = vec![vec![1; center_width]; 2];
+    center_neighbors_final.par_extend(active_ids.par_iter().map(|&source_center_id| {
+        let mut row = vec![1usize; center_width];
+        let copy_len = center_neighbors[source_center_id].len().min(center_width);
+        row[..copy_len].copy_from_slice(&center_neighbors[source_center_id][..copy_len]);
+        row
+    }));
+
+    Ok((
+        MaskPostprocFinalData {
+            points_final,
+            bounds_final: 1,
+            center_coordinates_final,
+            vertex_coordinates_final: Vec::new(),
+            center_neighbors_final,
+            vertex_neighbors_final: Vec::new(),
+            center_neighbor_counts_final,
+            vertex_neighbor_counts_final: Vec::new(),
+        },
+        vertex_width,
+    ))
 }

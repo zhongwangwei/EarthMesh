@@ -4,6 +4,7 @@ use crate::gridfile_quality_input::{
 };
 use crate::{gridfile_m_row_layout, gridfile_w_row_layout, GridfileMeshPoints};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, path::Path};
 
 fn invalid(message: &str) -> io::Error {
@@ -125,6 +126,22 @@ fn match_parent_rows(
 ) -> io::Result<Vec<Vec<usize>>> {
     let lineage = read_gridfile_cell_lineages(output)?;
     let parent_lineage = read_gridfile_cell_lineages(source)?;
+    match_parent_rows_from_lineages(
+        grid,
+        original,
+        &lineage,
+        &parent_lineage,
+        allow_split_w_vertices,
+    )
+}
+
+fn match_parent_rows_from_lineages(
+    grid: &GridfileMeshPoints,
+    original: &GridfileMeshPoints,
+    lineage: &crate::MethodCGridfileLineages,
+    parent_lineage: &crate::MethodCGridfileLineages,
+    allow_split_w_vertices: bool,
+) -> io::Result<Vec<Vec<usize>>> {
     let m_layout = gridfile_m_row_layout(grid);
     let w_layout = gridfile_w_row_layout(grid);
     let source_m = gridfile_m_row_layout(original);
@@ -184,46 +201,112 @@ fn match_parent_rows(
                 "whole-cell delivery requires matching complete refinement levels",
             ));
         }
-        let mut parent_entries = (source_layout.first_physical_row..source_lon.len())
-            .into_par_iter()
-            .map(|row| {
-                Ok((
-                    lineage_site(source_ids[row], source_lon[row], source_lat[row])?,
-                    row,
-                ))
+        let first_source = source_layout.first_physical_row;
+        let source_count = source_lon.len().saturating_sub(first_source);
+        let contiguous_valid = source_count > 0 && source_ids[first_source] > 0 && {
+            let base_id = source_ids[first_source];
+            (0..source_count).into_par_iter().all(|offset| {
+                let row = first_source + offset;
+                base_id.checked_add(offset as i64) == Some(source_ids[row])
+                    && source_lon[row].is_finite()
+                    && source_lat[row].is_finite()
             })
-            .collect::<io::Result<Vec<_>>>()?;
-        parent_entries.par_sort_unstable_by_key(|&(key, _)| key);
-        if parent_entries.par_windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(invalid(
-                "parent M/W ancestry and exact coordinates are ambiguous",
-            ));
-        }
-        let rows = (layout.first_physical_row..lon.len())
-            .into_par_iter()
-            .map(|row| -> io::Result<usize> {
-                let key = lineage_site(ids[row], lon[row], lat[row])?;
-                let pos = parent_entries
-                    .binary_search_by_key(&key, |&(parent_key, _)| parent_key)
-                    .map_err(|_| invalid("whole-cell lineage points outside explicit parent"))?;
-                let parent = parent_entries[pos].1;
-                if has_levels && levels[row] != source_levels[parent] {
+        };
+
+        let rows = if contiguous_valid {
+            let base_id = source_ids[first_source];
+            let matched_rows = (layout.first_physical_row..lon.len())
+                .into_par_iter()
+                .map(|row| -> io::Result<usize> {
+                    let key = lineage_site(ids[row], lon[row], lat[row])?;
+                    let Some(offset) = key
+                        .0
+                        .checked_sub(base_id)
+                        .and_then(|d| usize::try_from(d).ok())
+                    else {
+                        return Err(invalid("whole-cell lineage points outside explicit parent"));
+                    };
+                    let Some(parent) = first_source.checked_add(offset) else {
+                        return Err(invalid("whole-cell lineage points outside explicit parent"));
+                    };
+                    if parent >= source_lon.len() {
+                        return Err(invalid("whole-cell lineage points outside explicit parent"));
+                    }
+                    let parent_key =
+                        lineage_site(source_ids[parent], source_lon[parent], source_lat[parent])?;
+                    if parent_key != key {
+                        return Err(invalid("whole-cell lineage points outside explicit parent"));
+                    }
+                    if has_levels && levels[row] != source_levels[parent] {
+                        return Err(invalid(
+                            "whole-cell delivery changed parent coordinates, levels or identity",
+                        ));
+                    }
+                    Ok(parent)
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            if part_index == 0 || !allow_split_w_vertices {
+                let used: Vec<AtomicBool> = (0..source_lon.len())
+                    .into_par_iter()
+                    .map(|_| AtomicBool::new(false))
+                    .collect();
+                matched_rows
+                    .par_iter()
+                    .try_for_each(|&parent| -> io::Result<()> {
+                        if used[parent].swap(true, Ordering::Relaxed) {
+                            return Err(invalid(
+                                "whole-cell delivery changed parent coordinates, levels or identity",
+                            ));
+                        }
+                        Ok(())
+                    })?;
+            }
+            matched_rows
+        } else {
+            let mut parent_entries = (source_layout.first_physical_row..source_lon.len())
+                .into_par_iter()
+                .map(|row| {
+                    Ok((
+                        lineage_site(source_ids[row], source_lon[row], source_lat[row])?,
+                        row,
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            parent_entries.par_sort_unstable_by_key(|&(key, _)| key);
+            if parent_entries.par_windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(invalid(
+                    "parent M/W ancestry and exact coordinates are ambiguous",
+                ));
+            }
+            let matched_rows = (layout.first_physical_row..lon.len())
+                .into_par_iter()
+                .map(|row| -> io::Result<usize> {
+                    let key = lineage_site(ids[row], lon[row], lat[row])?;
+                    let pos = parent_entries
+                        .binary_search_by_key(&key, |&(parent_key, _)| parent_key)
+                        .map_err(|_| {
+                            invalid("whole-cell lineage points outside explicit parent")
+                        })?;
+                    let parent = parent_entries[pos].1;
+                    if has_levels && levels[row] != source_levels[parent] {
+                        return Err(invalid(
+                            "whole-cell delivery changed parent coordinates, levels or identity",
+                        ));
+                    }
+                    Ok(parent)
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut used = vec![false; source_lon.len()];
+            for &parent in &matched_rows {
+                if used[parent] && (part_index == 0 || !allow_split_w_vertices) {
                     return Err(invalid(
                         "whole-cell delivery changed parent coordinates, levels or identity",
                     ));
                 }
-                Ok(parent)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let mut used = vec![false; source_lon.len()];
-        for &parent in &rows {
-            if used[parent] && (part_index == 0 || !allow_split_w_vertices) {
-                return Err(invalid(
-                    "whole-cell delivery changed parent coordinates, levels or identity",
-                ));
+                used[parent] = true;
             }
-            used[parent] = true;
-        }
+            matched_rows
+        };
         matched.push(rows);
     }
     Ok(matched)
@@ -291,7 +374,32 @@ pub fn same_cycle(a: &[i64], b: &[i64]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::lineage_site;
+    use super::{lineage_site, match_parent_rows_from_lineages};
+    use crate::{GridfileMeshPoints, MethodCGridfileLineages};
+
+    fn dummy_grid(
+        m_lon: Vec<f64>,
+        m_lat: Vec<f64>,
+        w_lon: Vec<f64>,
+        w_lat: Vec<f64>,
+    ) -> GridfileMeshPoints {
+        GridfileMeshPoints {
+            m_to_w: vec![1; m_lon.len() * 3],
+            m_lon,
+            m_lat,
+            m_refine_level: Vec::new(),
+            m_refine_level_orig: Vec::new(),
+            m_ngr: Vec::new(),
+            w_to_m: Vec::new(),
+            w_to_m_width: 0,
+            n_w: Vec::new(),
+            w_lon,
+            w_lat,
+            w_refine_level: Vec::new(),
+            w_refine_level_orig: Vec::new(),
+            w_ngr: Vec::new(),
+        }
+    }
 
     #[test]
     fn exact_lineage_site_preserves_zero_equivalence_and_rejects_invalid_identity() {
@@ -311,5 +419,101 @@ mod tests {
         ] {
             assert!(lineage_site(id, lon, lat).is_err());
         }
+    }
+
+    #[test]
+    fn match_parent_rows_contiguous_fast_path_matches_and_validates() {
+        let mut parent = dummy_grid(
+            vec![0.0, 0.0, 1.0, 2.0, 3.0],
+            vec![0.0, 0.0, 10.0, 20.0, 30.0],
+            vec![0.0, 0.0, 4.0, 5.0],
+            vec![0.0, 0.0, 40.0, 50.0],
+        );
+        parent.m_refine_level = vec![0, 0, 1, 2, 1];
+        parent.w_refine_level = vec![0, 0, 1, 2];
+        let parent_lineage = MethodCGridfileLineages {
+            m: vec![0, 0, 2, 3, 4],
+            w: vec![0, 0, 2, 3],
+        };
+
+        let mut selected = dummy_grid(
+            vec![0.0, 0.0, 3.0, 1.0],
+            vec![0.0, 0.0, 30.0, 10.0],
+            vec![0.0, 0.0, 5.0],
+            vec![0.0, 0.0, 50.0],
+        );
+        selected.m_refine_level = vec![0, 0, 1, 1];
+        selected.w_refine_level = vec![0, 0, 2];
+        let selected_lineage = MethodCGridfileLineages {
+            m: vec![0, 0, 4, 2],
+            w: vec![0, 0, 3],
+        };
+
+        let matched = match_parent_rows_from_lineages(
+            &selected,
+            &parent,
+            &selected_lineage,
+            &parent_lineage,
+            false,
+        )
+        .unwrap();
+        assert_eq!(matched, vec![vec![4, 2], vec![3]]);
+
+        // Coordinate mismatch must be rejected on fast path.
+        selected.w_lon[2] = 5.5;
+        assert!(match_parent_rows_from_lineages(
+            &selected,
+            &parent,
+            &selected_lineage,
+            &parent_lineage,
+            false,
+        )
+        .is_err());
+        selected.w_lon[2] = 5.0;
+
+        // Level mismatch must be rejected on fast path.
+        selected.w_refine_level[2] = 9;
+        assert!(match_parent_rows_from_lineages(
+            &selected,
+            &parent,
+            &selected_lineage,
+            &parent_lineage,
+            false,
+        )
+        .is_err());
+        selected.w_refine_level[2] = 2;
+
+        // Out-of-range id must be rejected on fast path.
+        let bad_lineage = MethodCGridfileLineages {
+            m: vec![0, 0, 4, 99],
+            w: vec![0, 0, 3],
+        };
+        assert!(match_parent_rows_from_lineages(
+            &selected,
+            &parent,
+            &bad_lineage,
+            &parent_lineage,
+            false,
+        )
+        .is_err());
+
+        // Non-contiguous fallback yields identical mapping.
+        let non_contig_parent_lineage = MethodCGridfileLineages {
+            m: vec![0, 0, 10, 20, 30],
+            w: vec![0, 0, 10, 30],
+        };
+        let non_contig_selected_lineage = MethodCGridfileLineages {
+            m: vec![0, 0, 30, 10],
+            w: vec![0, 0, 30],
+        };
+        let fallback = match_parent_rows_from_lineages(
+            &selected,
+            &parent,
+            &non_contig_selected_lineage,
+            &non_contig_parent_lineage,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fallback, matched);
     }
 }

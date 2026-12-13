@@ -1,4 +1,6 @@
 use super::*;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Result of `MOD_mask_postproc.F90:sort_and_reindex`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,4 +133,135 @@ pub fn reindex_final_center_vertices_one_based(
     }
 
     Ok(reindexed)
+}
+
+/// Fused parallel extraction and canonical-sorted vertex reindexing.
+///
+/// Marks unique referenced vertices in `0..=max_vertex_id` in parallel, then
+/// scans `0..=max_vertex_id` in ascending order so `sorted_vertices` is
+/// already sorted without calling `sort_unstable`. Preserves placeholder `1` at
+/// index 0 just like `extract_unique_vertices_one_based` + `sort_and_reindex_vertices`.
+pub fn extract_and_reindex_unique_vertices_one_based(
+    center_neighbors: &[Vec<usize>],
+    neighbor_counts: &[usize],
+    max_vertex_id: usize,
+    mapping_max_vertex_id: usize,
+) -> io::Result<VertexReindex> {
+    if neighbor_counts.len() < center_neighbors.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "neighbor_counts length must cover center_neighbors",
+        ));
+    }
+    if mapping_max_vertex_id < max_vertex_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "mapping_max_vertex_id {mapping_max_vertex_id} must cover max_vertex_id {max_vertex_id}"
+            ),
+        ));
+    }
+
+    let used: Vec<AtomicBool> = (0..=max_vertex_id)
+        .into_par_iter()
+        .map(|_| AtomicBool::new(false))
+        .collect();
+
+    (2..center_neighbors.len())
+        .into_par_iter()
+        .try_for_each(|center_id| -> io::Result<()> {
+            let count = neighbor_counts[center_id];
+            if count > center_neighbors[center_id].len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "neighbor count {count} exceeds center {center_id} row length {}",
+                        center_neighbors[center_id].len()
+                    ),
+                ));
+            }
+            for &vertex_id in center_neighbors[center_id].iter().take(count) {
+                if vertex_id > max_vertex_id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "center {center_id} canonicals vertex {vertex_id}, outside 0..={max_vertex_id}"
+                        ),
+                    ));
+                }
+                used[vertex_id].store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        })?;
+
+    let mut sorted_vertices = Vec::new();
+    let mut vertex_mapping = vec![0usize; mapping_max_vertex_id + 1];
+    if !used.is_empty() && used[0].load(Ordering::Relaxed) {
+        sorted_vertices.push(0);
+        vertex_mapping[0] = sorted_vertices.len();
+    }
+    // Preserve `extract_unique_vertices_one_based`'s initial `vec![1]` placeholder
+    // while still emitting an extra `1` if `vertex_id == 1` was referenced.
+    sorted_vertices.push(1);
+    if 1 <= mapping_max_vertex_id {
+        vertex_mapping[1] = sorted_vertices.len();
+    }
+    for (vertex_id, flag) in used.iter().enumerate().skip(1) {
+        if flag.load(Ordering::Relaxed) {
+            sorted_vertices.push(vertex_id);
+            vertex_mapping[vertex_id] = sorted_vertices.len();
+        }
+    }
+
+    Ok(VertexReindex {
+        sorted_vertices,
+        vertex_mapping,
+    })
+}
+
+/// Parallel in-place variant of [`reindex_final_center_vertices_one_based`].
+pub fn reindex_final_center_vertices_in_place_one_based(
+    center_neighbors_final: &mut [Vec<usize>],
+    center_neighbor_counts_final: &[usize],
+    vertex_mapping: &[usize],
+) -> io::Result<()> {
+    if center_neighbor_counts_final.len() < center_neighbors_final.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "center_neighbor_counts_final must cover center_neighbors_final",
+        ));
+    }
+
+    center_neighbors_final
+        .par_iter_mut()
+        .enumerate()
+        .skip(2)
+        .try_for_each(|(center_id, row)| -> io::Result<()> {
+            let count = center_neighbor_counts_final[center_id];
+            if count > row.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("center {center_id} neighbor count exceeds available row width"),
+                ));
+            }
+            for slot in row.iter_mut().take(count) {
+                let old_vertex_id = *slot;
+                let Some(&new_vertex_id) = vertex_mapping.get(old_vertex_id) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "center {center_id} canonicals vertex {old_vertex_id}, outside vertex_mapping"
+                        ),
+                    ));
+                };
+                if new_vertex_id == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("center {center_id} canonicals unmapped vertex {old_vertex_id}"),
+                    ));
+                }
+                *slot = new_vertex_id;
+            }
+            Ok(())
+        })
 }

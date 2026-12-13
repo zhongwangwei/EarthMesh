@@ -177,13 +177,17 @@ pub use mesh_quality_global::{
 };
 mod mask_postproc_reindex;
 pub use mask_postproc_reindex::{
-    extract_unique_vertices_one_based, reindex_final_center_vertices_one_based,
+    extract_and_reindex_unique_vertices_one_based, extract_unique_vertices_one_based,
+    reindex_final_center_vertices_in_place_one_based, reindex_final_center_vertices_one_based,
     sort_and_reindex_vertices, VertexReindex,
 };
 mod mask_postproc_data;
 pub use mask_postproc_data::{renew_mask_postproc_data_one_based, MaskPostprocRenewedData};
 mod mask_postproc_final_data;
-pub use mask_postproc_final_data::{finalize_mask_postproc_data_one_based, MaskPostprocFinalData};
+pub use mask_postproc_final_data::{
+    finalize_mask_postproc_centers_one_based, finalize_mask_postproc_data_one_based,
+    MaskPostprocFinalData,
+};
 mod mask_postproc_domain;
 pub use mask_postproc_domain::renew_mask_postproc_domain_triangles_one_based;
 mod mask_postproc_opposite_domain;

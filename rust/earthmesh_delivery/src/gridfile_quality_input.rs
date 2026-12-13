@@ -16,6 +16,16 @@ use std::path::Path;
 pub fn quality_input_from_gridfile(
     mesh: &GridfileMeshPoints,
 ) -> io::Result<earthmesh_quality::QualityMeshInput> {
+    let mut input = quality_input_from_gridfile_without_neighbors(mesh)?;
+    derive_shared_edge_neighbors(input.vertices.len(), &mut input.cells);
+    Ok(input)
+}
+
+/// Same as [`quality_input_from_gridfile`], without populating per-cell
+/// `neighbors` vectors when callers only inspect polygon geometry and edge topology.
+pub fn quality_input_from_gridfile_without_neighbors(
+    mesh: &GridfileMeshPoints,
+) -> io::Result<earthmesh_quality::QualityMeshInput> {
     use earthmesh_geometry::Point;
     use earthmesh_quality::QualityCell;
     validate_coordinate_pairs(mesh)?;
@@ -36,13 +46,21 @@ pub fn quality_input_from_gridfile(
     if cells.is_empty() {
         return Err(invalid("triangle quality input contains no physical cells"));
     }
-    let mut cells = cells;
-    derive_shared_edge_neighbors(vertices.len(), &mut cells);
     Ok(earthmesh_quality::QualityMeshInput { vertices, cells })
 }
 
 /// Build quality input from the HEXAGON (W-cell) view.
 pub fn quality_input_from_gridfile_hex(
+    mesh: &GridfileMeshPoints,
+) -> io::Result<earthmesh_quality::QualityMeshInput> {
+    let mut input = quality_input_from_gridfile_hex_without_neighbors(mesh)?;
+    derive_shared_edge_neighbors(input.vertices.len(), &mut input.cells);
+    Ok(input)
+}
+
+/// Same as [`quality_input_from_gridfile_hex`], without populating per-cell
+/// `neighbors` vectors when callers only inspect polygon geometry and edge topology.
+pub fn quality_input_from_gridfile_hex_without_neighbors(
     mesh: &GridfileMeshPoints,
 ) -> io::Result<earthmesh_quality::QualityMeshInput> {
     use earthmesh_geometry::Point;
@@ -62,7 +80,10 @@ pub fn quality_input_from_gridfile_hex(
             neighbors: Vec::new(),
         })
         .collect::<Vec<_>>();
-    quality_input_from_hex_cells(vertices, cells)
+    if cells.is_empty() {
+        return Err(invalid("hex quality input contains no physical cells"));
+    }
+    Ok(earthmesh_quality::QualityMeshInput { vertices, cells })
 }
 
 /// Build hex quality input from the gridfile's native W-cell rings.

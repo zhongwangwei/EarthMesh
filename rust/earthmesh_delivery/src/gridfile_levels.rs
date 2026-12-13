@@ -2,7 +2,7 @@ use std::io;
 use std::path::Path;
 
 use crate::{
-    read_gridfile_cell_lineages, read_gridfile_mesh_points, GridfileMetadataSlices,
+    netcdf_to_io_error, required_dimension_len, GridfileMetadataSlices,
     MaskPostprocFinalizationReport,
 };
 
@@ -83,23 +83,75 @@ fn duplicate_metadata_rows<T: Copy>(
     Ok(())
 }
 
+fn optional_values_i32_exact_in_file(
+    file: &netcdf::File,
+    name: &str,
+    expected_len: usize,
+) -> io::Result<Vec<i32>> {
+    let Some(variable) = file.variable(name) else {
+        return Ok(Vec::new());
+    };
+    let values = variable
+        .get_values::<i32, _>(..)
+        .map_err(netcdf_to_io_error)?;
+    if values.len() == expected_len {
+        Ok(values)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name} length {} must equal {expected_len}", values.len()),
+        ))
+    }
+}
+
+fn optional_values_i64_exact_in_file(
+    file: &netcdf::File,
+    name: &str,
+    expected_len: usize,
+) -> io::Result<Vec<i64>> {
+    let Some(variable) = file.variable(name) else {
+        return Ok(Vec::new());
+    };
+    let values = variable
+        .get_values::<i64, _>(..)
+        .map_err(netcdf_to_io_error)?;
+    if values.len() == expected_len {
+        Ok(values)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name} length {} must equal {expected_len}", values.len()),
+        ))
+    }
+}
+
 pub fn refine_levels_from_gridfile(
     gridfile: impl AsRef<Path>,
 ) -> io::Result<OptionalRefineLevelVectors> {
     let gridfile = gridfile.as_ref();
-    let mesh = read_gridfile_mesh_points(gridfile)?;
-    let lineages = read_gridfile_cell_lineages(gridfile)?;
+    let file = crate::open_netcdf(gridfile).map_err(netcdf_to_io_error)?;
+    let m_rows = required_dimension_len(&file, "sjx_points")?;
+    let w_rows = required_dimension_len(&file, "lbx_points")?;
+    let m_lineage = optional_values_i64_exact_in_file(&file, "earthmesh_m_lineage", m_rows)?;
+    let m = optional_values_i32_exact_in_file(&file, "earthmesh_m_refine_level", m_rows)?;
+    let m_orig = optional_values_i32_exact_in_file(&file, "earthmesh_m_refine_level_orig", m_rows)?;
+    let m_ngr = optional_values_i32_exact_in_file(&file, "earthmesh_m_ngr", m_rows)?;
+    let w_lineage = optional_values_i64_exact_in_file(&file, "earthmesh_w_lineage", w_rows)?;
+    let w = optional_values_i32_exact_in_file(&file, "earthmesh_w_refine_level", w_rows)?;
+    let w_orig = optional_values_i32_exact_in_file(&file, "earthmesh_w_refine_level_orig", w_rows)?;
+    let w_ngr = optional_values_i32_exact_in_file(&file, "earthmesh_w_ngr", w_rows)?;
+    drop(file);
     Ok(OptionalRefineLevelVectors {
         mpas: crate::mpas_gridfile_context::read_mpas_gridfile_context(gridfile)?,
         hfield: crate::hfield_gridfile_context::read_hfield_gridfile_context(gridfile)?,
-        m_lineage: lineages.m,
-        m: mesh.m_refine_level,
-        m_orig: mesh.m_refine_level_orig,
-        m_ngr: mesh.m_ngr,
-        w_lineage: lineages.w,
-        w: mesh.w_refine_level,
-        w_orig: mesh.w_refine_level_orig,
-        w_ngr: mesh.w_ngr,
+        m_lineage,
+        m,
+        m_orig,
+        m_ngr,
+        w_lineage,
+        w,
+        w_orig,
+        w_ngr,
     })
 }
 

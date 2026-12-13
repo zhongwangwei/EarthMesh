@@ -102,7 +102,9 @@ pub use gridfile_output_writers::{
 };
 pub use gridfile_quality_input::{
     quality_input_from_gridfile, quality_input_from_gridfile_hex,
-    quality_input_from_gridfile_hex_native, read_gridfile_cell_lineages, read_gridfile_mesh_points,
+    quality_input_from_gridfile_hex_native, quality_input_from_gridfile_hex_without_neighbors,
+    quality_input_from_gridfile_without_neighbors, read_gridfile_cell_lineages,
+    read_gridfile_mesh_points,
 };
 pub use hydro_workflow_types::{HydroMeshQaCheck, HydroMeshQaReport, HydroWorkflowReport};
 pub use icon_writer::{

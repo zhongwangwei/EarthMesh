@@ -519,7 +519,7 @@ pub(crate) fn push_oriented(
     Ok(())
 }
 
-fn icosahedron_vertices() -> [CartesianPoint; 12] {
+pub(crate) fn icosahedron_vertices() -> [CartesianPoint; 12] {
     let phi = (1.0 + 5.0_f64.sqrt()) / 2.0;
     let raw = [
         (-1.0, phi, 0.0),
@@ -538,7 +538,7 @@ fn icosahedron_vertices() -> [CartesianPoint; 12] {
     raw.map(|(x, y, z)| normalize_cartesian_to_radius(CartesianPoint::new(x, y, z), 1.0).unwrap())
 }
 
-fn icosahedron_faces() -> [[u8; 3]; 20] {
+pub(crate) fn icosahedron_faces() -> [[u8; 3]; 20] {
     [
         [0, 11, 5],
         [0, 5, 1],

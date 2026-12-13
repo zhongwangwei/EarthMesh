@@ -30,10 +30,11 @@ pub struct AssembledSphere {
 /// The corner `corner` of the leaf `leaf` as `source_corner_site` finds it:
 /// down the corner's children to the finest level, then that face's corner in
 /// the order `generate` stores it.
-fn finest_corner_origin(
+fn finest_corner_origin_on(
     mut leaf: TriangleAddress,
     corner: usize,
     finest_n: usize,
+    base: &[CartesianPoint; 12],
 ) -> Result<VertexOrigin, String> {
     while leaf.n < finest_n {
         let children = leaf
@@ -57,9 +58,9 @@ fn finest_corner_origin(
         *slot = vertex_origin(finest_n, leaf.base_face, i, j)?;
     }
     let positions = [
-        crate::mother_grid::region::origin_position(finest_n, corners[0])?,
-        crate::mother_grid::region::origin_position(finest_n, corners[1])?,
-        crate::mother_grid::region::origin_position(finest_n, corners[2])?,
+        crate::mother_grid::region::origin_position_on(finest_n, corners[0], base)?,
+        crate::mother_grid::region::origin_position_on(finest_n, corners[1], base)?,
+        crate::mother_grid::region::origin_position_on(finest_n, corners[2], base)?,
     ];
     // `generate` stores the face through `push_oriented`, which swaps the last
     // two corners of a negatively oriented face.
@@ -73,15 +74,24 @@ fn finest_corner_origin(
     Ok(corners[order[corner]])
 }
 
+fn finest_face_corners_on(
+    face: TriangleAddress,
+    finest_n: usize,
+    base: &[CartesianPoint; 12],
+) -> Result<[VertexOrigin; 3], String> {
+    Ok([
+        finest_corner_origin_on(face, 0, finest_n, base)?,
+        finest_corner_origin_on(face, 1, finest_n, base)?,
+        finest_corner_origin_on(face, 2, finest_n, base)?,
+    ])
+}
+
 fn finest_face_corners(
     face: TriangleAddress,
     finest_n: usize,
 ) -> Result<[VertexOrigin; 3], String> {
-    Ok([
-        finest_corner_origin(face, 0, finest_n)?,
-        finest_corner_origin(face, 1, finest_n)?,
-        finest_corner_origin(face, 2, finest_n)?,
-    ])
+    let base = crate::mother_grid::icosahedron_vertices();
+    finest_face_corners_on(face, finest_n, &base)
 }
 
 /// The whole sphere from a region run's final `state` over `source` (the
@@ -301,6 +311,11 @@ fn base_face_settled_in_order<'a>(
     })
 }
 
+#[inline]
+fn tri_bitmap_index(base_subdivision: usize, bi: usize, bj: usize) -> usize {
+    bi * (2 * (base_subdivision + 1) - bi + 1) / 2 + bj
+}
+
 fn assemble_region_sphere_parallel_base(
     source: &MotherGrid,
     state: &ComponentTransactionState,
@@ -315,9 +330,10 @@ fn assemble_region_sphere_parallel_base(
         .ok_or_else(|| "the sphere is assembled from a built region".to_string())?;
     let finest_n = source.subdivision;
     let mesh = state.mesh();
+    let ico_base = crate::mother_grid::icosahedron_vertices();
 
-    let vertex_hint = mesh.mesh.vertex_count() + settled_count_hint / 2 + 16;
-    let mut vertices = HashMap::<VertexOrigin, (CartesianPoint, usize)>::with_capacity(vertex_hint);
+    let mut region_overrides =
+        HashMap::<VertexOrigin, (CartesianPoint, usize)>::with_capacity(mesh.mesh.vertex_count());
     for compact in mesh.mesh.active_vertex_slots() {
         let slot = mesh.source_vertex_slots[compact]
             .ok_or_else(|| format!("compact vertex {compact} has no source slot"))?;
@@ -326,57 +342,119 @@ fn assemble_region_sphere_parallel_base(
             .ok_or_else(|| format!("source slot {slot} has no origin"))?;
         let level = state.source_delivered_levels()[slot]
             .ok_or_else(|| format!("source slot {slot} has no delivered level"))?;
-        vertices.insert(origin, (mesh.mesh.vertices()[compact], level));
+        region_overrides.insert(origin, (mesh.mesh.vertices()[compact], level));
     }
 
-    let face_vertex_maps = (0..20u8)
+    let use_bitmap = base_subdivision > 0 && finest_n.is_multiple_of(base_subdivision);
+    let scale = if use_bitmap {
+        finest_n / base_subdivision
+    } else {
+        1
+    };
+    let bitmap_len = if use_bitmap {
+        (base_subdivision + 1) * (base_subdivision + 2) / 2
+    } else {
+        0
+    };
+
+    let face_origins = (0..20u8)
         .into_par_iter()
-        .map(
-            |base_face| -> Result<HashMap<VertexOrigin, CartesianPoint>, String> {
-                let approx = settled_count_hint / 40 + 64;
-                let mut local = HashMap::with_capacity(approx);
-                for face in base_face_settled_in_order(base_face, base_subdivision, built_bases) {
-                    for origin in finest_face_corners(face, finest_n)? {
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            local.entry(origin)
-                        {
-                            entry.insert(crate::mother_grid::region::origin_position(
-                                finest_n, origin,
-                            )?);
+        .map(|base_face| -> Result<Vec<VertexOrigin>, String> {
+            let mut grid_seen = vec![0u8; bitmap_len];
+            let mut extra = Vec::<VertexOrigin>::new();
+            for face in base_face_settled_in_order(base_face, base_subdivision, built_bases) {
+                for origin in finest_face_corners_on(face, finest_n, &ico_base)? {
+                    if use_bitmap
+                        && origin.face == base_face
+                        && origin.i.is_multiple_of(scale)
+                        && origin.j.is_multiple_of(scale)
+                    {
+                        let bi = origin.i / scale;
+                        let bj = origin.j / scale;
+                        if bi <= base_subdivision && bj <= base_subdivision - bi {
+                            grid_seen[tri_bitmap_index(base_subdivision, bi, bj)] = 1;
+                            continue;
                         }
                     }
+                    extra.push(origin);
                 }
-                Ok(local)
+            }
+            let mut local = Vec::with_capacity(extra.len() + settled_count_hint / 40 + 64);
+            if use_bitmap {
+                let mut idx = 0usize;
+                for bi in 0..=base_subdivision {
+                    for bj in 0..=(base_subdivision - bi) {
+                        if grid_seen[idx] != 0 {
+                            local.push(VertexOrigin {
+                                face: base_face,
+                                i: bi * scale,
+                                j: bj * scale,
+                            });
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            extra.sort_unstable();
+            extra.dedup();
+            local.extend(extra);
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let total_raw: usize =
+        face_origins.iter().map(Vec::len).sum::<usize>() + region_overrides.len();
+    let mut ordered_origins = Vec::with_capacity(total_raw);
+    for local in face_origins {
+        ordered_origins.extend(local);
+    }
+    ordered_origins.extend(region_overrides.keys().copied());
+    ordered_origins.par_sort_unstable();
+    ordered_origins.dedup();
+
+    let built_verts = ordered_origins
+        .par_iter()
+        .map(
+            |&origin| -> Result<(CartesianPoint, CartesianPoint, usize), String> {
+                let lat =
+                    crate::mother_grid::region::origin_position_on(finest_n, origin, &ico_base)?;
+                let (pos, lvl) = region_overrides
+                    .get(&origin)
+                    .copied()
+                    .unwrap_or((lat, settled_level));
+                Ok((lat, pos, lvl))
             },
         )
         .collect::<Result<Vec<_>, String>>()?;
+    drop(region_overrides);
 
-    for local in face_vertex_maps {
-        for (origin, pos) in local {
-            vertices.entry(origin).or_insert((pos, settled_level));
-        }
-    }
+    let zero_pt = CartesianPoint::new(0.0, 0.0, 0.0);
+    let mut lattice = vec![zero_pt; 2];
+    lattice.par_extend(built_verts.par_iter().map(|&(lat, _, _)| lat));
+    let mut positions = vec![zero_pt; 2];
+    positions.par_extend(built_verts.par_iter().map(|&(_, pos, _)| pos));
+    let mut origins = vec![None; 2];
+    origins.par_extend(ordered_origins.par_iter().map(|&o| Some(o)));
+    let delivered_levels: Vec<usize> = built_verts.par_iter().map(|&(_, _, lvl)| lvl).collect();
+    drop(built_verts);
 
-    let mut ordered_vertices = vertices.into_iter().collect::<Vec<_>>();
-    ordered_vertices.par_sort_unstable_by_key(|(origin, _)| *origin);
-
-    let mut slot_of = HashMap::with_capacity(ordered_vertices.len());
-    let mut lattice = Vec::with_capacity(ordered_vertices.len() + 2);
-    let mut positions = Vec::with_capacity(ordered_vertices.len() + 2);
-    let mut origins = Vec::with_capacity(ordered_vertices.len() + 2);
-    let mut delivered_levels = Vec::with_capacity(ordered_vertices.len());
-    lattice.resize(2, CartesianPoint::new(0.0, 0.0, 0.0));
-    positions.resize(2, CartesianPoint::new(0.0, 0.0, 0.0));
-    origins.resize(2, None);
-    for (origin, (position, level)) in ordered_vertices {
-        slot_of.insert(origin, lattice.len());
-        lattice.push(crate::mother_grid::region::origin_position(
-            finest_n, origin,
-        )?);
-        positions.push(position);
-        origins.push(Some(origin));
-        delivered_levels.push(level);
-    }
+    let stride = finest_n + 1;
+    let num_buckets = 20 * stride;
+    let row_offsets: Vec<usize> = (0..=num_buckets)
+        .into_par_iter()
+        .map(|bucket| {
+            ordered_origins.partition_point(|o| (o.face as usize) * stride + o.i < bucket)
+        })
+        .collect();
+    let slot_of = |origin: VertexOrigin| -> Result<usize, String> {
+        let bucket = (origin.face as usize) * stride + origin.i;
+        let start = row_offsets[bucket];
+        let end = row_offsets[bucket + 1];
+        ordered_origins[start..end]
+            .binary_search_by_key(&origin.j, |o| o.j)
+            .map(|idx| start + idx + 2)
+            .map_err(|_| format!("assembled vertex origin {origin:?} missing from index"))
+    };
 
     let mut region_leaves = Vec::with_capacity(mesh.mesh.triangle_count());
     for face in mesh.mesh.active_triangle_slots() {
@@ -422,15 +500,16 @@ fn assemble_region_sphere_parallel_base(
                     for (corner, slot) in corners.iter_mut().enumerate() {
                         let fine =
                             super::core_condensation::source_corner_site(source, leaf, corner)?;
-                        *slot = slot_of[&region
+                        let origin = region
                             .origin(fine)
-                            .ok_or_else(|| format!("source slot {fine} has no origin"))?];
+                            .ok_or_else(|| format!("source slot {fine} has no origin"))?;
+                        *slot = slot_of(origin)?;
                     }
                     push_oriented(&mut local_tris, &lattice, corners)?;
                 } else {
                     let leaf = settled_stream.next().expect("checked peek");
-                    let corners =
-                        finest_face_corners(leaf, finest_n)?.map(|origin| slot_of[&origin]);
+                    let raw = finest_face_corners_on(leaf, finest_n, &ico_base)?;
+                    let corners = [slot_of(raw[0])?, slot_of(raw[1])?, slot_of(raw[2])?];
                     push_oriented(&mut local_tris, &lattice, corners)?;
                 }
             }
@@ -453,13 +532,17 @@ fn assemble_region_sphere_parallel_base(
         for &triangle in triangles_of_parent {
             let mut corners = [0usize; 3];
             for (corner, slot) in corners.iter_mut().zip(triangle) {
-                *corner = slot_of[&region
+                let origin = region
                     .origin(slot)
-                    .ok_or_else(|| format!("source slot {slot} has no origin"))?];
+                    .ok_or_else(|| format!("source slot {slot} has no origin"))?;
+                *corner = slot_of(origin)?;
             }
             push_oriented(&mut triangles, &lattice, corners)?;
         }
     }
+    drop(ordered_origins);
+    drop(row_offsets);
+    drop(lattice);
     let mesh = MeshState::from_parts(positions, triangles).map_err(|errors| {
         errors
             .into_iter()
@@ -472,4 +555,24 @@ fn assemble_region_sphere_parallel_base(
         origins,
         delivered_levels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tri_bitmap_index;
+
+    #[test]
+    fn tri_bitmap_index_is_bijective_over_triangular_lattice() {
+        for b in [1usize, 4, 16, 64] {
+            let total = (b + 1) * (b + 2) / 2;
+            let mut seq = 0usize;
+            for bi in 0..=b {
+                for bj in 0..=(b - bi) {
+                    assert_eq!(tri_bitmap_index(b, bi, bj), seq);
+                    seq += 1;
+                }
+            }
+            assert_eq!(seq, total);
+        }
+    }
 }
