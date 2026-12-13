@@ -300,8 +300,13 @@ fn canonical_cell_footprint(
             if point.y == 0.0 { 0 } else { point.y.to_bits() },
         ];
     }
+    let min_vertex = ring[..edges].iter().copied().min().unwrap_or([0, 0]);
     let mut canonical = ring;
+    let mut canonical_init = false;
     for start in 0..edges {
+        if ring[start] != min_vertex {
+            continue;
+        }
         for reverse in [false, true] {
             let mut candidate = [[0_u64; 2]; 7];
             for (offset, key) in candidate.iter_mut().take(edges).enumerate() {
@@ -312,7 +317,10 @@ fn canonical_cell_footprint(
                 };
                 *key = ring[index];
             }
-            canonical = canonical.min(candidate);
+            if !canonical_init || candidate < canonical {
+                canonical = candidate;
+                canonical_init = true;
+            }
         }
     }
     let mut h = splitmix64(edges as u64);
@@ -434,14 +442,35 @@ fn write_quality_report_impl(
     ),
     String,
 > {
+    let needs_cell_neighbors = target_namelist.is_some()
+        || gridfile.parent().is_some_and(|dir| {
+            dir.join(crate::refinement_demand::nest::ADAPTIVE_REFINEMENT_FILE)
+                .is_file()
+        });
     let mesh = crate::grid_quality_pipeline::read_gridfile_mesh_points(gridfile)
         .map_err(|err| format!("project quality read {}: {err}", gridfile.display()))?;
-    let mut input = match spec.cell_kind {
-        MeshCellKind::Hex if final_admission => {
-            crate::grid_quality_pipeline::quality_input_from_gridfile_hex_native(&mesh)
+    let mut input = if needs_cell_neighbors {
+        match spec.cell_kind {
+            MeshCellKind::Hex if final_admission => {
+                crate::grid_quality_pipeline::quality_input_from_gridfile_hex_native(&mesh)
+            }
+            MeshCellKind::Hex => {
+                crate::grid_quality_pipeline::quality_input_from_gridfile_hex(&mesh)
+            }
+            MeshCellKind::Tri => crate::grid_quality_pipeline::quality_input_from_gridfile(&mesh),
         }
-        MeshCellKind::Hex => crate::grid_quality_pipeline::quality_input_from_gridfile_hex(&mesh),
-        MeshCellKind::Tri => crate::grid_quality_pipeline::quality_input_from_gridfile(&mesh),
+    } else {
+        match spec.cell_kind {
+            MeshCellKind::Hex if final_admission => {
+                crate::grid_quality_pipeline::quality_input_from_gridfile_hex_native_without_neighbors(&mesh)
+            }
+            MeshCellKind::Hex => {
+                crate::grid_quality_pipeline::quality_input_from_gridfile_hex_without_neighbors(&mesh)
+            }
+            MeshCellKind::Tri => {
+                crate::grid_quality_pipeline::quality_input_from_gridfile_without_neighbors(&mesh)
+            }
+        }
     }
     .map_err(|err| format!("project quality validate {}: {err}", gridfile.display()))?;
     let mut winding_convention = "not_applicable";
@@ -483,6 +512,7 @@ fn write_quality_report_impl(
         &spec.thresholds,
         earthmesh_quality::QualityComputationOptions {
             expected_euler_characteristic: spec.expected_euler_characteristic,
+            derive_neighbors_from_edges: !needs_cell_neighbors,
         },
     );
     if spec.expected_euler_characteristic.is_none() {

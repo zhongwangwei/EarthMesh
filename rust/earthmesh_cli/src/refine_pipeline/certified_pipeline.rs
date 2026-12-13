@@ -345,11 +345,7 @@ pub(super) fn publish_certified_domain_gridfile(
     };
 
     let quality_mesh = crate::read_gridfile_mesh_points(output_gridfile)?;
-    let published = crate::mpas_gridfile_writers::unstructured_mesh_from_gridfile_points_borrowed(
-        &quality_mesh,
-    )?;
-    let topology = crate::unstructured_mesh_support::check_unstructured_mesh_topology(&published);
-    drop(published);
+    let topology = earthmesh_delivery::check_gridfile_mesh_points_topology(&quality_mesh);
     if !topology.is_consistent() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -377,6 +373,7 @@ pub(super) fn publish_certified_domain_gridfile(
     let quality_audit = earthmesh_quality::audit_domain_publication(&quality_input);
     drop(quality_input);
     drop(quality_mesh);
+    earthmesh_delivery::release_unused_heap_memory();
     let published_minimum = quality_audit.min_angle_deg;
     let published_maximum = quality_audit.max_angle_deg;
     let delivery_window =

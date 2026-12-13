@@ -262,6 +262,7 @@ fn expected_euler_characteristic_is_opt_in_and_enforced() {
         &QualityThresholds::default(),
         QualityComputationOptions {
             expected_euler_characteristic: Some(1),
+            ..Default::default()
         },
     );
     assert_eq!(matching.topology.expected_euler_characteristic, Some(1));
@@ -276,6 +277,7 @@ fn expected_euler_characteristic_is_opt_in_and_enforced() {
         &QualityThresholds::default(),
         QualityComputationOptions {
             expected_euler_characteristic: Some(2),
+            ..Default::default()
         },
     );
     assert_eq!(mismatching.topology.euler_characteristic_mismatch_count, 1);

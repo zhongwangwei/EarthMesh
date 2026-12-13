@@ -102,7 +102,9 @@ pub use gridfile_output_writers::{
 };
 pub use gridfile_quality_input::{
     quality_input_from_gridfile, quality_input_from_gridfile_hex,
-    quality_input_from_gridfile_hex_native, quality_input_from_gridfile_hex_without_neighbors,
+    quality_input_from_gridfile_hex_native,
+    quality_input_from_gridfile_hex_native_without_neighbors,
+    quality_input_from_gridfile_hex_without_neighbors,
     quality_input_from_gridfile_without_neighbors, read_gridfile_cell_lineages,
     read_gridfile_mesh_points,
 };
@@ -210,10 +212,10 @@ pub use unstructured_mesh_io::{
     write_unstructured_mesh_netcdf_with_metadata,
 };
 pub use unstructured_mesh_support::{
-    gridfile_m_row_layout, gridfile_w_row_layout, unstructured_dimc,
-    validate_published_cell_degrees, validate_unstructured_mesh, GridfileMeshPoints,
-    GridfileMetadataSlices, GridfileRowLayout, MethodCGridfileLineages, UnstructuredMesh,
-    UnstructuredMeshWriteReport,
+    check_gridfile_mesh_points_topology, gridfile_m_row_layout, gridfile_w_row_layout,
+    unstructured_dimc, validate_published_cell_degrees, validate_unstructured_mesh,
+    GridfileMeshPoints, GridfileMetadataSlices, GridfileRowLayout, MethodCGridfileLineages,
+    UnstructuredMesh, UnstructuredMeshWriteReport,
 };
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -239,4 +241,21 @@ pub fn format_cmrc_memory_suffix() -> String {
         }
     }
     String::new()
+}
+
+/// Return freed glibc heap pages back to the OS on Linux GNU toolchains.
+///
+/// No-op on other platforms and toolchains.
+pub fn release_unused_heap_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a standard glibc heap-maintenance call
+        // with no pointer arguments or aliasing preconditions.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }

@@ -10,6 +10,7 @@ pub use crate::grid_quality_inputs::{
     attach_hfield_diagnostics_from_gridfile_namelist, attach_hfield_diagnostics_from_namelist,
     attach_hfield_diagnostics_from_namelist_with_g, quality_input_from_gridfile,
     quality_input_from_gridfile_hex, quality_input_from_gridfile_hex_native,
+    quality_input_from_gridfile_hex_native_without_neighbors,
     quality_input_from_gridfile_hex_without_neighbors,
     quality_input_from_gridfile_without_neighbors, read_gridfile_cell_lineages,
     read_gridfile_mesh_points,

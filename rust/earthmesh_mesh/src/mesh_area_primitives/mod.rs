@@ -1,30 +1,101 @@
 use crate::CartesianPoint;
 
-/// Port of `MOD_grid_preprocess:arc_length`.
-///
-/// Computes spherical arc length from Cartesian coordinates using the haversine form.
-pub fn arc_length_unit_sphere(a: CartesianPoint, b: CartesianPoint) -> f64 {
-    let r_a = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt();
-    let r_b = (b.x * b.x + b.y * b.y + b.z * b.z).sqrt();
-    if !r_a.is_finite() || !r_b.is_finite() || r_a <= f64::EPSILON || r_b <= f64::EPSILON {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedArcPoint {
+    r: f64,
+    lon: f64,
+    lat: f64,
+    cos_lat: f64,
+    valid: bool,
+}
+
+impl PreparedArcPoint {
+    #[inline]
+    pub(crate) fn from_cartesian(a: CartesianPoint) -> Self {
+        let r = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt();
+        if !r.is_finite() || r <= f64::EPSILON {
+            return Self {
+                r,
+                lon: 0.0,
+                lat: 0.0,
+                cos_lat: 0.0,
+                valid: false,
+            };
+        }
+        let lon = a.y.atan2(a.x);
+        let lat = (a.z / r).clamp(-1.0, 1.0).asin();
+        let cos_lat = lat.cos();
+        Self {
+            r,
+            lon,
+            lat,
+            cos_lat,
+            valid: true,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn arc_length_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f64 {
+    if !a.valid || !b.valid {
         return 0.0;
     }
 
-    let lon_a = a.y.atan2(a.x);
-    let lat_a = (a.z / r_a).clamp(-1.0, 1.0).asin();
-    let lon_b = b.y.atan2(b.x);
-    let lat_b = (b.z / r_b).clamp(-1.0, 1.0).asin();
-
-    let dlat_half = 0.5 * (lat_a - lat_b);
-    let dlon_half = 0.5 * (lon_a - lon_b);
+    let dlat_half = 0.5 * (a.lat - b.lat);
+    let dlon_half = 0.5 * (a.lon - b.lon);
 
     let sin_dlat_half = dlat_half.sin();
     let sin_dlon_half = dlon_half.sin();
     let term1 = sin_dlat_half * sin_dlat_half;
-    let term2 = lat_b.cos() * lat_a.cos() * sin_dlon_half * sin_dlon_half;
+    let term2 = b.cos_lat * a.cos_lat * sin_dlon_half * sin_dlon_half;
 
     let arg = (term1 + term2).max(0.0).sqrt().clamp(0.0, 1.0);
-    r_a * 2.0 * arg.asin()
+    a.r * 2.0 * arg.asin()
+}
+
+#[inline]
+pub(crate) fn spherical_triangle_area_from_edges(a: f64, b: f64, c: f64) -> f64 {
+    let semiperimeter = (a + b + c) / 2.0;
+    let tan_quarter_excess = (semiperimeter / 2.0).tan()
+        * ((semiperimeter - a) / 2.0).tan()
+        * ((semiperimeter - b) / 2.0).tan()
+        * ((semiperimeter - c) / 2.0).tan();
+
+    4.0 * tan_quarter_excess.max(0.0).sqrt().atan()
+}
+
+#[inline]
+pub(crate) fn spherical_triangle_signed_area_prepared(
+    a_cart: CartesianPoint,
+    b_cart: CartesianPoint,
+    c_cart: CartesianPoint,
+    a: PreparedArcPoint,
+    b: PreparedArcPoint,
+    c: PreparedArcPoint,
+) -> f64 {
+    let ux = b_cart.x - a_cart.x;
+    let uy = b_cart.y - a_cart.y;
+    let uz = b_cart.z - a_cart.z;
+    let vx = c_cart.x - a_cart.x;
+    let vy = c_cart.y - a_cart.y;
+    let vz = c_cart.z - a_cart.z;
+    let orientation = a_cart.x * (uy * vz - uz * vy)
+        + a_cart.y * (uz * vx - ux * vz)
+        + a_cart.z * (ux * vy - uy * vx);
+    let edge_a = arc_length_prepared(c, b);
+    let edge_b = arc_length_prepared(c, a);
+    let edge_c = arc_length_prepared(a, b);
+    spherical_triangle_area_from_edges(edge_a, edge_b, edge_c).copysign(orientation)
+}
+
+/// Port of `MOD_grid_preprocess:arc_length`.
+///
+/// Computes spherical arc length from Cartesian coordinates using the haversine form.
+pub fn arc_length_unit_sphere(a: CartesianPoint, b: CartesianPoint) -> f64 {
+    arc_length_prepared(
+        PreparedArcPoint::from_cartesian(a),
+        PreparedArcPoint::from_cartesian(b),
+    )
 }
 
 /// Port of `MOD_grid_preprocess:triangle_signed_area_sphere`.
@@ -36,13 +107,7 @@ pub fn spherical_triangle_area_unit(points: [CartesianPoint; 3]) -> f64 {
     let a = arc_length_unit_sphere(points[2], points[1]);
     let b = arc_length_unit_sphere(points[2], points[0]);
     let c = arc_length_unit_sphere(points[0], points[1]);
-    let semiperimeter = (a + b + c) / 2.0;
-    let tan_quarter_excess = (semiperimeter / 2.0).tan()
-        * ((semiperimeter - a) / 2.0).tan()
-        * ((semiperimeter - b) / 2.0).tan()
-        * ((semiperimeter - c) / 2.0).tan();
-
-    4.0 * tan_quarter_excess.max(0.0).sqrt().atan()
+    spherical_triangle_area_from_edges(a, b, c)
 }
 
 fn spherical_triangle_signed_area_unit(points: [CartesianPoint; 3]) -> f64 {
@@ -127,5 +192,37 @@ mod tests {
             "expected positive CCW area at 1cm scale, got {ccw}"
         );
         assert!(cw < 0.0, "expected negative CW area at 1cm scale, got {cw}");
+    }
+
+    #[test]
+    fn prepared_arc_and_triangle_helpers_are_bit_exact() {
+        let pts = [
+            lonlat_degrees_to_unit_xyz(LonLatDegrees::new(179.9, 89.2)),
+            lonlat_degrees_to_unit_xyz(LonLatDegrees::new(-179.8, 88.9)),
+            lonlat_degrees_to_unit_xyz(LonLatDegrees::new(0.0, -90.0)),
+            lonlat_degrees_to_unit_xyz(LonLatDegrees::new(-0.0, 0.0)),
+            CartesianPoint::new(0.0, 0.0, 0.0),
+        ];
+        let prep: Vec<_> = pts
+            .iter()
+            .copied()
+            .map(PreparedArcPoint::from_cartesian)
+            .collect();
+        for (i, &a) in pts.iter().enumerate() {
+            for (j, &b) in pts.iter().enumerate() {
+                assert_eq!(
+                    arc_length_prepared(prep[i], prep[j]).to_bits(),
+                    arc_length_unit_sphere(a, b).to_bits()
+                );
+            }
+        }
+        let tri = [pts[0], pts[1], pts[3]];
+        let got_signed = spherical_triangle_signed_area_prepared(
+            tri[0], tri[1], tri[2], prep[0], prep[1], prep[3],
+        );
+        assert_eq!(
+            got_signed.to_bits(),
+            spherical_triangle_signed_area_unit(tri).to_bits()
+        );
     }
 }

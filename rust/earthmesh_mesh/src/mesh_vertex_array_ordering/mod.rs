@@ -36,15 +36,18 @@ pub fn order_vertex_arrays_for_vertex(
             continue;
         }
         let canonical_edge = *edge_points.get(edge1)?;
-        let candidate_slots = ((j + 1)..3)
-            .filter(|slot| ordered_edges[*slot] > 0)
-            .collect::<Vec<_>>();
-        let candidate_points = candidate_slots
-            .iter()
-            .map(|slot| edge_points.get(ordered_edges[*slot]).copied())
-            .collect::<Option<Vec<_>>>()?;
+        let mut candidate_slots = [0usize; 2];
+        let mut candidate_points = [CartesianPoint::new(0.0, 0.0, 0.0); 2];
+        let mut count = 0usize;
+        for slot in (j + 1)..3 {
+            if ordered_edges[slot] > 0 {
+                candidate_slots[count] = slot;
+                candidate_points[count] = *edge_points.get(ordered_edges[slot])?;
+                count += 1;
+            }
+        }
         let Some(relative_slot) =
-            next_ccw_edge_candidate_slot(vertex, canonical_edge, &candidate_points)
+            next_ccw_edge_candidate_slot(vertex, canonical_edge, &candidate_points[..count])
         else {
             continue;
         };

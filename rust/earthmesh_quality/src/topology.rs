@@ -10,6 +10,7 @@
 use crate::QualityMeshInput;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Per-category cap so a broken mesh cannot emit unbounded issues.
 pub const MAX_ISSUES_PER_TYPE: usize = 100;
@@ -157,50 +158,63 @@ impl CompactEdgeTable {
             "CompactEdgeTable exceeds u32 index capacity (nv={nv}, nc={nc})"
         );
 
-        let mut v0_half_counts = vec![0u32; nv];
-        for cell in &mesh.cells {
-            let m = cell.vertices.len();
-            for k in 0..m {
-                let a = cell.vertices[k];
-                let b = cell.vertices[(k + 1) % m];
-                if a < nv && b < nv && a != b {
-                    v0_half_counts[a.min(b)] += 1;
+        let v0_half_counts: Vec<AtomicU32> = (0..nv).map(|_| AtomicU32::new(0)).collect();
+        mesh.cells.par_chunks(1024).for_each(|chunk| {
+            for cell in chunk {
+                let m = cell.vertices.len();
+                for k in 0..m {
+                    let a = cell.vertices[k];
+                    let b = cell.vertices[(k + 1) % m];
+                    if a < nv && b < nv && a != b {
+                        v0_half_counts[a.min(b)].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
-        }
+        });
         let mut v0_half_offsets = Vec::with_capacity(nv + 1);
         v0_half_offsets.push(0usize);
         let mut total_uses = 0usize;
-        for &count in &v0_half_counts {
-            total_uses += count as usize;
+        for count in &v0_half_counts {
+            total_uses += count.load(Ordering::Relaxed) as usize;
             v0_half_offsets.push(total_uses);
         }
         drop(v0_half_counts);
 
-        let mut cursor = v0_half_offsets[..nv].to_vec();
-        let mut uses = vec![(0u32, 0u32); total_uses];
-        for (ci, cell) in mesh.cells.iter().enumerate() {
-            let m = cell.vertices.len();
-            for k in 0..m {
-                let a = cell.vertices[k];
-                let b = cell.vertices[(k + 1) % m];
-                if a < nv && b < nv && a != b {
-                    let (v0, v1) = edge_key(a, b);
-                    let slot = cursor[v0];
-                    uses[slot] = (v1 as u32, ((ci as u32) << 1) | u32::from(a <= b));
-                    cursor[v0] = slot + 1;
+        let v0_cursors: Vec<AtomicUsize> = v0_half_offsets[..nv]
+            .iter()
+            .map(|&off| AtomicUsize::new(off))
+            .collect();
+        let mut uses: Vec<AtomicU64> = (0..total_uses).map(|_| AtomicU64::new(0)).collect();
+        mesh.cells
+            .par_chunks(1024)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let base_ci = chunk_idx * 1024;
+                for (offset, cell) in chunk.iter().enumerate() {
+                    let ci = (base_ci + offset) as u64;
+                    let m = cell.vertices.len();
+                    for k in 0..m {
+                        let a = cell.vertices[k];
+                        let b = cell.vertices[(k + 1) % m];
+                        if a < nv && b < nv && a != b {
+                            let (v0, v1) = edge_key(a, b);
+                            let slot = v0_cursors[v0].fetch_add(1, Ordering::Relaxed);
+                            let packed = ((v1 as u64) << 32) | (ci << 1) | u64::from(a <= b);
+                            uses[slot].store(packed, Ordering::Relaxed);
+                        }
+                    }
                 }
-            }
-        }
-        drop(cursor);
+            });
+        drop(v0_cursors);
 
         const VERTEX_BUCKET_CHUNK: usize = 4096;
         struct BucketSlice<'a> {
             v_start: usize,
             base_offset: usize,
-            data: &'a mut [(u32, u32)],
+            data: &'a mut [AtomicU64],
         }
         let mut v0_edge_counts = vec![0u32; nv];
+        let has_overflow = AtomicBool::new(false);
         {
             let mut slices = Vec::with_capacity(nv.div_ceil(VERTEX_BUCKET_CHUNK));
             let mut rest = uses.as_mut_slice();
@@ -221,6 +235,7 @@ impl CompactEdgeTable {
                 .into_par_iter()
                 .zip(v0_edge_counts.par_chunks_mut(VERTEX_BUCKET_CHUNK))
                 .for_each(|(slice, counts_chunk)| {
+                    let mut local_overflow = false;
                     for (local_v, count_out) in counts_chunk.iter_mut().enumerate() {
                         let v0 = slice.v_start + local_v;
                         let start = v0_half_offsets[v0] - slice.base_offset;
@@ -229,29 +244,44 @@ impl CompactEdgeTable {
                         if bucket.len() > 1 {
                             if bucket.len() <= 32 {
                                 for i in 1..bucket.len() {
-                                    let x = bucket[i];
+                                    let x = bucket[i].load(Ordering::Relaxed);
                                     let mut j = i;
-                                    while j > 0 && bucket[j - 1].0 > x.0 {
-                                        bucket[j] = bucket[j - 1];
+                                    while j > 0 {
+                                        let prev = bucket[j - 1].load(Ordering::Relaxed);
+                                        if prev <= x {
+                                            break;
+                                        }
+                                        *bucket[j].get_mut() = prev;
                                         j -= 1;
                                     }
-                                    bucket[j] = x;
+                                    *bucket[j].get_mut() = x;
                                 }
                             } else {
-                                bucket.sort_by_key(|u| u.0);
+                                bucket.sort_unstable_by(|a, b| {
+                                    a.load(Ordering::Relaxed).cmp(&b.load(Ordering::Relaxed))
+                                });
                             }
                         }
                         let mut uniq = 0u32;
-                        let mut prev = u32::MAX;
-                        let mut first = true;
-                        for &(v1, _) in bucket.iter() {
-                            if first || v1 != prev {
-                                uniq += 1;
-                                prev = v1;
-                                first = false;
+                        let mut i = 0usize;
+                        while i < bucket.len() {
+                            let v1 = (*bucket[i].get_mut() >> 32) as u32;
+                            let mut run_end = i + 1;
+                            while run_end < bucket.len()
+                                && (*bucket[run_end].get_mut() >> 32) as u32 == v1
+                            {
+                                run_end += 1;
                             }
+                            if run_end - i > 2 {
+                                local_overflow = true;
+                            }
+                            uniq += 1;
+                            i = run_end;
                         }
                         *count_out = uniq;
+                    }
+                    if local_overflow {
+                        has_overflow.store(true, Ordering::Relaxed);
                     }
                 });
         }
@@ -265,40 +295,109 @@ impl CompactEdgeTable {
         }
         drop(v0_edge_counts);
 
-        let mut edges = Vec::with_capacity(total_edges);
+        let mut edges = Vec::new();
         let mut overflow_cells = Vec::new();
-        for v0 in 0..nv {
-            let bucket = &uses[v0_half_offsets[v0]..v0_half_offsets[v0 + 1]];
-            let mut i = 0usize;
-            while i < bucket.len() {
-                let v1 = bucket[i].0;
-                let mut end = i + 1;
-                while end < bucket.len() && bucket[end].0 == v1 {
-                    end += 1;
+        if !has_overflow.load(Ordering::Relaxed) {
+            edges.resize(total_edges, EdgeEntry::new(0, 0, 0, 0, 0, false, 0));
+            let mut out_slices = Vec::with_capacity(nv.div_ceil(VERTEX_BUCKET_CHUNK));
+            let mut rest = edges.as_mut_slice();
+            let mut prev_edge = 0usize;
+            for v_start in (0..nv).step_by(VERTEX_BUCKET_CHUNK) {
+                let v_end = (v_start + VERTEX_BUCKET_CHUNK).min(nv);
+                let end_edge = v0_offsets[v_end];
+                let (head, tail) = rest.split_at_mut(end_edge - prev_edge);
+                out_slices.push((v_start, prev_edge, head));
+                rest = tail;
+                prev_edge = end_edge;
+            }
+            out_slices
+                .into_par_iter()
+                .for_each(|(v_start, base_edge, out)| {
+                    let v_end = (v_start + VERTEX_BUCKET_CHUNK).min(nv);
+                    let mut out_idx = v0_offsets[v_start] - base_edge;
+                    for v0 in v_start..v_end {
+                        let bucket = &uses[v0_half_offsets[v0]..v0_half_offsets[v0 + 1]];
+                        let mut i = 0usize;
+                        while i < bucket.len() {
+                            let u0 = bucket[i].load(Ordering::Relaxed);
+                            let v1 = (u0 >> 32) as u32;
+                            let first_meta = u0 as u32;
+                            let first_cell = first_meta >> 1;
+                            let first_forward = (first_meta & 1) != 0;
+                            if i + 1 < bucket.len()
+                                && (bucket[i + 1].load(Ordering::Relaxed) >> 32) as u32 == v1
+                            {
+                                let second_meta = bucket[i + 1].load(Ordering::Relaxed) as u32;
+                                let second_cell = second_meta >> 1;
+                                let same_direction = first_forward == ((second_meta & 1) != 0);
+                                out[out_idx] = EdgeEntry::new(
+                                    v0 as u32,
+                                    v1,
+                                    2,
+                                    first_cell,
+                                    second_cell,
+                                    same_direction,
+                                    0,
+                                );
+                                out_idx += 1;
+                                i += 2;
+                            } else {
+                                out[out_idx] =
+                                    EdgeEntry::new(v0 as u32, v1, 1, first_cell, 0, false, 0);
+                                out_idx += 1;
+                                i += 1;
+                            }
+                        }
+                    }
+                });
+        } else {
+            edges.reserve_exact(total_edges);
+            for v0 in 0..nv {
+                let bucket = &uses[v0_half_offsets[v0]..v0_half_offsets[v0 + 1]];
+                let mut i = 0usize;
+                while i < bucket.len() {
+                    let u0 = bucket[i].load(Ordering::Relaxed);
+                    let v1 = (u0 >> 32) as u32;
+                    let mut end = i + 1;
+                    while end < bucket.len()
+                        && (bucket[end].load(Ordering::Relaxed) >> 32) as u32 == v1
+                    {
+                        end += 1;
+                    }
+                    let count = end - i;
+                    let first_meta = u0 as u32;
+                    let first_cell = first_meta >> 1;
+                    let first_forward = (first_meta & 1) != 0;
+                    let second_meta = if count >= 2 {
+                        bucket[i + 1].load(Ordering::Relaxed) as u32
+                    } else {
+                        0
+                    };
+                    let second_cell = second_meta >> 1;
+                    let same_direction = count == 2 && first_forward == ((second_meta & 1) != 0);
+                    let overflow_start = if count > 2 {
+                        let start = u32::try_from(overflow_cells.len())
+                            .expect("CompactEdgeTable overflow_cells exceeds u32");
+                        overflow_cells.extend(
+                            bucket[i..end]
+                                .iter()
+                                .map(|u| (u.load(Ordering::Relaxed) as u32) >> 1),
+                        );
+                        start
+                    } else {
+                        0
+                    };
+                    edges.push(EdgeEntry::new(
+                        v0 as u32,
+                        v1,
+                        count as u32,
+                        first_cell,
+                        second_cell,
+                        same_direction,
+                        overflow_start,
+                    ));
+                    i = end;
                 }
-                let count = end - i;
-                let first_cell = bucket[i].1 >> 1;
-                let first_forward = (bucket[i].1 & 1) != 0;
-                let second_cell = if count >= 2 { bucket[i + 1].1 >> 1 } else { 0 };
-                let same_direction = count == 2 && first_forward == ((bucket[i + 1].1 & 1) != 0);
-                let overflow_start = if count > 2 {
-                    let start = u32::try_from(overflow_cells.len())
-                        .expect("CompactEdgeTable overflow_cells exceeds u32");
-                    overflow_cells.extend(bucket[i..end].iter().map(|u| u.1 >> 1));
-                    start
-                } else {
-                    0
-                };
-                edges.push(EdgeEntry::new(
-                    v0 as u32,
-                    v1,
-                    count as u32,
-                    first_cell,
-                    second_cell,
-                    same_direction,
-                    overflow_start,
-                ));
-                i = end;
             }
         }
         drop(uses);
@@ -467,24 +566,33 @@ pub struct TopologyAuditSummary {
     pub issues: Vec<TopologyIssue>,
 }
 
-pub fn audit_topology_summary(mesh: &QualityMeshInput) -> TopologyAuditSummary {
-    audit_topology_summary_inner(mesh, false)
-}
-
 /// Same as [`audit_topology_summary`], deriving cell-neighbor continuity from
 /// shared edges rather than comparing against pre-populated `cell.neighbors`.
 pub fn audit_topology_summary_derived_neighbors(mesh: &QualityMeshInput) -> TopologyAuditSummary {
-    audit_topology_summary_inner(mesh, true)
+    audit_topology_summary_inner(mesh, true, false)
+}
+
+/// Lightweight topology summary checking only boundary vertex degrees and
+/// genus-zero Euler expectation (skipping unused neighbor/orphan/transition scans).
+pub fn audit_boundary_and_euler_summary(mesh: &QualityMeshInput) -> TopologyAuditSummary {
+    audit_topology_summary_inner(mesh, true, true)
+}
+
+pub fn audit_topology_summary(mesh: &QualityMeshInput) -> TopologyAuditSummary {
+    audit_topology_summary_inner(mesh, false, false)
 }
 
 fn audit_topology_summary_inner(
     mesh: &QualityMeshInput,
     derived_neighbors_only: bool,
+    boundary_and_euler_only: bool,
 ) -> TopologyAuditSummary {
     let edges = CompactEdgeTable::build(mesh);
     let pre = PrecomputedTopology::compute(mesh, &edges);
     let validator = MeshTopologyValidator::new(mesh);
-    let issues = if derived_neighbors_only {
+    let issues = if boundary_and_euler_only {
+        validator.validate_boundary_contract_from_precomputed(&edges, &pre)
+    } else if derived_neighbors_only {
         validator.validate_derived_topology_from_precomputed(&edges, &pre)
     } else {
         validator.validate_all_from_precomputed(&edges, &pre)
@@ -536,7 +644,7 @@ pub fn boundary_topology(mesh: &QualityMeshInput) -> BoundaryTopology {
 pub(crate) fn boundary_topology_from_edges(edges: &CompactEdgeTable) -> BoundaryTopology {
     let boundary_edges = edges
         .edges
-        .iter()
+        .par_iter()
         .filter_map(|e| (e.count() == 1).then_some((e.v0 as usize, e.v1 as usize)))
         .collect::<Vec<_>>();
     let mut adjacency = BTreeMap::<usize, Vec<usize>>::new();
@@ -657,26 +765,31 @@ pub(crate) fn euler_characteristic_from_edges(
     edges: &CompactEdgeTable,
 ) -> isize {
     let nv = mesh.vertices.len();
-    let valid_flags: Vec<bool> = mesh
+    let used: Vec<AtomicU8> = (0..nv).map(|_| AtomicU8::new(0)).collect();
+    let valid_cells: usize = mesh
         .cells
-        .par_iter()
-        .map(|cell| cell_has_at_least_3_distinct_valid(cell, nv))
-        .collect();
-    let mut used = vec![false; nv];
-    let mut valid_cells = 0isize;
-    for (cell, &is_valid) in mesh.cells.iter().zip(&valid_flags) {
-        if !is_valid {
-            continue;
-        }
-        valid_cells += 1;
-        for &v in &cell.vertices {
-            if v < nv {
-                used[v] = true;
+        .par_chunks(1024)
+        .map(|chunk| {
+            let mut local_valid = 0usize;
+            for cell in chunk {
+                if !cell_has_at_least_3_distinct_valid(cell, nv) {
+                    continue;
+                }
+                local_valid += 1;
+                for &v in &cell.vertices {
+                    if v < nv {
+                        used[v].store(1, Ordering::Relaxed);
+                    }
+                }
             }
-        }
-    }
-    let used_vertices = used.par_iter().filter(|&&flag| flag).count() as isize;
-    used_vertices - edges.len() as isize + valid_cells
+            local_valid
+        })
+        .sum();
+    let used_vertices = used
+        .par_iter()
+        .filter(|flag| flag.load(Ordering::Relaxed) != 0)
+        .count() as isize;
+    used_vertices - edges.len() as isize + valid_cells as isize
 }
 
 /// Number of edge-connected cell components. Cells touching only at a vertex are
@@ -693,6 +806,71 @@ pub(crate) fn connected_component_count_from_edges(
     if nc == 0 {
         return 0;
     }
+    if nc > u32::MAX as usize {
+        return connected_component_count_from_edges_sequential(nc, edges);
+    }
+    let parent: Vec<AtomicU32> = (0..nc as u32).map(AtomicU32::new).collect();
+    #[inline]
+    fn find(parent: &[AtomicU32], mut x: u32) -> u32 {
+        loop {
+            let p = parent[x as usize].load(Ordering::Relaxed);
+            if p == x {
+                return x;
+            }
+            let gp = parent[p as usize].load(Ordering::Relaxed);
+            if gp != p {
+                let _ = parent[x as usize].compare_exchange(
+                    p,
+                    gp,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            x = p;
+        }
+    }
+    #[inline]
+    fn union(parent: &[AtomicU32], mut a: u32, mut b: u32) {
+        loop {
+            a = find(parent, a);
+            b = find(parent, b);
+            if a == b {
+                return;
+            }
+            let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+            if parent[hi as usize]
+                .compare_exchange(hi, lo, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    edges.edges.par_chunks(4096).for_each(|chunk| {
+        for e in chunk {
+            match e.count() {
+                0 | 1 => {}
+                2 => union(&parent, e.first_cell, e.second_cell),
+                n => {
+                    let start = e.overflow_start as usize;
+                    let cells = &edges.overflow_cells[start..start + n as usize];
+                    let head = cells[0];
+                    for &other in &cells[1..] {
+                        union(&parent, head, other);
+                    }
+                }
+            }
+        }
+    });
+
+    (0..nc)
+        .into_par_iter()
+        .filter(|&i| parent[i].load(Ordering::Relaxed) == i as u32)
+        .count()
+}
+
+fn connected_component_count_from_edges_sequential(nc: usize, edges: &CompactEdgeTable) -> usize {
     let mut parent: Vec<u32> = (0..nc as u32).collect();
     let mut rank = vec![0u8; nc];
     #[inline]
@@ -760,119 +938,143 @@ pub(crate) fn non_manifold_vertex_fans_from_edges(
         return Vec::new();
     }
 
-    let mut inc_counts = vec![0u32; nv];
-    let mut inc_total = 0usize;
-    for cell in &mesh.cells {
-        if cell.vertices.len() <= 16 {
-            let mut uniq = [usize::MAX; 16];
-            let mut n = 0usize;
-            for &v in &cell.vertices {
-                if v < nv && !uniq[..n].contains(&v) {
-                    uniq[n] = v;
-                    n += 1;
-                    inc_counts[v] += 1;
-                    inc_total += 1;
+    let inc_counts: Vec<AtomicU32> = (0..nv).map(|_| AtomicU32::new(0)).collect();
+    let inc_total: usize = mesh
+        .cells
+        .par_chunks(1024)
+        .map(|chunk| {
+            let mut local_total = 0usize;
+            for cell in chunk {
+                if cell.vertices.len() <= 16 {
+                    let mut uniq = [usize::MAX; 16];
+                    let mut n = 0usize;
+                    for &v in &cell.vertices {
+                        if v < nv && !uniq[..n].contains(&v) {
+                            uniq[n] = v;
+                            n += 1;
+                            inc_counts[v].fetch_add(1, Ordering::Relaxed);
+                            local_total += 1;
+                        }
+                    }
+                } else {
+                    let distinct = cell
+                        .vertices
+                        .iter()
+                        .copied()
+                        .filter(|&v| v < nv)
+                        .collect::<BTreeSet<_>>();
+                    for v in distinct {
+                        inc_counts[v].fetch_add(1, Ordering::Relaxed);
+                        local_total += 1;
+                    }
                 }
             }
-        } else {
-            let distinct = cell
-                .vertices
-                .iter()
-                .copied()
-                .filter(|&v| v < nv)
-                .collect::<BTreeSet<_>>();
-            for v in distinct {
-                inc_counts[v] += 1;
-                inc_total += 1;
-            }
-        }
-    }
+            local_total
+        })
+        .sum();
     let mut inc_offsets = vec![0usize; nv + 1];
     for v in 0..nv {
-        inc_offsets[v + 1] = inc_offsets[v] + inc_counts[v] as usize;
+        inc_offsets[v + 1] = inc_offsets[v] + inc_counts[v].load(Ordering::Relaxed) as usize;
     }
     drop(inc_counts);
-    let mut inc_cursor = inc_offsets[..nv].to_vec();
-    let mut inc_cells = vec![0u32; inc_total];
-    for (ci, cell) in mesh.cells.iter().enumerate() {
-        let ci = ci as u32;
-        if cell.vertices.len() <= 16 {
-            let mut uniq = [usize::MAX; 16];
-            let mut n = 0usize;
-            for &v in &cell.vertices {
-                if v < nv && !uniq[..n].contains(&v) {
-                    uniq[n] = v;
-                    n += 1;
-                    let slot = inc_cursor[v];
-                    inc_cells[slot] = ci;
-                    inc_cursor[v] = slot + 1;
+
+    let inc_cursors: Vec<AtomicUsize> = inc_offsets[..nv]
+        .iter()
+        .map(|&off| AtomicUsize::new(off))
+        .collect();
+    let inc_cells: Vec<AtomicU32> = (0..inc_total).map(|_| AtomicU32::new(0)).collect();
+    mesh.cells
+        .par_chunks(1024)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk)| {
+            let base_ci = chunk_idx * 1024;
+            for (offset, cell) in chunk.iter().enumerate() {
+                let ci = (base_ci + offset) as u32;
+                if cell.vertices.len() <= 16 {
+                    let mut uniq = [usize::MAX; 16];
+                    let mut n = 0usize;
+                    for &v in &cell.vertices {
+                        if v < nv && !uniq[..n].contains(&v) {
+                            uniq[n] = v;
+                            n += 1;
+                            let slot = inc_cursors[v].fetch_add(1, Ordering::Relaxed);
+                            inc_cells[slot].store(ci, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    let distinct = cell
+                        .vertices
+                        .iter()
+                        .copied()
+                        .filter(|&v| v < nv)
+                        .collect::<BTreeSet<_>>();
+                    for v in distinct {
+                        let slot = inc_cursors[v].fetch_add(1, Ordering::Relaxed);
+                        inc_cells[slot].store(ci, Ordering::Relaxed);
+                    }
                 }
             }
-        } else {
-            let distinct = cell
-                .vertices
-                .iter()
-                .copied()
-                .filter(|&v| v < nv)
-                .collect::<BTreeSet<_>>();
-            for v in distinct {
-                let slot = inc_cursor[v];
-                inc_cells[slot] = ci;
-                inc_cursor[v] = slot + 1;
-            }
-        }
-    }
-    drop(inc_cursor);
+        });
+    drop(inc_cursors);
 
-    let mut conn_counts = vec![0u32; nv];
-    let mut conn_total = 0usize;
-    for e in &edges.edges {
-        let count = e.count();
-        if count >= 2 {
-            let c = count as usize;
-            let pairs = c * (c - 1) / 2;
-            conn_counts[e.v0 as usize] += pairs as u32;
-            conn_counts[e.v1 as usize] += pairs as u32;
-            conn_total += pairs * 2;
-        }
-    }
+    let conn_counts: Vec<AtomicU32> = (0..nv).map(|_| AtomicU32::new(0)).collect();
+    let conn_total: usize = edges
+        .edges
+        .par_chunks(4096)
+        .map(|chunk| {
+            let mut local_total = 0usize;
+            for e in chunk {
+                let count = e.count();
+                if count >= 2 {
+                    let c = count as usize;
+                    let pairs = c * (c - 1) / 2;
+                    conn_counts[e.v0 as usize].fetch_add(pairs as u32, Ordering::Relaxed);
+                    conn_counts[e.v1 as usize].fetch_add(pairs as u32, Ordering::Relaxed);
+                    local_total += pairs * 2;
+                }
+            }
+            local_total
+        })
+        .sum();
     let mut conn_offsets = vec![0usize; nv + 1];
     for v in 0..nv {
-        conn_offsets[v + 1] = conn_offsets[v] + conn_counts[v] as usize;
+        conn_offsets[v + 1] = conn_offsets[v] + conn_counts[v].load(Ordering::Relaxed) as usize;
     }
     drop(conn_counts);
-    let mut conn_cursor = conn_offsets[..nv].to_vec();
-    let mut conn_pairs = vec![(0u32, 0u32); conn_total];
-    for e in &edges.edges {
-        match e.count() {
-            0 | 1 => {}
-            2 => {
-                let pair = (e.first_cell, e.second_cell);
-                let sa = conn_cursor[e.v0 as usize];
-                conn_pairs[sa] = pair;
-                conn_cursor[e.v0 as usize] = sa + 1;
-                let sb = conn_cursor[e.v1 as usize];
-                conn_pairs[sb] = pair;
-                conn_cursor[e.v1 as usize] = sb + 1;
-            }
-            n => {
-                let start = e.overflow_start as usize;
-                let slice = &edges.overflow_cells[start..start + n as usize];
-                for (index, &left) in slice.iter().enumerate() {
-                    for &right in &slice[index + 1..] {
-                        let pair = (left, right);
-                        let sa = conn_cursor[e.v0 as usize];
-                        conn_pairs[sa] = pair;
-                        conn_cursor[e.v0 as usize] = sa + 1;
-                        let sb = conn_cursor[e.v1 as usize];
-                        conn_pairs[sb] = pair;
-                        conn_cursor[e.v1 as usize] = sb + 1;
+
+    let conn_cursors: Vec<AtomicUsize> = conn_offsets[..nv]
+        .iter()
+        .map(|&off| AtomicUsize::new(off))
+        .collect();
+    let conn_pairs: Vec<AtomicU64> = (0..conn_total).map(|_| AtomicU64::new(0)).collect();
+    edges.edges.par_chunks(4096).for_each(|chunk| {
+        for e in chunk {
+            match e.count() {
+                0 | 1 => {}
+                2 => {
+                    let packed = ((e.first_cell as u64) << 32) | (e.second_cell as u64);
+                    let sa = conn_cursors[e.v0 as usize].fetch_add(1, Ordering::Relaxed);
+                    conn_pairs[sa].store(packed, Ordering::Relaxed);
+                    let sb = conn_cursors[e.v1 as usize].fetch_add(1, Ordering::Relaxed);
+                    conn_pairs[sb].store(packed, Ordering::Relaxed);
+                }
+                n => {
+                    let start = e.overflow_start as usize;
+                    let slice = &edges.overflow_cells[start..start + n as usize];
+                    for (index, &left) in slice.iter().enumerate() {
+                        for &right in &slice[index + 1..] {
+                            let packed = ((left as u64) << 32) | (right as u64);
+                            let sa = conn_cursors[e.v0 as usize].fetch_add(1, Ordering::Relaxed);
+                            conn_pairs[sa].store(packed, Ordering::Relaxed);
+                            let sb = conn_cursors[e.v1 as usize].fetch_add(1, Ordering::Relaxed);
+                            conn_pairs[sb].store(packed, Ordering::Relaxed);
+                        }
                     }
                 }
             }
         }
-    }
-    drop(conn_cursor);
+    });
+    drop(conn_cursors);
 
     (0..nv)
         .into_par_iter()
@@ -882,7 +1084,11 @@ pub(crate) fn non_manifold_vertex_fans_from_edges(
                 return None;
             }
             let conns = &conn_pairs[conn_offsets[vertex]..conn_offsets[vertex + 1]];
-            let start = cells[0];
+            let start = cells
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .min()
+                .unwrap();
             if cells.len() <= 16 {
                 let mut seen = [0u32; 16];
                 let mut seen_len = 1usize;
@@ -891,7 +1097,10 @@ pub(crate) fn non_manifold_vertex_fans_from_edges(
                 while q_head < seen_len {
                     let ci = seen[q_head];
                     q_head += 1;
-                    for &(left, right) in conns {
+                    for pair in conns {
+                        let packed = pair.load(Ordering::Relaxed);
+                        let left = (packed >> 32) as u32;
+                        let right = packed as u32;
                         let next = if left == ci {
                             right
                         } else if right == ci {
@@ -910,7 +1119,10 @@ pub(crate) fn non_manifold_vertex_fans_from_edges(
                 let mut seen = BTreeSet::from([start]);
                 let mut queue = VecDeque::from([start]);
                 while let Some(ci) = queue.pop_front() {
-                    for &(left, right) in conns {
+                    for pair in conns {
+                        let packed = pair.load(Ordering::Relaxed);
+                        let left = (packed >> 32) as u32;
+                        let right = packed as u32;
                         let next = if left == ci {
                             right
                         } else if right == ci {

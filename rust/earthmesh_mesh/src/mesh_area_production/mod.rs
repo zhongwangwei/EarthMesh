@@ -1,3 +1,6 @@
+use super::mesh_area_primitives::{
+    arc_length_prepared, spherical_triangle_area_from_edges, PreparedArcPoint,
+};
 use super::*;
 use rayon::prelude::*;
 
@@ -53,11 +56,14 @@ pub fn area_triangle_reconstruction_error_one_based(
                 if cell_ids.contains(&0) {
                     return None;
                 }
-                let exact = spherical_triangle_area_unit([
-                    *cell_points.get(cell_ids[0])?,
-                    *cell_points.get(cell_ids[1])?,
-                    *cell_points.get(cell_ids[2])?,
-                ]);
+                let p0 = PreparedArcPoint::from_cartesian(*cell_points.get(cell_ids[0])?);
+                let p1 = PreparedArcPoint::from_cartesian(*cell_points.get(cell_ids[1])?);
+                let p2 = PreparedArcPoint::from_cartesian(*cell_points.get(cell_ids[2])?);
+                let exact = spherical_triangle_area_from_edges(
+                    arc_length_prepared(p2, p1),
+                    arc_length_prepared(p2, p0),
+                    arc_length_prepared(p0, p1),
+                );
                 if exact == 0.0 {
                     return None;
                 }

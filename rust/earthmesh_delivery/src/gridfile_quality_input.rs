@@ -95,6 +95,16 @@ pub fn quality_input_from_gridfile_hex_without_neighbors(
 pub fn quality_input_from_gridfile_hex_native(
     mesh: &GridfileMeshPoints,
 ) -> io::Result<earthmesh_quality::QualityMeshInput> {
+    let input = quality_input_from_gridfile_hex_native_without_neighbors(mesh)?;
+    quality_input_from_hex_cells(input.vertices, input.cells)
+}
+
+/// Same as [`quality_input_from_gridfile_hex_native`], without populating
+/// per-cell `neighbors` vectors when the caller derives adjacency from the
+/// quality edge table directly.
+pub fn quality_input_from_gridfile_hex_native_without_neighbors(
+    mesh: &GridfileMeshPoints,
+) -> io::Result<earthmesh_quality::QualityMeshInput> {
     use earthmesh_geometry::Point;
     use earthmesh_quality::QualityCell;
     validate_coordinate_pairs(mesh)?;
@@ -112,7 +122,10 @@ pub fn quality_input_from_gridfile_hex_native(
             neighbors: Vec::new(),
         })
         .collect::<Vec<_>>();
-    quality_input_from_hex_cells(vertices, cells)
+    if cells.is_empty() {
+        return Err(invalid("hex quality input contains no physical cells"));
+    }
+    Ok(earthmesh_quality::QualityMeshInput { vertices, cells })
 }
 
 fn quality_input_from_hex_cells(
@@ -478,34 +491,61 @@ fn order_corners_on_sphere(
     wi: usize,
     mut corners: Vec<usize>,
 ) -> Vec<usize> {
+    let n = corners.len();
+    if n <= 1 {
+        return corners;
+    }
     let lon0 = mesh.w_lon[wi].to_radians();
     let lat0 = mesh.w_lat[wi].to_radians();
-    let tangent = |mi: usize| {
+    let cos_lat0 = lat0.cos();
+    let sin_lat0 = lat0.sin();
+    let project = |mi: usize| -> (usize, f64, f64, f64) {
         let lon = mesh.m_lon[mi].to_radians();
         let lat = mesh.m_lat[mi].to_radians();
         let dlon = lon - lon0;
-        let east = lat.cos() * dlon.sin();
-        let north = lat0.cos() * lat.sin() - lat0.sin() * lat.cos() * dlon.cos();
-        (east, north)
+        let cos_lat = lat.cos();
+        let east = cos_lat * dlon.sin();
+        let north = cos_lat0 * lat.sin() - sin_lat0 * cos_lat * dlon.cos();
+        (mi, east, north, north.atan2(east))
     };
-    corners.sort_by(|&a, &b| {
-        let (east_a, north_a) = tangent(a);
-        let (east_b, north_b) = tangent(b);
-        north_a
-            .atan2(east_a)
-            .partial_cmp(&north_b.atan2(east_b))
+    let cmp_entry = |a: &(usize, f64, f64, f64), b: &(usize, f64, f64, f64)| {
+        a.3.partial_cmp(&b.3)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.cmp(&b))
-    });
-    let signed_twice_area = (0..corners.len())
-        .map(|k| {
-            let (x0, y0) = tangent(corners[k]);
-            let (x1, y1) = tangent(corners[(k + 1) % corners.len()]);
-            x0 * y1 - y0 * x1
-        })
-        .sum::<f64>();
-    if signed_twice_area < 0.0 {
-        corners.reverse();
+            .then_with(|| a.0.cmp(&b.0))
+    };
+
+    if n <= 16 {
+        let mut stack = [(0usize, 0.0f64, 0.0f64, 0.0f64); 16];
+        for (slot, &mi) in stack[..n].iter_mut().zip(corners.iter()) {
+            *slot = project(mi);
+        }
+        stack[..n].sort_by(cmp_entry);
+        let mut signed_twice_area = 0.0f64;
+        for k in 0..n {
+            let next = if k + 1 == n { 0 } else { k + 1 };
+            signed_twice_area += stack[k].1 * stack[next].2 - stack[k].2 * stack[next].1;
+        }
+        for (dst, entry) in corners.iter_mut().zip(stack[..n].iter()) {
+            *dst = entry.0;
+        }
+        if signed_twice_area < 0.0 {
+            corners.reverse();
+        }
+    } else {
+        let mut items: Vec<(usize, f64, f64, f64)> = corners.iter().copied().map(project).collect();
+        items.sort_by(cmp_entry);
+        let signed_twice_area = (0..n)
+            .map(|k| {
+                let next = if k + 1 == n { 0 } else { k + 1 };
+                items[k].1 * items[next].2 - items[k].2 * items[next].1
+            })
+            .sum::<f64>();
+        for (dst, entry) in corners.iter_mut().zip(items.iter()) {
+            *dst = entry.0;
+        }
+        if signed_twice_area < 0.0 {
+            corners.reverse();
+        }
     }
     corners
 }

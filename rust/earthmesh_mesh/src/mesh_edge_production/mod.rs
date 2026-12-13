@@ -24,6 +24,29 @@ pub fn get_edge_production_one_based(
     triangle_lonlat: &[LonLatDegrees],
     cell_lonlat: &[LonLatDegrees],
 ) -> Option<GetEdgeProductionOutput> {
+    let (output, _, _) = get_edge_production_with_unit_xyz_one_based(
+        triangle_neighbors,
+        cells_on_vertex,
+        triangle_lonlat,
+        cell_lonlat,
+    )?;
+    Some(output)
+}
+
+/// Same as [`get_edge_production_one_based`], also returning the unit-XYZ points
+/// computed for `triangle_lonlat` and `edge_points` so downstream MPAS
+/// builders do not re-run spherical-to-Cartesian trigonometry on every triangle
+/// and edge.
+pub fn get_edge_production_with_unit_xyz_one_based(
+    triangle_neighbors: &[[usize; 3]],
+    cells_on_vertex: &[[usize; 3]],
+    triangle_lonlat: &[LonLatDegrees],
+    cell_lonlat: &[LonLatDegrees],
+) -> Option<(
+    GetEdgeProductionOutput,
+    Vec<CartesianPoint>,
+    Vec<CartesianPoint>,
+)> {
     let connectivity = get_edge_connectivity_one_based(triangle_neighbors, cells_on_vertex)?;
     let vertices_on_edge = order_vertices_on_edge_one_based(
         triangle_lonlat,
@@ -51,13 +74,17 @@ pub fn get_edge_production_one_based(
         &connectivity.cells_on_edge,
     )?;
 
-    Some(GetEdgeProductionOutput {
-        cells_on_edge: connectivity.cells_on_edge,
-        vertices_on_edge,
-        edges_on_vertex: ordered_vertex_arrays.edges_on_vertex,
-        cells_on_vertex: ordered_vertex_arrays.cells_on_vertex,
-        edge_points,
-    })
+    Some((
+        GetEdgeProductionOutput {
+            cells_on_edge: connectivity.cells_on_edge,
+            vertices_on_edge,
+            edges_on_vertex: ordered_vertex_arrays.edges_on_vertex,
+            cells_on_vertex: ordered_vertex_arrays.cells_on_vertex,
+            edge_points,
+        },
+        triangle_points,
+        edge_points_cartesian,
+    ))
 }
 
 /// Port of the optional `vp` midpoint calculation in `MOD_grid_preprocess:GetEdge`.

@@ -75,7 +75,8 @@ pub use mesh_vertex_ordering::{
 };
 mod mesh_vertex_rotation;
 pub use mesh_vertex_rotation::{
-    normalize_vertex_rotation, standardize_vertices_on_cell_rotation_one_based,
+    normalize_vertex_rotation, standardize_vertices_on_cell_rotation_in_place_one_based,
+    standardize_vertices_on_cell_rotation_one_based,
 };
 mod mesh_vertex_array_ordering;
 pub use mesh_vertex_array_ordering::{
@@ -140,7 +141,8 @@ mod mesh_edge_adjacency;
 pub use mesh_edge_adjacency::edges_on_edge_tri_one_based;
 mod mesh_edge_production;
 pub use mesh_edge_production::{
-    edge_midpoints_from_cells_one_based, get_edge_production_one_based, GetEdgeProductionOutput,
+    edge_midpoints_from_cells_one_based, get_edge_production_one_based,
+    get_edge_production_with_unit_xyz_one_based, GetEdgeProductionOutput,
 };
 mod mesh_area_primitives;
 pub use mesh_area_primitives::{

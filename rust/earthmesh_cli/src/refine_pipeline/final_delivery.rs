@@ -177,6 +177,7 @@ pub fn run_refine_pipeline_with_delivery(
                 earthmesh_delivery::format_cmrc_memory_suffix()
             );
         }
+        earthmesh_delivery::release_unused_heap_memory();
         if models.is_empty() {
             let delivery_started = Instant::now();
             let parent_topology_verified = config.mask_domain_global

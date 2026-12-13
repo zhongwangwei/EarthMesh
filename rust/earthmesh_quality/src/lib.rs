@@ -509,6 +509,12 @@ impl Default for QualityThresholds {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QualityComputationOptions {
     pub expected_euler_characteristic: Option<isize>,
+    /// When `true`, derive unique cell neighbors from the built
+    /// [`topology::CompactEdgeTable`] instead of expecting callers to
+    /// pre-populate `QualityCell::neighbors` or auditing `neighbor_degree_mismatch`
+    /// and `neighbor_reciprocity`. Intended for admission/gridfile callers that
+    /// obtain edges solely from `QualityCell::vertices`.
+    pub derive_neighbors_from_edges: bool,
 }
 
 /// Full quality report. `to_*` serializers are in [`io`].
@@ -1089,13 +1095,12 @@ fn interior_angles_deg(ring: &[Point], winding: SphericalWinding) -> Vec<f64> {
     angles
 }
 
-fn interior_angle_stats(
-    ring: &[Point],
+fn interior_angle_stats_xyz(
+    xyz: &[[f64; 3]],
     winding: SphericalWinding,
     ideal_deg: f64,
-    xyz_scratch: &mut Vec<[f64; 3]>,
 ) -> Option<(f64, f64, f64)> {
-    let n = ring.len();
+    let n = xyz.len();
     if n < 3 {
         return None;
     }
@@ -1103,17 +1108,6 @@ fn interior_angle_stats(
         SphericalWinding::CounterClockwise => 1.0,
         SphericalWinding::Clockwise => -1.0,
         SphericalWinding::Indeterminate => return None,
-    };
-    let mut xyz_stack = [[0.0; 3]; 16];
-    let xyz: &[[f64; 3]] = if n <= 16 {
-        for (slot, p) in xyz_stack[..n].iter_mut().zip(ring.iter()) {
-            *slot = lonlat_to_unit(*p);
-        }
-        &xyz_stack[..n]
-    } else {
-        xyz_scratch.clear();
-        xyz_scratch.extend(ring.iter().map(|p| lonlat_to_unit(*p)));
-        xyz_scratch.as_slice()
     };
     let mut min_angle = f64::INFINITY;
     let mut max_angle = f64::NEG_INFINITY;
@@ -1142,15 +1136,35 @@ fn interior_angle_stats(
     Some((min_angle, max_angle, max_dev))
 }
 
-fn supports_local_shape_metrics(ring: &[Point]) -> bool {
+fn interior_angle_stats(
+    ring: &[Point],
+    winding: SphericalWinding,
+    ideal_deg: f64,
+    xyz_scratch: &mut Vec<[f64; 3]>,
+) -> Option<(f64, f64, f64)> {
+    let n = ring.len();
+    if n < 3 {
+        return None;
+    }
+    let mut xyz_stack = [[0.0; 3]; 16];
+    let xyz: &[[f64; 3]] = if n <= 16 {
+        for (slot, p) in xyz_stack[..n].iter_mut().zip(ring.iter()) {
+            *slot = lonlat_to_unit(*p);
+        }
+        &xyz_stack[..n]
+    } else {
+        xyz_scratch.clear();
+        xyz_scratch.extend(ring.iter().map(|p| lonlat_to_unit(*p)));
+        xyz_scratch.as_slice()
+    };
+    interior_angle_stats_xyz(xyz, winding, ideal_deg)
+}
+
+fn supports_local_shape_metrics_xyz(xyz: &[[f64; 3]]) -> bool {
     const MAX_LOCAL_EDGE_RAD: f64 = 15.0_f64.to_radians();
-    ring.len() >= 3
-        && (0..ring.len()).all(|i| {
-            arc_length_unit_sphere(
-                lonlat_to_unit(ring[i]),
-                lonlat_to_unit(ring[(i + 1) % ring.len()]),
-            ) <= MAX_LOCAL_EDGE_RAD
-        })
+    xyz.len() >= 3
+        && (0..xyz.len())
+            .all(|i| arc_length_unit_sphere(xyz[i], xyz[(i + 1) % xyz.len()]) <= MAX_LOCAL_EDGE_RAD)
 }
 
 fn triangle_quality(lens: &[f64]) -> Option<(f64, f64)> {
@@ -1483,9 +1497,11 @@ pub fn compute_with_options(
                     }
                 }
 
-                for &n in &cell.neighbors {
-                    if n >= nc || n == ci {
-                        summary.invalid_cell_indices += 1;
+                if !options.derive_neighbors_from_edges {
+                    for &n in &cell.neighbors {
+                        if n >= nc || n == ci {
+                            summary.invalid_cell_indices += 1;
+                        }
                     }
                 }
 
@@ -1548,10 +1564,22 @@ pub fn compute_with_options(
                     );
                 }
 
+                let mut xyz_stack = [[0.0; 3]; 16];
+                let xyz: &[[f64; 3]] = if ring_buf.len() <= 16 {
+                    for (slot, p) in xyz_stack[..ring_buf.len()].iter_mut().zip(ring_buf.iter()) {
+                        *slot = lonlat_to_unit(*p);
+                    }
+                    &xyz_stack[..ring_buf.len()]
+                } else {
+                    xyz_scratch.clear();
+                    xyz_scratch.extend(ring_buf.iter().map(|p| lonlat_to_unit(*p)));
+                    xyz_scratch.as_slice()
+                };
+
                 let ideal_deg =
                     (((m as f64 - 2.0) * std::f64::consts::PI + area_sr) / m as f64).to_degrees();
                 if let Some((c_min, c_max, ang_dev)) =
-                    interior_angle_stats(&ring_buf, spherical.winding, ideal_deg, &mut xyz_scratch)
+                    interior_angle_stats_xyz(xyz, spherical.winding, ideal_deg)
                 {
                     summary.min_angle_deg = summary.min_angle_deg.min(c_min);
                     summary.max_angle_deg = summary.max_angle_deg.max(c_max);
@@ -1559,7 +1587,7 @@ pub fn compute_with_options(
                     group.angle_deviations.push(ang_dev);
                 }
 
-                if supports_local_shape_metrics(&ring_buf) {
+                if supports_local_shape_metrics_xyz(xyz) {
                     if let Some((eta, nsr)) = triangle_quality(km_lens) {
                         summary.local_shape_metric_sample_count += 1;
                         summary.triangle_etas.push(eta);
@@ -1686,13 +1714,14 @@ pub fn compute_with_options(
         orphan_cell_count,
         neighbor_degree_mismatch_count,
         neighbor_reciprocity_failure_count,
+        derived_invalid_cell_indices,
         max_adj_ratio,
         transition_continuity_warning_count,
         isolated_refined_cell_count,
     ) = (0..nc)
         .into_par_iter()
         .fold(
-            || (0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
+            || (0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
             |mut acc, ci| {
                 let cell = &input.cells[ci];
                 let m = cell.vertices.len();
@@ -1712,6 +1741,80 @@ pub fn compute_with_options(
                     if !shares {
                         acc.0 += 1;
                     }
+                }
+
+                if options.derive_neighbors_from_edges {
+                    if m >= 3 {
+                        let mut derived_stack = [0usize; 16];
+                        let mut derived_heap = Vec::new();
+                        let mut dlen = 0usize;
+                        let mut self_edge_count = 0usize;
+                        for k in 0..m {
+                            let a = cell.vertices[k];
+                            let b = cell.vertices[(k + 1) % m];
+                            if a >= nv || b >= nv || a == b {
+                                continue;
+                            }
+                            let Some(entry) = edge_table.get(a, b) else {
+                                continue;
+                            };
+                            if entry.count() == 2 {
+                                if entry.first_cell == entry.second_cell {
+                                    self_edge_count += 1;
+                                    continue;
+                                }
+                                let other = if entry.first_cell as usize == ci {
+                                    entry.second_cell as usize
+                                } else {
+                                    entry.first_cell as usize
+                                };
+                                if m <= 16 {
+                                    if !derived_stack[..dlen].contains(&other) {
+                                        derived_stack[dlen] = other;
+                                        dlen += 1;
+                                    }
+                                } else if !derived_heap.contains(&other) {
+                                    derived_heap.push(other);
+                                }
+                            }
+                        }
+                        if self_edge_count > 0 {
+                            acc.3 += 1;
+                        }
+                        let derived: &[usize] = if m <= 16 {
+                            &derived_stack[..dlen]
+                        } else {
+                            &derived_heap
+                        };
+                        for &nb in derived {
+                            if nb > ci {
+                                let (here, there) = (cell_scales[ci], cell_scales[nb]);
+                                if here.is_finite() && there.is_finite() {
+                                    let ratio = here.max(there) / here.min(there);
+                                    acc.4 = acc.4.max(ratio);
+                                    if ratio > thresholds.max_adjacent_resolution_ratio_warn {
+                                        acc.5 += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(la) = cell.refine_level {
+                            if la > 0
+                                && !derived.is_empty()
+                                && derived.iter().all(|&nb| {
+                                    input
+                                        .cells
+                                        .get(nb)
+                                        .and_then(|c| c.refine_level)
+                                        .map(|lb| lb < la)
+                                        .unwrap_or(false)
+                                })
+                            {
+                                acc.6 += 1;
+                            }
+                        }
+                    }
+                    return acc;
                 }
 
                 // Closed-cell adjacency sanity
@@ -1816,9 +1919,9 @@ pub fn compute_with_options(
                         let (here, there) = (cell_scales[ci], cell_scales[nb]);
                         if here.is_finite() && there.is_finite() {
                             let ratio = here.max(there) / here.min(there);
-                            acc.3 = acc.3.max(ratio);
+                            acc.4 = acc.4.max(ratio);
                             if ratio > thresholds.max_adjacent_resolution_ratio_warn {
-                                acc.4 += 1;
+                                acc.5 += 1;
                             }
                         }
                     }
@@ -1836,22 +1939,23 @@ pub fn compute_with_options(
                                 .unwrap_or(false)
                         })
                     {
-                        acc.5 += 1;
+                        acc.6 += 1;
                     }
                 }
                 acc
             },
         )
         .reduce(
-            || (0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
+            || (0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
             |a, b| {
                 (
                     a.0 + b.0,
                     a.1 + b.1,
                     a.2 + b.2,
-                    a.3.max(b.3),
-                    a.4 + b.4,
+                    a.3 + b.3,
+                    a.4.max(b.4),
                     a.5 + b.5,
+                    a.6 + b.6,
                 )
             },
         );
@@ -1859,6 +1963,7 @@ pub fn compute_with_options(
     topo.orphan_cell_count = orphan_cell_count;
     topo.neighbor_degree_mismatch_count = neighbor_degree_mismatch_count;
     topo.neighbor_reciprocity_failure_count = neighbor_reciprocity_failure_count;
+    topo.invalid_cell_index_count += derived_invalid_cell_indices;
     topo.max_adjacent_resolution_ratio = max_adj_ratio;
     topo.transition_continuity_warning_count = transition_continuity_warning_count;
     topo.isolated_refined_cell_count = isolated_refined_cell_count;
@@ -1872,8 +1977,12 @@ pub fn compute_with_options(
 
     // Run the detailed topology validator and fold its worst severity into the
     // verdict (catastrophic connectivity = Fail; transition degradation = Warn).
-    let topology_issues = topology::MeshTopologyValidator::new(input)
-        .validate_all_from_precomputed(&edge_table, &pre);
+    let validator = topology::MeshTopologyValidator::new(input);
+    let topology_issues = if options.derive_neighbors_from_edges {
+        validator.validate_derived_topology_from_precomputed(&edge_table, &pre)
+    } else {
+        validator.validate_all_from_precomputed(&edge_table, &pre)
+    };
     let validator_level = match topology::worst_severity(&topology_issues) {
         Some(topology::Severity::Fail) => QualityLevel::Fail,
         Some(topology::Severity::Warn) => QualityLevel::Warn,
@@ -3755,5 +3864,92 @@ mod tests {
             .iter()
             .any(|&(kind, _, _)| kind == "transition_discontinuity"));
         assert_eq!(audit_issues, full_issues);
+    }
+
+    #[test]
+    fn compute_with_derived_neighbors_matches_populated_neighbors_exactly() {
+        let vertices = vec![
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(2.0, 0.0),
+            Point::new(0.0, 1.0),
+            Point::new(1.0, 1.0),
+            Point::new(2.0, 1.0),
+        ];
+        let cells_with_neighbors = vec![
+            QualityCell {
+                vertices: vec![0, 1, 4, 3],
+                refine_level: Some(0),
+                neighbors: vec![1],
+            },
+            QualityCell {
+                vertices: vec![1, 2, 5, 4],
+                refine_level: Some(2),
+                neighbors: vec![0],
+            },
+        ];
+        let cells_without_neighbors: Vec<QualityCell> = cells_with_neighbors
+            .iter()
+            .map(|c| QualityCell {
+                vertices: c.vertices.clone(),
+                refine_level: c.refine_level,
+                neighbors: Vec::new(),
+            })
+            .collect();
+
+        let full = compute_with_options(
+            &QualityMeshInput {
+                vertices: vertices.clone(),
+                cells: cells_with_neighbors,
+            },
+            &QualityThresholds::default(),
+            QualityComputationOptions {
+                expected_euler_characteristic: None,
+                derive_neighbors_from_edges: false,
+            },
+        );
+        let derived = compute_with_options(
+            &QualityMeshInput {
+                vertices,
+                cells: cells_without_neighbors,
+            },
+            &QualityThresholds::default(),
+            QualityComputationOptions {
+                expected_euler_characteristic: None,
+                derive_neighbors_from_edges: true,
+            },
+        );
+
+        assert_eq!(derived.verdict, full.verdict);
+        assert_eq!(derived.geometry.cell_count, full.geometry.cell_count);
+        assert_eq!(
+            derived.geometry.min_angle_deg.to_bits(),
+            full.geometry.min_angle_deg.to_bits()
+        );
+        assert_eq!(
+            derived.geometry.max_angle_deg.to_bits(),
+            full.geometry.max_angle_deg.to_bits()
+        );
+        assert_eq!(
+            derived.topology.euler_characteristic,
+            full.topology.euler_characteristic
+        );
+        assert_eq!(
+            derived.topology.boundary_loop_count,
+            full.topology.boundary_loop_count
+        );
+        assert_eq!(
+            derived.topology.max_adjacent_resolution_ratio.to_bits(),
+            full.topology.max_adjacent_resolution_ratio.to_bits()
+        );
+        assert_eq!(
+            derived.topology.transition_continuity_warning_count,
+            full.topology.transition_continuity_warning_count
+        );
+        assert_eq!(
+            derived.topology.isolated_refined_cell_count,
+            full.topology.isolated_refined_cell_count
+        );
+        assert_eq!(derived.topology_issues.len(), full.topology_issues.len());
     }
 }

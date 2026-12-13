@@ -14,7 +14,9 @@ pub(crate) use gridfile::tri_quality_cells_from_gridfile;
 #[allow(unused_imports)]
 pub use gridfile::{
     quality_input_from_gridfile, quality_input_from_gridfile_hex,
-    quality_input_from_gridfile_hex_native, quality_input_from_gridfile_hex_without_neighbors,
+    quality_input_from_gridfile_hex_native,
+    quality_input_from_gridfile_hex_native_without_neighbors,
+    quality_input_from_gridfile_hex_without_neighbors,
     quality_input_from_gridfile_without_neighbors, read_gridfile_cell_lineages,
     read_gridfile_mesh_points,
 };
