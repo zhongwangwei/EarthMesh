@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::mesh_conversion_support::enable_nofill;
+use crate::mesh_conversion_support::{enable_nofill, put_i32_1d, put_i64_1d};
 use crate::{
     lat_values, lon_values, netcdf_to_io_error, unstructured_dimc, validate_unstructured_mesh,
     GridfileMetadataSlices, UnstructuredMesh, UnstructuredMeshWriteReport,
@@ -156,8 +156,7 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
         if !mesh.n_w_to_m.is_empty() {
             enable_nofill(&mut var);
         }
-        var.put_values(&mesh.n_w_to_m, ..)
-            .map_err(netcdf_to_io_error)?;
+        put_i32_1d(&mut var, &mesh.n_w_to_m)?;
     }
     for (name, dimension, values) in [
         (
@@ -190,7 +189,7 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
             if !values.is_empty() {
                 enable_nofill(&mut var);
             }
-            var.put_values(values, ..).map_err(netcdf_to_io_error)?;
+            put_i32_1d(&mut var, values)?;
         }
     }
     for (name, dimension, values) in [
@@ -204,7 +203,7 @@ pub fn write_unstructured_mesh_netcdf_with_metadata(
             if !values.is_empty() {
                 enable_nofill(&mut var);
             }
-            var.put_values(values, ..).map_err(netcdf_to_io_error)?;
+            put_i64_1d(&mut var, values)?;
         }
     }
 
@@ -237,4 +236,118 @@ fn validate_metadata_len<T>(name: &str, levels: Option<&[T]>, expected: usize) -
         io::ErrorKind::InvalidInput,
         format!("{name} length {} must equal {expected}", levels.len()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpas_gridfile_context::{read_mpas_gridfile_context, MpasGridfileContext};
+    use crate::{
+        open_netcdf, read_unstructured_mesh_netcdf, GridfileMetadataSlices, LonLatPoint,
+        UnstructuredMesh,
+    };
+
+    #[test]
+    fn chunked_metadata_and_mpas_context_roundtrip_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "earthmesh_chunked_meta_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chunked_roundtrip.nc4");
+        let mesh = UnstructuredMesh {
+            m_points: vec![
+                LonLatPoint { lon: 0.0, lat: 0.0 },
+                LonLatPoint { lon: 1.0, lat: 2.0 },
+                LonLatPoint { lon: 3.0, lat: 4.0 },
+            ],
+            w_points: vec![
+                LonLatPoint { lon: 0.0, lat: 0.0 },
+                LonLatPoint {
+                    lon: 10.0,
+                    lat: 10.0,
+                },
+                LonLatPoint {
+                    lon: 20.0,
+                    lat: 20.0,
+                },
+            ],
+            m_to_w: vec![[0, 0, 0], [1, 2, 3], [2, 3, 1]],
+            w_to_m: vec![vec![0; 7], vec![1, 2, 3], vec![2, 3, 1]],
+            n_w_to_m: vec![0, 3, 3],
+        };
+        let m_lvl = [0, 2, 1];
+        let w_lvl = [0, 2, 1];
+        let m_lin = [0_i64, 1_i64 << 40, (1_i64 << 40) + 7];
+        let w_lin = [0_i64, 100_i64, 200_i64];
+        let mpas = MpasGridfileContext::from_producer(
+            &mesh,
+            vec![10.0, 1.5, 3.0],
+            4608,
+            2,
+            "test_chunked".into(),
+        )
+        .unwrap();
+
+        write_unstructured_mesh_netcdf_with_metadata(
+            &path,
+            &mesh,
+            GridfileMetadataSlices {
+                m_refine_level: Some(&m_lvl),
+                w_refine_level: Some(&w_lvl),
+                m_lineage: Some(&m_lin),
+                w_lineage: Some(&w_lin),
+                mpas: Some(&mpas),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let reread = read_unstructured_mesh_netcdf(&path).unwrap();
+        assert_eq!(reread, mesh);
+        let reread_ctx = read_mpas_gridfile_context(&path).unwrap().unwrap();
+        assert_eq!(reread_ctx.cellwidth_km, vec![10.0, 1.5, 3.0]);
+        assert_eq!(reread_ctx.base_nxp, 4608);
+
+        let file = open_netcdf(&path).unwrap();
+        let got_m_lvl: Vec<i32> = file
+            .variable("earthmesh_m_refine_level")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        let got_m_lin: Vec<i64> = file
+            .variable("earthmesh_m_lineage")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        let got_w_lin: Vec<i64> = file
+            .variable("earthmesh_w_lineage")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        assert_eq!(got_m_lvl, m_lvl);
+        assert_eq!(got_m_lin, m_lin);
+        assert_eq!(got_w_lin, w_lin);
+        drop(file);
+
+        let chunk_path = dir.join("multi_chunk_i64.nc4");
+        {
+            let mut nc = crate::create_netcdf(&chunk_path).unwrap();
+            nc.add_dimension("n", 5).unwrap();
+            let mut var = nc.add_variable::<i64>("vals", &["n"]).unwrap();
+            crate::mesh_conversion_support::put_i64_1d_chunked(
+                &mut var,
+                &[10_i64, -20, 1_i64 << 42, 42, 99],
+                2,
+            )
+            .unwrap();
+            nc.close().unwrap();
+        }
+        let nc = open_netcdf(&chunk_path).unwrap();
+        let vals: Vec<i64> = nc.variable("vals").unwrap().get_values(..).unwrap();
+        assert_eq!(vals, vec![10_i64, -20, 1_i64 << 42, 42, 99]);
+        drop(nc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

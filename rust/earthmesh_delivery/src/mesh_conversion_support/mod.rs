@@ -6,8 +6,10 @@ pub use mesh_connectivity::{
     cells_on_triangle_one_based_from_mesh, n_edges_on_cell_usize_from_mesh,
     triangles_on_cell_one_based_from_mesh,
 };
+#[cfg(test)]
+pub(crate) use netcdf_rows::put_i64_1d_chunked;
 pub(crate) use netcdf_rows::{
-    enable_nofill, put_f64_1d, put_f64_fixed_rows, put_i32_1d, put_i32_fixed_rows,
+    enable_nofill, put_f64_1d, put_f64_fixed_rows, put_i32_1d, put_i32_fixed_rows, put_i64_1d,
     put_one_to_n_i32_chunked, write_one_to_n_i32_chunked, NETCDF_WRITE_1D_CHUNK_ROWS,
     NETCDF_WRITE_CHUNK_ROWS,
 };

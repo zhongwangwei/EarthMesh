@@ -25,6 +25,26 @@ pub(crate) fn put_i32_1d(var: &mut netcdf::VariableMut<'_>, values: &[i32]) -> i
     Ok(())
 }
 
+pub(crate) fn put_i64_1d_chunked(
+    var: &mut netcdf::VariableMut<'_>,
+    values: &[i64],
+    chunk_rows: usize,
+) -> io::Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    for start in (0..values.len()).step_by(chunk_rows.max(1)) {
+        let end = (start + chunk_rows.max(1)).min(values.len());
+        var.put_values(&values[start..end], start..end)
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn put_i64_1d(var: &mut netcdf::VariableMut<'_>, values: &[i64]) -> io::Result<()> {
+    put_i64_1d_chunked(var, values, NETCDF_WRITE_1D_CHUNK_ROWS)
+}
+
 pub(crate) fn put_f64_1d(var: &mut netcdf::VariableMut<'_>, values: &[f64]) -> io::Result<()> {
     if values.is_empty() {
         return Ok(());

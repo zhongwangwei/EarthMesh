@@ -1,6 +1,7 @@
 //! Exact producer-owned MPAS density inputs; no inferred or uniform fallback.
 use std::{io, path::Path};
 
+use crate::mesh_conversion_support::{enable_nofill, put_f64_1d};
 use crate::netcdf_to_io_error;
 
 const WIDTH: &str = "earthmesh_w_cellwidth_km";
@@ -217,10 +218,12 @@ impl MpasGridfileContext {
         let mut var = file
             .add_variable::<f64>(WIDTH, &["lbx_points"])
             .map_err(netcdf_to_io_error)?;
+        if !self.cellwidth_km.is_empty() {
+            enable_nofill(&mut var);
+        }
         var.put_attribute("units", "km")
             .map_err(netcdf_to_io_error)?;
-        var.put_values(&self.cellwidth_km, ..)
-            .map_err(netcdf_to_io_error)?;
+        put_f64_1d(&mut var, &self.cellwidth_km)?;
         file.add_attribute(NXP, self.base_nxp as i32)
             .map_err(netcdf_to_io_error)?;
         file.add_attribute(STEP, self.step as i32)
