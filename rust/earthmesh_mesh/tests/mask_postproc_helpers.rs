@@ -730,3 +730,30 @@ fn tri_production_pipeline_widens_one_edge_strait_between_interior_basins() {
     .expect("widened tri domain must have a valid closed boundary");
     assert_eq!(boundary.curves.num_closed_curve, 1);
 }
+
+#[test]
+fn boundary_connection_closes_open_regional_outer_boundary_vertices_without_missing_edges() {
+    // Open regional 2-triangle mesh (vertices 2..=5): triangle 2=(2,3,4) is kept,
+    // triangle 3=(3,5,4) is masked out. Vertex 2 sits on the pre-existing open
+    // boundary and loses zero triangles (new=1 == orig=1), yet lies on uses=1
+    // exterior edges (2,3) and (4,2).
+    let center_neighbors_new = vec![vec![1, 1, 1], vec![1, 1, 1], vec![2, 3, 4], vec![1, 1, 1]];
+    let center_neighbor_counts_new = vec![0, 0, 3, 0];
+    let vertex_neighbor_counts = vec![0, 0, 1, 2, 2, 1];
+    let vertex_neighbor_counts_new = vec![0, 0, 1, 1, 1, 0];
+
+    let boundary = boundary_connection_one_based(
+        &center_neighbors_new,
+        &center_neighbor_counts_new,
+        &vertex_neighbor_counts,
+        &vertex_neighbor_counts_new,
+    )
+    .expect("open regional boundary must keep uses==1 edges at outer vertex 2");
+
+    assert_eq!(boundary.bdy_num_in, 4);
+    assert_eq!(boundary.curves.num_closed_curve, 1);
+    assert_eq!(boundary.curves.n_close_curve[1], 3);
+    let mut ring = boundary.curves.close_curves[1].clone();
+    ring.sort_unstable();
+    assert_eq!(ring, vec![2, 3, 4]);
+}

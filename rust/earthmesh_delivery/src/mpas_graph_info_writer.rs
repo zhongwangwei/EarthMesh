@@ -7,6 +7,15 @@ const GRAPH_INFO_CHUNK_CELLS: usize = 65_536;
 const GRAPH_INFO_BATCH_CHUNKS: usize = 32;
 
 #[inline]
+fn format_graph_header(n_cells: usize, interior_edges: usize) -> String {
+    if interior_edges >= 1_000_000_000 {
+        format!("{n_cells:10} {interior_edges}")
+    } else {
+        format!("{n_cells:10}{interior_edges:10}")
+    }
+}
+
+#[inline]
 fn push_width10_i32(buf: &mut Vec<u8>, value: i32) {
     if value <= 0 {
         let _ = write!(buf, "{value:10}");
@@ -145,7 +154,11 @@ fn write_mpas_graph_info_impl<R: AsRef<[i32]> + Sync>(
         .count();
     crate::ensure_parent_dir(output)?;
     let mut file = io::BufWriter::with_capacity(8 * 1024 * 1024, fs::File::create(output)?);
-    writeln!(file, "{:10}{:10}", cells_on_cell.len() - 1, interior_edges)?;
+    writeln!(
+        file,
+        "{}",
+        format_graph_header(cells_on_cell.len() - 1, interior_edges)
+    )?;
 
     let mut cells_with_boundary_edges = 0;
     let phys_cells = &cells_on_cell[1..];
@@ -163,6 +176,9 @@ fn write_mpas_graph_info_impl<R: AsRef<[i32]> + Sync>(
                     let mut written_neighbors = 0usize;
                     for &neighbor in row.as_ref().iter().take(expected_edges) {
                         if neighbor > 0 {
+                            if written_neighbors > 0 && neighbor >= 1_000_000_000 {
+                                buf.push(b' ');
+                            }
                             push_width10_i32(&mut buf, neighbor);
                             written_neighbors += 1;
                         }
@@ -238,6 +254,47 @@ mod tests {
             2, 2, 2, 3, 4, 5, 6, 1, 3, 5, 6, 7
         );
         assert_eq!(written, expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn header_and_neighbors_preserve_whitespace_at_billion_scale() {
+        assert_eq!(format_graph_header(2, 2), format!("{:10}{:10}", 2, 2));
+        assert_eq!(
+            format_graph_header(214_028_686, 642_086_052),
+            format!("{:10}{:10}", 214_028_686usize, 642_086_052usize)
+        );
+        let billion_header = format_graph_header(350_000_000, 1_050_000_000);
+        assert_eq!(
+            billion_header
+                .split_whitespace()
+                .map(|s| s.parse::<usize>().unwrap())
+                .collect::<Vec<_>>(),
+            vec![350_000_000, 1_050_000_000]
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "earthmesh_graph_info_billion_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("graph.info");
+        let cells_on_cell = vec![
+            vec![0; 10],
+            vec![1_000_000_000, i32::MAX, 42, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        let n_edges_on_cell = vec![0, 3];
+        let cells_on_edge = vec![[0, 0], [1, 2]];
+        write_mpas_graph_info(&path, 10, &cells_on_cell, &cells_on_edge, &n_edges_on_cell).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        let mut lines = written.lines();
+        assert_eq!(lines.next().unwrap(), format!("{:10}{:10}", 1, 1));
+        let tokens: Vec<i32> = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .map(|tok| tok.parse::<i32>().unwrap())
+            .collect();
+        assert_eq!(tokens, vec![1_000_000_000, i32::MAX, 42]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

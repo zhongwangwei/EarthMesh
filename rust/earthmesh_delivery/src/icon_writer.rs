@@ -1,3 +1,6 @@
+use crate::mesh_conversion_support::{
+    enable_nofill, put_f64_1d, put_i32_1d, NETCDF_WRITE_1D_CHUNK_ROWS, NETCDF_WRITE_CHUNK_ROWS,
+};
 use crate::{netcdf_to_io_error, validate_mpas_mesh, MpasMesh};
 use earthmesh_mesh::{arc_length_unit_sphere, CartesianPoint};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2011,18 +2014,14 @@ fn write_grf_indices(
         "e" => "edge_grf",
         _ => "vert_grf",
     };
-    write_i32_columns(
-        file,
-        &format!("start_idx_{suffix}"),
-        &["max_chdom", dim],
-        &[start],
-    )?;
-    write_i32_columns(
-        file,
-        &format!("end_idx_{suffix}"),
-        &["max_chdom", dim],
-        &[end],
-    )
+    let mut write_grf_var = |var_name: &str, values: &[i32]| -> io::Result<()> {
+        let mut var = file
+            .add_variable::<i32>(var_name, &["max_chdom", dim])
+            .map_err(netcdf_to_io_error)?;
+        var.put_values(values, (.., ..)).map_err(netcdf_to_io_error)
+    };
+    write_grf_var(&format!("start_idx_{suffix}"), &start)?;
+    write_grf_var(&format!("end_idx_{suffix}"), &end)
 }
 
 fn write_coord(
@@ -2046,7 +2045,10 @@ fn write_coord(
         .map_err(netcdf_to_io_error)?;
     var.put_attribute("bounds", bounds)
         .map_err(netcdf_to_io_error)?;
-    var.put_values(values, ..).map_err(netcdf_to_io_error)
+    if !values.is_empty() {
+        enable_nofill(&mut var);
+    }
+    put_f64_1d(&mut var, values)
 }
 
 fn write_i32_1d(
@@ -2058,7 +2060,10 @@ fn write_i32_1d(
     let mut var = file
         .add_variable::<i32>(name, &[dim])
         .map_err(netcdf_to_io_error)?;
-    var.put_values(values, ..).map_err(netcdf_to_io_error)
+    if !values.is_empty() {
+        enable_nofill(&mut var);
+    }
+    put_i32_1d(&mut var, values)
 }
 
 fn write_f64_1d(
@@ -2070,7 +2075,10 @@ fn write_f64_1d(
     let mut var = file
         .add_variable::<f64>(name, &[dim])
         .map_err(netcdf_to_io_error)?;
-    var.put_values(values, ..).map_err(netcdf_to_io_error)
+    if !values.is_empty() {
+        enable_nofill(&mut var);
+    }
+    put_f64_1d(&mut var, values)
 }
 
 fn write_i32_columns(
@@ -2079,11 +2087,25 @@ fn write_i32_columns(
     dims: &[&str],
     rows: &[Vec<i32>],
 ) -> io::Result<()> {
-    let flat = transpose_rows(rows);
     let mut var = file
         .add_variable::<i32>(name, dims)
         .map_err(netcdf_to_io_error)?;
-    var.put_values(&flat, (.., ..)).map_err(netcdf_to_io_error)
+    let width = rows.first().map(Vec::len).unwrap_or(0);
+    if rows.is_empty() || width == 0 {
+        return Ok(());
+    }
+    enable_nofill(&mut var);
+    let mut buf = Vec::with_capacity(NETCDF_WRITE_1D_CHUNK_ROWS.min(rows.len()));
+    for column in 0..width {
+        for start in (0..rows.len()).step_by(NETCDF_WRITE_1D_CHUNK_ROWS) {
+            let end = (start + NETCDF_WRITE_1D_CHUNK_ROWS).min(rows.len());
+            buf.clear();
+            buf.extend(rows[start..end].iter().map(|row| row[column]));
+            var.put_values(&buf, (column, start..end))
+                .map_err(netcdf_to_io_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_f64_columns(
@@ -2092,11 +2114,25 @@ fn write_f64_columns(
     dims: &[&str],
     rows: &[Vec<f64>],
 ) -> io::Result<()> {
-    let flat = transpose_rows(rows);
     let mut var = file
         .add_variable::<f64>(name, dims)
         .map_err(netcdf_to_io_error)?;
-    var.put_values(&flat, (.., ..)).map_err(netcdf_to_io_error)
+    let width = rows.first().map(Vec::len).unwrap_or(0);
+    if rows.is_empty() || width == 0 {
+        return Ok(());
+    }
+    enable_nofill(&mut var);
+    let mut buf = Vec::with_capacity(NETCDF_WRITE_1D_CHUNK_ROWS.min(rows.len()));
+    for column in 0..width {
+        for start in (0..rows.len()).step_by(NETCDF_WRITE_1D_CHUNK_ROWS) {
+            let end = (start + NETCDF_WRITE_1D_CHUNK_ROWS).min(rows.len());
+            buf.clear();
+            buf.extend(rows[start..end].iter().map(|row| row[column]));
+            var.put_values(&buf, (column, start..end))
+                .map_err(netcdf_to_io_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_f64_rows(
@@ -2105,21 +2141,25 @@ fn write_f64_rows(
     dims: &[&str],
     rows: &[Vec<f64>],
 ) -> io::Result<()> {
-    let flat = rows
-        .iter()
-        .flat_map(|row| row.iter().copied())
-        .collect::<Vec<_>>();
     let mut var = file
         .add_variable::<f64>(name, dims)
         .map_err(netcdf_to_io_error)?;
-    var.put_values(&flat, (.., ..)).map_err(netcdf_to_io_error)
-}
-
-fn transpose_rows<T: Copy>(rows: &[Vec<T>]) -> Vec<T> {
     let width = rows.first().map(Vec::len).unwrap_or(0);
-    (0..width)
-        .flat_map(|column| rows.iter().map(move |row| row[column]))
-        .collect()
+    if rows.is_empty() || width == 0 {
+        return Ok(());
+    }
+    enable_nofill(&mut var);
+    let mut buf = Vec::with_capacity(NETCDF_WRITE_CHUNK_ROWS.min(rows.len()) * width);
+    for start in (0..rows.len()).step_by(NETCDF_WRITE_CHUNK_ROWS) {
+        let end = (start + NETCDF_WRITE_CHUNK_ROWS).min(rows.len());
+        buf.clear();
+        for row in &rows[start..end] {
+            buf.extend_from_slice(row);
+        }
+        var.put_values(&buf, (start..end, ..))
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
 }
 
 fn index_error(error: impl std::fmt::Display) -> io::Error {

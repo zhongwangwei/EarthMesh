@@ -52,8 +52,7 @@ pub(crate) fn collect_boundary_vertex_neighbors_one_based(
     ustr_bounds: usize,
     mode: BoundaryEdgeMode,
 ) -> io::Result<Vec<Vec<usize>>> {
-    let mut edge_uses = std::collections::HashMap::<(usize, usize), usize>::new();
-    let mut edge_has_all_boundary_cell = std::collections::HashMap::<(usize, usize), bool>::new();
+    let mut edge_uses = std::collections::HashMap::<(usize, usize), (usize, bool)>::new();
     for center_id in 2..center_neighbors_new.len() {
         let count = center_neighbor_counts_new[center_id];
         if count > center_neighbors_new[center_id].len() {
@@ -75,12 +74,7 @@ pub(crate) fn collect_boundary_vertex_neighbors_one_based(
                 ));
             }
         }
-        let has_interior_vertex = count >= 3
-            && center_neighbors_new[center_id][..count]
-                .iter()
-                .any(|&vertex_id| {
-                    vertex_neighbor_counts_new[vertex_id] == vertex_neighbor_counts[vertex_id]
-                });
+        let is_polygon = count >= 3;
         let edge_count = if count == 2 { 1 } else { count };
         for slot in 0..edge_count {
             let left_vertex_id = center_neighbors_new[center_id][slot];
@@ -89,9 +83,47 @@ pub(crate) fn collect_boundary_vertex_neighbors_one_based(
                 left_vertex_id.min(right_vertex_id),
                 left_vertex_id.max(right_vertex_id),
             );
-            *edge_uses.entry(key).or_default() += 1;
-            if count >= 3 && !has_interior_vertex {
-                edge_has_all_boundary_cell.insert(key, true);
+            let entry = edge_uses.entry(key).or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= is_polygon;
+        }
+    }
+
+    // Vertices that lost triangles (`new != orig`) are always on the boundary;
+    // on an open regional source mesh, pre-existing outer-boundary vertices
+    // whose active triangles were all kept also lie on `uses == 1` exterior edges.
+    let mut is_boundary_vertex = vec![false; ustr_bounds + 1];
+    for vertex_id in 2..=ustr_bounds {
+        is_boundary_vertex[vertex_id] =
+            vertex_neighbor_counts_new[vertex_id] != vertex_neighbor_counts[vertex_id];
+    }
+    for (&(u, v), &(uses, is_polygon)) in &edge_uses {
+        if uses == 1 && is_polygon {
+            is_boundary_vertex[u] = true;
+            is_boundary_vertex[v] = true;
+        }
+    }
+
+    let mut edge_has_all_boundary_cell = std::collections::HashMap::<(usize, usize), bool>::new();
+    if mode == BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords {
+        for center_id in 2..center_neighbors_new.len() {
+            let count = center_neighbor_counts_new[center_id];
+            if count < 3 {
+                continue;
+            }
+            let has_interior_vertex = center_neighbors_new[center_id][..count]
+                .iter()
+                .any(|&vertex_id| !is_boundary_vertex[vertex_id]);
+            if !has_interior_vertex {
+                for slot in 0..count {
+                    let left_vertex_id = center_neighbors_new[center_id][slot];
+                    let right_vertex_id = center_neighbors_new[center_id][(slot + 1) % count];
+                    let key = (
+                        left_vertex_id.min(right_vertex_id),
+                        left_vertex_id.max(right_vertex_id),
+                    );
+                    edge_has_all_boundary_cell.insert(key, true);
+                }
             }
         }
     }
@@ -105,21 +137,18 @@ pub(crate) fn collect_boundary_vertex_neighbors_one_based(
         let edge_count = if count == 2 { 1 } else { count };
         for slot in 0..edge_count {
             let left_vertex_id = center_neighbors_new[center_id][slot];
-            if vertex_neighbor_counts_new[left_vertex_id] == vertex_neighbor_counts[left_vertex_id]
-            {
+            if !is_boundary_vertex[left_vertex_id] {
                 continue;
             }
             let right_vertex_id = center_neighbors_new[center_id][(slot + 1) % count];
-            if vertex_neighbor_counts_new[right_vertex_id]
-                == vertex_neighbor_counts[right_vertex_id]
-            {
+            if !is_boundary_vertex[right_vertex_id] {
                 continue;
             }
             let key = (
                 left_vertex_id.min(right_vertex_id),
                 left_vertex_id.max(right_vertex_id),
             );
-            let uses = edge_uses.get(&key).copied().unwrap_or(0);
+            let uses = edge_uses.get(&key).map_or(0, |&(u, _)| u);
             let skip = match mode {
                 BoundaryEdgeMode::ExteriorOnly => uses >= 2,
                 BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords => {

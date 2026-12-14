@@ -13,6 +13,18 @@ pub(crate) fn enable_nofill(var: &mut netcdf::VariableMut<'_>) {
     let _ = unsafe { var.set_nofill() };
 }
 
+pub(crate) fn put_i8_1d(var: &mut netcdf::VariableMut<'_>, values: &[i8]) -> io::Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    for start in (0..values.len()).step_by(NETCDF_WRITE_1D_CHUNK_ROWS) {
+        let end = (start + NETCDF_WRITE_1D_CHUNK_ROWS).min(values.len());
+        var.put_values(&values[start..end], start..end)
+            .map_err(netcdf_to_io_error)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn put_i32_1d(var: &mut netcdf::VariableMut<'_>, values: &[i32]) -> io::Result<()> {
     if values.is_empty() {
         return Ok(());

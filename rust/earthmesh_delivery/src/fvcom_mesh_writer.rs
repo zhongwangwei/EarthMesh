@@ -33,7 +33,7 @@ pub fn write_fvcom_mesh_2dm(
     let output = output.as_ref();
     crate::ensure_parent_dir(output)?;
 
-    let mut file = io::BufWriter::new(fs::File::create(output)?);
+    let mut file = io::BufWriter::with_capacity(8 * 1024 * 1024, fs::File::create(output)?);
     writeln!(file, "MESH2D")?;
     writeln!(file, "MESHNAME \"FVCOM Mesh\"")?;
 
