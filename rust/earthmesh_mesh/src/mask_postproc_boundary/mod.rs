@@ -34,76 +34,14 @@ pub(crate) enum BoundaryEdgeMode {
     ExteriorAndInteriorWaterwayChords,
 }
 
-/// Build the exterior boundary-vertex adjacency graph from active centers.
-///
-/// An edge shared by two active polygons (`count >= 3`) has `uses >= 2` and is
-/// an interior ocean edge rather than a coastline edge, even if both of its
-/// endpoints sit on the boundary.  Under
-/// `BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords`, a real 1-edge TRI
-/// strait edge (`uses == 2`) whose two incident active triangles each contain
-/// an interior ocean vertex is also emitted twice so
-/// `widen_narrow_waterway_one_based` sees the compatibility 4-connection
-/// signature, whereas two adjacent all-boundary triangles remain suppressed.
-pub(crate) fn collect_boundary_vertex_neighbors_one_based(
+fn collect_with_boundary_flags(
     center_neighbors_new: &[Vec<usize>],
     center_neighbor_counts_new: &[usize],
-    vertex_neighbor_counts: &[usize],
-    vertex_neighbor_counts_new: &[usize],
+    edge_uses: &std::collections::HashMap<(usize, usize), (usize, bool)>,
+    is_boundary_vertex: &[bool],
     ustr_bounds: usize,
     mode: BoundaryEdgeMode,
 ) -> io::Result<Vec<Vec<usize>>> {
-    let mut edge_uses = std::collections::HashMap::<(usize, usize), (usize, bool)>::new();
-    for center_id in 2..center_neighbors_new.len() {
-        let count = center_neighbor_counts_new[center_id];
-        if count > center_neighbors_new[center_id].len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("center {center_id} neighbor count exceeds available row width"),
-            ));
-        }
-        if count < 2 {
-            continue;
-        }
-        for &vertex_id in center_neighbors_new[center_id].iter().take(count) {
-            if vertex_id > ustr_bounds {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "center {center_id} canonicals vertex {vertex_id}, outside 0..={ustr_bounds}"
-                    ),
-                ));
-            }
-        }
-        let is_polygon = count >= 3;
-        let edge_count = if count == 2 { 1 } else { count };
-        for slot in 0..edge_count {
-            let left_vertex_id = center_neighbors_new[center_id][slot];
-            let right_vertex_id = center_neighbors_new[center_id][(slot + 1) % count];
-            let key = (
-                left_vertex_id.min(right_vertex_id),
-                left_vertex_id.max(right_vertex_id),
-            );
-            let entry = edge_uses.entry(key).or_insert((0, false));
-            entry.0 += 1;
-            entry.1 |= is_polygon;
-        }
-    }
-
-    // Vertices that lost triangles (`new != orig`) are always on the boundary;
-    // on an open regional source mesh, pre-existing outer-boundary vertices
-    // whose active triangles were all kept also lie on `uses == 1` exterior edges.
-    let mut is_boundary_vertex = vec![false; ustr_bounds + 1];
-    for vertex_id in 2..=ustr_bounds {
-        is_boundary_vertex[vertex_id] =
-            vertex_neighbor_counts_new[vertex_id] != vertex_neighbor_counts[vertex_id];
-    }
-    for (&(u, v), &(uses, is_polygon)) in &edge_uses {
-        if uses == 1 && is_polygon {
-            is_boundary_vertex[u] = true;
-            is_boundary_vertex[v] = true;
-        }
-    }
-
     let mut edge_has_all_boundary_cell = std::collections::HashMap::<(usize, usize), bool>::new();
     if mode == BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords {
         for center_id in 2..center_neighbors_new.len() {
@@ -180,6 +118,101 @@ pub(crate) fn collect_boundary_vertex_neighbors_one_based(
     }
 
     Ok(boundary_vertex_neighbors)
+}
+
+/// Build the exterior boundary-vertex adjacency graph from active centers.
+///
+/// An edge shared by two active polygons (`count >= 3`) has `uses >= 2` and is
+/// an interior ocean edge rather than a coastline edge, even if both of its
+/// endpoints sit on the boundary.  Under
+/// `BoundaryEdgeMode::ExteriorAndInteriorWaterwayChords`, a real 1-edge TRI
+/// strait edge (`uses == 2`) whose two incident active triangles each contain
+/// an interior ocean vertex is also emitted twice so
+/// `widen_narrow_waterway_one_based` sees the compatibility 4-connection
+/// signature, whereas two adjacent all-boundary triangles remain suppressed.
+pub(crate) fn collect_boundary_vertex_neighbors_one_based(
+    center_neighbors_new: &[Vec<usize>],
+    center_neighbor_counts_new: &[usize],
+    vertex_neighbor_counts: &[usize],
+    vertex_neighbor_counts_new: &[usize],
+    ustr_bounds: usize,
+    mode: BoundaryEdgeMode,
+) -> io::Result<Vec<Vec<usize>>> {
+    let mut edge_uses = std::collections::HashMap::<(usize, usize), (usize, bool)>::new();
+    for center_id in 2..center_neighbors_new.len() {
+        let count = center_neighbor_counts_new[center_id];
+        if count > center_neighbors_new[center_id].len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("center {center_id} neighbor count exceeds available row width"),
+            ));
+        }
+        if count < 2 {
+            continue;
+        }
+        for &vertex_id in center_neighbors_new[center_id].iter().take(count) {
+            if vertex_id > ustr_bounds {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "center {center_id} canonicals vertex {vertex_id}, outside 0..={ustr_bounds}"
+                    ),
+                ));
+            }
+        }
+        let is_polygon = count >= 3;
+        let edge_count = if count == 2 { 1 } else { count };
+        for slot in 0..edge_count {
+            let left_vertex_id = center_neighbors_new[center_id][slot];
+            let right_vertex_id = center_neighbors_new[center_id][(slot + 1) % count];
+            let key = (
+                left_vertex_id.min(right_vertex_id),
+                left_vertex_id.max(right_vertex_id),
+            );
+            let entry = edge_uses.entry(key).or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= is_polygon;
+        }
+    }
+
+    let mut is_boundary_vertex = vec![false; ustr_bounds + 1];
+    for vertex_id in 2..=ustr_bounds {
+        is_boundary_vertex[vertex_id] =
+            vertex_neighbor_counts_new[vertex_id] != vertex_neighbor_counts[vertex_id];
+    }
+
+    let first_pass = collect_with_boundary_flags(
+        center_neighbors_new,
+        center_neighbor_counts_new,
+        &edge_uses,
+        &is_boundary_vertex,
+        ustr_bounds,
+        mode,
+    )?;
+
+    // Preserve exact legacy behavior on closed/synthetic fixtures, and only fall
+    // back to exterior (`uses == 1`) polygon endpoints when an open regional
+    // source rim leaves an unclosed odd-degree boundary vertex.
+    if mode == BoundaryEdgeMode::ExteriorOnly
+        && first_pass[2..].iter().any(|nbrs| nbrs.len() % 2 == 1)
+    {
+        for (&(u, v), &(uses, is_polygon)) in &edge_uses {
+            if uses == 1 && is_polygon {
+                is_boundary_vertex[u] = true;
+                is_boundary_vertex[v] = true;
+            }
+        }
+        return collect_with_boundary_flags(
+            center_neighbors_new,
+            center_neighbor_counts_new,
+            &edge_uses,
+            &is_boundary_vertex,
+            ustr_bounds,
+            mode,
+        );
+    }
+
+    Ok(first_pass)
 }
 
 /// Port of `MOD_mask_postproc.F90:bdy_connection_closed_curve`.
