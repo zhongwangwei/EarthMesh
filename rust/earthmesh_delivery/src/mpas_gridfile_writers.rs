@@ -3,7 +3,8 @@ use crate::build_compact_mpas_mesh_from_unstructured_one_based_owned;
 use crate::build_mpas_mesh_from_unstructured_one_based;
 use crate::mpas_full_writer::{
     begin_compact_mpas_netcdf_file, finish_compact_mpas_netcdf_file_owned,
-    stream_compact_edge_weights_to_netcdf, MPAS_OCEAN_SPHERE_RADIUS_METERS,
+    finish_compact_mpas_weight_inputs_owned, stream_compact_edge_weights_to_netcdf,
+    write_compact_mpas_non_weight_fields_and_drop, MPAS_OCEAN_SPHERE_RADIUS_METERS,
 };
 use crate::mpas_graph_info_writer::write_compact_mpas_graph_info;
 use crate::read_unstructured_mesh_netcdf;
@@ -569,54 +570,81 @@ fn write_final_mpas(
             } else {
                 1.0
             };
-            let (n_cells, n_vertices, n_edges) = match &subset_maps {
-                Some(maps) => (
+            if let Some(maps) = subset_maps {
+                let mut nc_file = begin_compact_mpas_netcdf_file(
+                    &staged_mesh,
                     maps.kept_cells.len(),
                     maps.kept_vertices.len(),
                     maps.kept_edges.len(),
-                ),
-                None => (
-                    full.x_cell.len() - 1,
-                    full.x_vertex.len() - 1,
-                    full.x_edge.len() - 1,
-                ),
-            };
-            let mut nc_file = begin_compact_mpas_netcdf_file(
-                &staged_mesh,
-                n_cells,
-                n_vertices,
-                n_edges,
-                sphere_radius,
-                write_ocean_diagnostics,
-                Some(&context),
-            )?;
-            stream_compact_edge_weights_to_netcdf(&mut nc_file, &full, subset_maps.as_ref())?;
-            log_phase("mpas_stream_weights", &mut phase_started);
+                    sphere_radius,
+                    write_ocean_diagnostics,
+                    Some(&context),
+                )?;
+                stream_compact_edge_weights_to_netcdf(&mut nc_file, &full, Some(&maps))?;
+                log_phase("mpas_stream_weights", &mut phase_started);
 
-            if let Some(maps) = subset_maps {
                 full = crate::mpas_subset::subset_compact_mpas_mesh_with_maps_owned(full, &maps)?;
                 drop(maps);
                 if first_open_row.is_some() {
                     crate::validate_compact_mpas_mesh(&full)?;
                 }
                 log_phase("mpas_subset", &mut phase_started);
+                write_compact_mpas_graph_info(
+                    &staged_graph,
+                    10,
+                    &full.cells_on_cell,
+                    &full.cells_on_edge,
+                    &full.n_edges_on_cell,
+                )?;
+                log_phase("mpas_write_graph_info", &mut phase_started);
+                finish_compact_mpas_netcdf_file_owned(
+                    nc_file,
+                    full,
+                    sphere_radius,
+                    write_ocean_diagnostics,
+                    &staged_mesh,
+                )?;
+                log_phase("mpas_write_netcdf", &mut phase_started);
+            } else {
+                crate::validate_compact_mpas_mesh(&full)?;
+                write_compact_mpas_graph_info(
+                    &staged_graph,
+                    10,
+                    &full.cells_on_cell,
+                    &full.cells_on_edge,
+                    &full.n_edges_on_cell,
+                )?;
+                log_phase("mpas_write_graph_info", &mut phase_started);
+
+                let n_cells = full.x_cell.len() - 1;
+                let n_vertices = full.x_vertex.len() - 1;
+                let n_edges = full.x_edge.len() - 1;
+                let mut nc_file = begin_compact_mpas_netcdf_file(
+                    &staged_mesh,
+                    n_cells,
+                    n_vertices,
+                    n_edges,
+                    sphere_radius,
+                    write_ocean_diagnostics,
+                    Some(&context),
+                )?;
+                write_compact_mpas_non_weight_fields_and_drop(
+                    &mut nc_file,
+                    &mut full,
+                    sphere_radius,
+                    write_ocean_diagnostics,
+                )?;
+                log_phase("mpas_write_netcdf_early", &mut phase_started);
+                stream_compact_edge_weights_to_netcdf(&mut nc_file, &full, None)?;
+                log_phase("mpas_stream_weights", &mut phase_started);
+                finish_compact_mpas_weight_inputs_owned(
+                    nc_file,
+                    full,
+                    sphere_radius,
+                    &staged_mesh,
+                )?;
+                log_phase("mpas_write_netcdf", &mut phase_started);
             }
-            write_compact_mpas_graph_info(
-                &staged_graph,
-                10,
-                &full.cells_on_cell,
-                &full.cells_on_edge,
-                &full.n_edges_on_cell,
-            )?;
-            log_phase("mpas_write_graph_info", &mut phase_started);
-            finish_compact_mpas_netcdf_file_owned(
-                nc_file,
-                full,
-                sphere_radius,
-                write_ocean_diagnostics,
-                &staged_mesh,
-            )?;
-            log_phase("mpas_write_netcdf", &mut phase_started);
             // Mesh is the readiness marker: publish it after graph, restore last.
             publish_artifacts(
                 &[(&staged_graph, &graph_output), (&staged_mesh, &mesh_output)],

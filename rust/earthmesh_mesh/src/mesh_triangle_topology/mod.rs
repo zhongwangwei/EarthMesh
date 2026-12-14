@@ -49,7 +49,45 @@ pub fn triangle_neighbors_from_cell_membership_one_based(
     triangles_on_cell: &[Vec<usize>],
     triangle_counts_on_cell: &[usize],
 ) -> Option<Vec<[usize; 3]>> {
-    if triangles_on_cell.len() != triangle_counts_on_cell.len() {
+    triangle_neighbors_from_cell_membership_impl(
+        cells_on_triangle,
+        triangles_on_cell.len(),
+        triangle_counts_on_cell,
+        |cell_id, count| {
+            let cell_triangles = triangles_on_cell.get(cell_id)?;
+            (count <= cell_triangles.len()).then_some(&cell_triangles[..count])
+        },
+        |v| v,
+    )
+}
+
+/// Fixed-width (`10`) companion to [`triangle_neighbors_from_cell_membership_one_based`]
+/// that reads compact `[[u32; 10]]` rows without per-cell heap allocations.
+pub fn triangle_neighbors_from_cell_membership_fixed10_one_based(
+    cells_on_triangle: &[[usize; 3]],
+    triangles_on_cell: &[[u32; 10]],
+    triangle_counts_on_cell: &[usize],
+) -> Option<Vec<[usize; 3]>> {
+    triangle_neighbors_from_cell_membership_impl(
+        cells_on_triangle,
+        triangles_on_cell.len(),
+        triangle_counts_on_cell,
+        |cell_id, count| {
+            let cell_triangles = triangles_on_cell.get(cell_id)?;
+            (count <= cell_triangles.len()).then_some(&cell_triangles[..count])
+        },
+        |v| v as usize,
+    )
+}
+
+fn triangle_neighbors_from_cell_membership_impl<'a, T: Copy + Sync + 'a>(
+    cells_on_triangle: &[[usize; 3]],
+    cell_row_len: usize,
+    triangle_counts_on_cell: &[usize],
+    cell_slice: impl Fn(usize, usize) -> Option<&'a [T]> + Sync,
+    to_usize: impl Fn(T) -> usize + Sync,
+) -> Option<Vec<[usize; 3]>> {
+    if cell_row_len != triangle_counts_on_cell.len() {
         return None;
     }
 
@@ -66,20 +104,15 @@ pub fn triangle_neighbors_from_cell_membership_one_based(
                         continue;
                     }
                     let count = *triangle_counts_on_cell.get(cell_id)?;
-                    let cell_triangles = triangles_on_cell.get(cell_id)?;
-                    if count > cell_triangles.len() {
-                        return None;
-                    }
+                    let cell_triangles = cell_slice(cell_id, count)?;
                     if neighbor_count == 3 {
                         break;
                     }
-                    for &candidate_triangle_id in cell_triangles.iter().take(count) {
-                        // Stop as soon as all three neighbor slots are filled; checked
-                        // here (not only in the outer loop) so a spurious later match
-                        // on malformed input cannot overwrite an already-filled slot.
+                    for &candidate_raw in cell_triangles {
                         if neighbor_count == 3 {
                             break;
                         }
+                        let candidate_triangle_id = to_usize(candidate_raw);
                         if candidate_triangle_id == 0 || candidate_triangle_id == triangle_id {
                             continue;
                         }
@@ -89,9 +122,6 @@ pub fn triangle_neighbors_from_cell_membership_one_based(
                         else {
                             continue;
                         };
-                        // Count distinct slot fills, not raw writes: on a valid mesh
-                        // each neighbor is rediscovered via its second shared cell, and
-                        // counting rewrites made the "== 3" early exit unreachable.
                         if neighbors[opposite_slot - 1] == 0 {
                             neighbor_count += 1;
                         }

@@ -56,10 +56,13 @@ pub use distance_global::{
     SetDistsOnEdgeGlobalOutput,
 };
 mod edge_connectivity;
-pub use edge_connectivity::{connect_on_cell_one_based, CellConnectivityOnCell};
+pub use edge_connectivity::{
+    connect_on_cell_compact_i32_one_based, connect_on_cell_one_based, CellConnectivityOnCell,
+};
 mod edge_distance_angle;
 pub use edge_distance_angle::{
-    edge_distance_angle_one_based, plane_angle_signed, EdgeDistanceAngleOutput,
+    edge_distance_angle_from_lonlat_one_based, edge_distance_angle_one_based, plane_angle_signed,
+    EdgeDistanceAngleOutput,
 };
 mod edge_id_sort;
 pub use edge_id_sort::{edge_id_sort_one_based, EdgeIdSortOutput};
@@ -75,7 +78,8 @@ pub use mesh_vertex_ordering::{
 };
 mod mesh_vertex_rotation;
 pub use mesh_vertex_rotation::{
-    normalize_vertex_rotation, standardize_vertices_on_cell_rotation_in_place_one_based,
+    normalize_vertex_rotation, standardize_vertices_on_cell_rotation_in_place_fixed10_one_based,
+    standardize_vertices_on_cell_rotation_in_place_one_based,
     standardize_vertices_on_cell_rotation_one_based,
 };
 mod mesh_vertex_array_ordering;
@@ -84,9 +88,14 @@ pub use mesh_vertex_array_ordering::{
     OrderedVertexArraysOutput,
 };
 mod mesh_cell_vertex_shared_edges;
-pub use mesh_cell_vertex_shared_edges::order_vertices_on_cell_by_shared_edges_one_based;
+pub use mesh_cell_vertex_shared_edges::{
+    order_vertices_on_cell_by_shared_edges_in_place_fixed10_one_based,
+    order_vertices_on_cell_by_shared_edges_one_based,
+};
 mod mesh_cell_vertex_ordering;
-pub use mesh_cell_vertex_ordering::order_vertices_on_cell_one_based;
+pub use mesh_cell_vertex_ordering::{
+    order_vertices_on_cell_in_place_fixed10_one_based, order_vertices_on_cell_one_based,
+};
 mod mesh_cart_hex_neighbors;
 mod mesh_cart_hex_outer_pair;
 pub(crate) use mesh_cart_hex_neighbors::fill_cart_hex_w_face_neighbors_from_edges;
@@ -130,7 +139,9 @@ mod mesh_tables;
 mod mesh_triangle_topology;
 mod mesh_voronoi;
 pub use mesh_triangle_topology::{
-    cells_on_edge_from_neighbor_cells, is_ngrmm, triangle_neighbors_from_cell_membership_one_based,
+    cells_on_edge_from_neighbor_cells, is_ngrmm,
+    triangle_neighbors_from_cell_membership_fixed10_one_based,
+    triangle_neighbors_from_cell_membership_one_based,
 };
 mod mesh_edge_topology;
 pub use mesh_edge_topology::{
@@ -151,12 +162,13 @@ pub use mesh_area_primitives::{
 };
 mod mesh_area;
 pub use mesh_area::{
-    get_area_unit_one_based, AreaTriangleReconstructionError, GetAreaUnitInput, GetAreaUnitOutput,
+    get_area_unit_fixed10_one_based, get_area_unit_one_based, AreaTriangleReconstructionError,
+    GetAreaUnitFixed10Input, GetAreaUnitInput, GetAreaUnitOutput,
 };
 mod mesh_area_production;
 pub use mesh_area_production::{
-    area_triangle_reconstruction_error_one_based, get_area_production_one_based,
-    GetAreaProductionOutput,
+    area_triangle_reconstruction_error_one_based, get_area_production_fixed10_one_based,
+    get_area_production_one_based, GetAreaProductionOutput,
 };
 mod mesh_metrics;
 pub use mesh_metrics::{

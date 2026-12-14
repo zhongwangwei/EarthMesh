@@ -70,22 +70,15 @@ pub fn pad_f64_rows_in_place(mut rows: Vec<Vec<f64>>, width: usize) -> Vec<Vec<f
     rows
 }
 
-pub(crate) fn zero_based_fixed_rows<const W: usize>(
+pub(crate) fn zero_based_fixed_u32_rows<const W: usize>(
     name: &str,
-    rows: &[Vec<usize>],
+    rows: &[[u32; W]],
 ) -> io::Result<Vec<[i32; W]>> {
     rows.par_iter()
-        .enumerate()
-        .map(|(row_idx, row)| {
-            if row.len() > W {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{name} row {row_idx} width {} exceeds {W}", row.len()),
-                ));
-            }
+        .map(|row| {
             let mut output = [0i32; W];
             for (slot, &value) in row.iter().enumerate() {
-                output[slot] = zero_based_id(name, value)?;
+                output[slot] = zero_based_id(name, value as usize)?;
             }
             Ok(output)
         })

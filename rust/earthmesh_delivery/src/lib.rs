@@ -181,9 +181,7 @@ pub use mpas_topology::{
     validate_mpas_simple_mesh, zero_based_padded_rows, zero_based_pair_rows,
     zero_based_triplet_rows,
 };
-pub(crate) use mpas_topology::{
-    validate_compact_mpas_mesh, zero_based_fixed_rows, zero_based_fixed_triplets,
-};
+pub(crate) use mpas_topology::{validate_compact_mpas_mesh, zero_based_fixed_triplets};
 #[cfg(test)]
 pub(crate) use mpas_unstructured_mesh_builders::build_compact_mpas_mesh_from_unstructured_one_based;
 pub(crate) use mpas_unstructured_mesh_builders::{

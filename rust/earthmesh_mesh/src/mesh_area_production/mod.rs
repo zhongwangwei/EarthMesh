@@ -33,6 +33,23 @@ pub fn get_area_production_one_based(
     })
 }
 
+/// Fixed-width (`10`) companion to [`get_area_production_one_based`] reading `[[u32; 10]]` rows.
+pub fn get_area_production_fixed10_one_based(
+    input: GetAreaUnitFixed10Input<'_>,
+) -> Option<GetAreaProductionOutput> {
+    let unit = get_area_unit_fixed10_one_based(input)?;
+    let reconstruction_error = area_triangle_reconstruction_error_one_based(
+        &unit.area_triangle,
+        input.cell_points,
+        input.cells_on_vertex,
+    )?;
+
+    Some(GetAreaProductionOutput {
+        unit,
+        reconstruction_error,
+    })
+}
+
 /// Port of the `GetArea` area-triangle reconstruction error summary.
 ///
 /// For each Canonical-indexed vertex id from `2..`, the routine recomputes the

@@ -2,7 +2,7 @@ use earthmesh_core::deg_to_rad;
 use rayon::prelude::*;
 
 use crate::coordinates::{cross, dot, magnitude, vector_between};
-use crate::{arc_length_unit_sphere, CartesianPoint};
+use crate::{arc_length_unit_sphere, CartesianPoint, LonLatDegrees};
 
 /// Port of `MOD_grid_preprocess:planeAngle`.
 pub fn plane_angle_signed(
@@ -47,11 +47,62 @@ pub fn edge_distance_angle_one_based(
     lon_edge_degrees: &[f64],
     lat_edge_degrees: &[f64],
 ) -> Option<EdgeDistanceAngleOutput> {
-    if cells_on_edge.len() != vertices_on_edge.len()
-        || edge_points.len() < vertices_on_edge.len()
+    if lat_vertex_degrees.len() < vertices.len()
         || lon_edge_degrees.len() < vertices_on_edge.len()
         || lat_edge_degrees.len() < vertices_on_edge.len()
     {
+        return None;
+    }
+    edge_distance_angle_impl(
+        vertices,
+        cells,
+        edge_points,
+        vertices_on_edge,
+        cells_on_edge,
+        |v| lat_vertex_degrees[v],
+        |e| lon_edge_degrees[e],
+        |e| lat_edge_degrees[e],
+    )
+}
+
+/// Same as [`edge_distance_angle_one_based`], reading degrees directly from
+/// `LonLatDegrees` slices without allocating flat degree copies.
+pub fn edge_distance_angle_from_lonlat_one_based(
+    vertices: &[CartesianPoint],
+    cells: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    vertices_on_edge: &[[usize; 2]],
+    cells_on_edge: &[[usize; 2]],
+    vertex_lonlat: &[LonLatDegrees],
+    edge_lonlat: &[LonLatDegrees],
+) -> Option<EdgeDistanceAngleOutput> {
+    if vertex_lonlat.len() < vertices.len() || edge_lonlat.len() < vertices_on_edge.len() {
+        return None;
+    }
+    edge_distance_angle_impl(
+        vertices,
+        cells,
+        edge_points,
+        vertices_on_edge,
+        cells_on_edge,
+        |v| vertex_lonlat[v].lat_degrees,
+        |e| edge_lonlat[e].lon_degrees,
+        |e| edge_lonlat[e].lat_degrees,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_distance_angle_impl(
+    vertices: &[CartesianPoint],
+    cells: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    vertices_on_edge: &[[usize; 2]],
+    cells_on_edge: &[[usize; 2]],
+    lat_vertex_deg: impl Fn(usize) -> f64 + Sync,
+    lon_edge_deg: impl Fn(usize) -> f64 + Sync,
+    lat_edge_deg: impl Fn(usize) -> f64 + Sync,
+) -> Option<EdgeDistanceAngleOutput> {
+    if cells_on_edge.len() != vertices_on_edge.len() || edge_points.len() < vertices_on_edge.len() {
         return None;
     }
 
@@ -81,15 +132,18 @@ pub fn edge_distance_angle_one_based(
                 if dv == 0.0 {
                     return None;
                 }
+                if vertex_ids[0] >= vertices.len() || vertex_ids[1] >= vertices.len() {
+                    return None;
+                }
 
-                let mut angle = (deg_to_rad(*lat_vertex_degrees.get(vertex_ids[1])?)
-                    - deg_to_rad(*lat_vertex_degrees.get(vertex_ids[0])?))
+                let mut angle = (deg_to_rad(lat_vertex_deg(vertex_ids[1]))
+                    - deg_to_rad(lat_vertex_deg(vertex_ids[0])))
                     / dv;
                 angle = angle.clamp(-1.0, 1.0).acos();
 
                 let edge_point = *edge_points.get(edge_id)?;
-                let lon_north = deg_to_rad(lon_edge_degrees[edge_id]);
-                let lat_north = deg_to_rad(lat_edge_degrees[edge_id] + 0.05);
+                let lon_north = deg_to_rad(lon_edge_deg(edge_id));
+                let lat_north = deg_to_rad(lat_edge_deg(edge_id) + 0.05);
                 let north_point = CartesianPoint::new(
                     lat_north.cos() * lon_north.cos(),
                     lat_north.cos() * lon_north.sin(),
@@ -119,4 +173,67 @@ pub fn edge_distance_angle_one_based(
         dv_edge,
         angle_edge,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lonlat_degrees_to_unit_xyz;
+
+    #[test]
+    fn from_lonlat_matches_flat_slice_edge_distance_angle_bit_exact() {
+        let zero = LonLatDegrees::new(0.0, 0.0);
+        let vertex_ll = vec![
+            zero,
+            zero,
+            LonLatDegrees::new(10.0, 20.0),
+            LonLatDegrees::new(11.0, 20.5),
+            LonLatDegrees::new(10.4, 21.2),
+        ];
+        let cell_ll = vec![
+            zero,
+            zero,
+            LonLatDegrees::new(10.3, 20.2),
+            LonLatDegrees::new(10.8, 20.8),
+        ];
+        let edge_ll = vec![
+            zero,
+            zero,
+            LonLatDegrees::new(10.5, 20.25),
+            LonLatDegrees::new(10.7, 20.85),
+        ];
+        let to_xyz = |s: &[LonLatDegrees]| {
+            s.iter()
+                .copied()
+                .map(lonlat_degrees_to_unit_xyz)
+                .collect::<Vec<_>>()
+        };
+        let verts = to_xyz(&vertex_ll);
+        let cells = to_xyz(&cell_ll);
+        let edges = to_xyz(&edge_ll);
+        let voe = vec![[0, 0], [0, 0], [2, 3], [3, 4]];
+        let coe = vec![[0, 0], [0, 0], [2, 3], [2, 3]];
+
+        let lat_v: Vec<f64> = vertex_ll.iter().map(|p| p.lat_degrees).collect();
+        let lon_e: Vec<f64> = edge_ll.iter().map(|p| p.lon_degrees).collect();
+        let lat_e: Vec<f64> = edge_ll.iter().map(|p| p.lat_degrees).collect();
+
+        let ref_out = edge_distance_angle_one_based(
+            &verts, &cells, &edges, &voe, &coe, &lat_v, &lon_e, &lat_e,
+        )
+        .unwrap();
+        let ll_out = edge_distance_angle_from_lonlat_one_based(
+            &verts, &cells, &edges, &voe, &coe, &vertex_ll, &edge_ll,
+        )
+        .unwrap();
+        assert_eq!(ref_out.dc_edge.len(), ll_out.dc_edge.len());
+        for i in 0..ref_out.dc_edge.len() {
+            assert_eq!(ref_out.dc_edge[i].to_bits(), ll_out.dc_edge[i].to_bits());
+            assert_eq!(ref_out.dv_edge[i].to_bits(), ll_out.dv_edge[i].to_bits());
+            assert_eq!(
+                ref_out.angle_edge[i].to_bits(),
+                ll_out.angle_edge[i].to_bits()
+            );
+        }
+    }
 }

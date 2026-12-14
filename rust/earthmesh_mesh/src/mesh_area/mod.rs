@@ -22,6 +22,19 @@ pub struct GetAreaUnitInput<'a> {
     pub n_edges_on_cell: &'a [usize],
 }
 
+/// Fixed-width (`10`) input for [`get_area_unit_fixed10_one_based`].
+#[derive(Debug, Clone, Copy)]
+pub struct GetAreaUnitFixed10Input<'a> {
+    pub vertices: &'a [CartesianPoint],
+    pub edge_points: &'a [CartesianPoint],
+    pub cell_points: &'a [CartesianPoint],
+    pub cells_on_vertex: &'a [[usize; 3]],
+    pub edges_on_vertex: &'a [[usize; 3]],
+    pub cells_on_edge: &'a [[usize; 2]],
+    pub vertices_on_cell: &'a [[u32; 10]],
+    pub n_edges_on_cell: &'a [usize],
+}
+
 /// Unit-sphere area outputs from the Canonical-indexed `GetArea` subset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GetAreaUnitOutput {
@@ -45,55 +58,94 @@ pub struct AreaTriangleReconstructionError {
 /// - `areaTriangle(i)` as the sum of the three kite slots for each vertex.
 /// - `areaCell(i)` by fan-triangulating `verticesOnCell(:, i)`.
 pub fn get_area_unit_one_based(input: GetAreaUnitInput<'_>) -> Option<GetAreaUnitOutput> {
-    if input.cells_on_vertex.len() < input.vertices.len()
-        || input.edges_on_vertex.len() < input.vertices.len()
-    {
+    get_area_unit_impl(
+        input.vertices,
+        input.edge_points,
+        input.cell_points,
+        input.cells_on_vertex,
+        input.edges_on_vertex,
+        input.cells_on_edge,
+        input.n_edges_on_cell,
+        |cell_id| input.vertices_on_cell.get(cell_id).map(Vec::as_slice),
+        |v| v,
+    )
+}
+
+/// Fixed-width (`10`) companion to [`get_area_unit_one_based`] reading `[[u32; 10]]` rows.
+pub fn get_area_unit_fixed10_one_based(
+    input: GetAreaUnitFixed10Input<'_>,
+) -> Option<GetAreaUnitOutput> {
+    get_area_unit_impl(
+        input.vertices,
+        input.edge_points,
+        input.cell_points,
+        input.cells_on_vertex,
+        input.edges_on_vertex,
+        input.cells_on_edge,
+        input.n_edges_on_cell,
+        |cell_id| input.vertices_on_cell.get(cell_id).map(|row| &row[..]),
+        |v| v as usize,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_area_unit_impl<'a, T: Copy + Sync + 'a>(
+    vertices: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    cell_points: &[CartesianPoint],
+    cells_on_vertex: &[[usize; 3]],
+    edges_on_vertex: &[[usize; 3]],
+    cells_on_edge: &[[usize; 2]],
+    n_edges_on_cell: &[usize],
+    cell_vertex_slice: impl Fn(usize) -> Option<&'a [T]> + Sync,
+    to_usize: impl Fn(T) -> usize + Sync,
+) -> Option<GetAreaUnitOutput> {
+    if cells_on_vertex.len() < vertices.len() || edges_on_vertex.len() < vertices.len() {
         return None;
     }
 
-    let mut kite_areas_on_vertex = vec![[0.0; 3]; input.vertices.len()];
-    let mut area_triangle = vec![0.0; input.vertices.len()];
-    if input.n_edges_on_cell.len() < input.cell_points.len() {
+    let mut kite_areas_on_vertex = vec![[0.0; 3]; vertices.len()];
+    let mut area_triangle = vec![0.0; vertices.len()];
+    if n_edges_on_cell.len() < cell_points.len() {
         return None;
     }
 
-    let mut area_cell = vec![0.0; input.cell_points.len()];
+    let mut area_cell = vec![0.0; cell_points.len()];
 
-    if input.vertices.len() > 2 {
+    if vertices.len() > 2 {
         kite_areas_on_vertex[2..]
             .par_iter_mut()
             .zip(&mut area_triangle[2..])
             .enumerate()
             .try_for_each(|(idx, (kites_slot, tri_area_slot))| -> Option<()> {
                 let vertex_id = idx + 2;
-                let vertex = input.vertices[vertex_id];
+                let vertex = vertices[vertex_id];
                 let p_vertex = PreparedArcPoint::from_cartesian(vertex);
-                let cells_on_vertex = input.cells_on_vertex[vertex_id];
-                let edges_on_vertex = input.edges_on_vertex[vertex_id];
+                let cov = cells_on_vertex[vertex_id];
+                let eov = edges_on_vertex[vertex_id];
                 let mut edge_cache: [Option<(PreparedArcPoint, f64)>; 3] = [None; 3];
 
                 for edge_slot in 0..3 {
                     let next_edge_slot = (edge_slot + 1) % 3;
-                    let edge1 = edges_on_vertex[edge_slot];
-                    let edge2 = edges_on_vertex[next_edge_slot];
+                    let edge1 = eov[edge_slot];
+                    let edge2 = eov[next_edge_slot];
                     if edge1 == 0 || edge2 == 0 {
                         continue;
                     }
 
-                    let edge1_cells = *input.cells_on_edge.get(edge1)?;
-                    let edge2_cells = *input.cells_on_edge.get(edge2)?;
+                    let edge1_cells = *cells_on_edge.get(edge1)?;
+                    let edge2_cells = *cells_on_edge.get(edge2)?;
                     let Some(cell_id) = shared_cell_for_edge_pair(edge1_cells, edge2_cells) else {
                         continue;
                     };
-                    let Some(vertex_cell_slot) = vertex_cell_position(cells_on_vertex, cell_id)
-                    else {
+                    let Some(vertex_cell_slot) = vertex_cell_position(cov, cell_id) else {
                         continue;
                     };
 
                     let (p_e1, len_v_e1) = match edge_cache[edge_slot] {
                         Some(cached) => cached,
                         None => {
-                            let pt = *input.edge_points.get(edge1)?;
+                            let pt = *edge_points.get(edge1)?;
                             let p = PreparedArcPoint::from_cartesian(pt);
                             let d = arc_length_prepared(p_vertex, p);
                             edge_cache[edge_slot] = Some((p, d));
@@ -103,14 +155,14 @@ pub fn get_area_unit_one_based(input: GetAreaUnitInput<'_>) -> Option<GetAreaUni
                     let (p_e2, len_v_e2) = match edge_cache[next_edge_slot] {
                         Some(cached) => cached,
                         None => {
-                            let pt = *input.edge_points.get(edge2)?;
+                            let pt = *edge_points.get(edge2)?;
                             let p = PreparedArcPoint::from_cartesian(pt);
                             let d = arc_length_prepared(p_vertex, p);
                             edge_cache[next_edge_slot] = Some((p, d));
                             (p, d)
                         }
                     };
-                    let cell_point = *input.cell_points.get(cell_id)?;
+                    let cell_point = *cell_points.get(cell_id)?;
                     let p_cell = PreparedArcPoint::from_cartesian(cell_point);
                     let len_c_v = arc_length_prepared(p_cell, p_vertex);
                     let t1 = spherical_triangle_area_from_edges(
@@ -132,24 +184,24 @@ pub fn get_area_unit_one_based(input: GetAreaUnitInput<'_>) -> Option<GetAreaUni
             })?;
     }
 
-    if input.cell_points.len() > 2 {
+    if cell_points.len() > 2 {
         area_cell[2..].par_iter_mut().enumerate().try_for_each(
             |(idx, cell_area_slot)| -> Option<()> {
                 let cell_id = idx + 2;
-                let Some(vertex_ids) = input.vertices_on_cell.get(cell_id) else {
+                let Some(vertex_ids) = cell_vertex_slice(cell_id) else {
                     return Some(());
                 };
                 if vertex_ids.len() < 3 {
                     return Some(());
                 }
-                let num_edges = *input.n_edges_on_cell.get(cell_id)?;
+                let num_edges = *n_edges_on_cell.get(cell_id)?;
                 if num_edges < 3 || num_edges > vertex_ids.len() {
                     return Some(());
                 }
-                if vertex_ids.len() <= 16 {
+                if num_edges <= 16 {
                     let mut buf = [CartesianPoint::new(0.0, 0.0, 0.0); 16];
-                    for (slot, &vertex_id) in vertex_ids.iter().enumerate() {
-                        buf[slot] = *input.vertices.get(vertex_id)?;
+                    for (slot, &vertex_id) in vertex_ids[..num_edges].iter().enumerate() {
+                        buf[slot] = *vertices.get(to_usize(vertex_id))?;
                     }
                     let mut prep = [PreparedArcPoint::from_cartesian(buf[0]); 16];
                     for slot in 1..num_edges {
@@ -170,11 +222,12 @@ pub fn get_area_unit_one_based(input: GetAreaUnitInput<'_>) -> Option<GetAreaUni
                     }
                     *cell_area_slot = area.is_finite().then_some(area)?.abs();
                 } else {
-                    let vertices = vertex_ids
+                    let collected = vertex_ids
                         .iter()
-                        .map(|vertex_id| input.vertices.get(*vertex_id).copied())
+                        .map(|vertex_id| vertices.get(to_usize(*vertex_id)).copied())
                         .collect::<Option<Vec<_>>>()?;
-                    *cell_area_slot = spherical_cell_area_from_vertices_unit(&vertices, num_edges)?;
+                    *cell_area_slot =
+                        spherical_cell_area_from_vertices_unit(&collected, num_edges)?;
                 }
                 Some(())
             },
@@ -247,6 +300,47 @@ mod tests {
             let expected =
                 spherical_cell_area_from_vertices_unit(&tri, n_edges_on_cell[cid]).unwrap();
             assert_eq!(out.area_cell[cid].to_bits(), expected.to_bits());
+        }
+
+        let fixed_voc: Vec<[u32; 10]> = vertices_on_cell
+            .iter()
+            .map(|row| {
+                let mut fixed = [0u32; 10];
+                for (slot, &val) in row.iter().enumerate() {
+                    fixed[slot] = val as u32;
+                }
+                fixed
+            })
+            .collect();
+        let fixed_out = get_area_unit_fixed10_one_based(GetAreaUnitFixed10Input {
+            vertices: &vertices,
+            edge_points: &edge_points,
+            cell_points: &cell_points,
+            cells_on_vertex: &cells_on_vertex,
+            edges_on_vertex: &edges_on_vertex,
+            cells_on_edge: &cells_on_edge,
+            vertices_on_cell: &fixed_voc,
+            n_edges_on_cell: &n_edges_on_cell,
+        })
+        .unwrap();
+        assert_eq!(
+            out.kite_areas_on_vertex.len(),
+            fixed_out.kite_areas_on_vertex.len()
+        );
+        for i in 0..out.kite_areas_on_vertex.len() {
+            assert_eq!(
+                out.area_triangle[i].to_bits(),
+                fixed_out.area_triangle[i].to_bits()
+            );
+            for j in 0..3 {
+                assert_eq!(
+                    out.kite_areas_on_vertex[i][j].to_bits(),
+                    fixed_out.kite_areas_on_vertex[i][j].to_bits()
+                );
+            }
+        }
+        for i in 0..out.area_cell.len() {
+            assert_eq!(out.area_cell[i].to_bits(), fixed_out.area_cell[i].to_bits());
         }
     }
 }
