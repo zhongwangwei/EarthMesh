@@ -55,7 +55,7 @@ pub fn triangle_neighbors_from_cell_membership_one_based(
         triangle_counts_on_cell,
         |cell_id, count| {
             let cell_triangles = triangles_on_cell.get(cell_id)?;
-            (count <= cell_triangles.len()).then_some(&cell_triangles[..count])
+            cell_triangles.get(..count)
         },
         |v| v,
     )
@@ -74,7 +74,7 @@ pub fn triangle_neighbors_from_cell_membership_fixed10_one_based(
         triangle_counts_on_cell,
         |cell_id, count| {
             let cell_triangles = triangles_on_cell.get(cell_id)?;
-            (count <= cell_triangles.len()).then_some(&cell_triangles[..count])
+            cell_triangles.get(..count)
         },
         |v| v as usize,
     )
@@ -133,4 +133,41 @@ fn triangle_neighbors_from_cell_membership_impl<'a, T: Copy + Sync + 'a>(
     }
 
     Some(triangle_neighbors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        triangle_neighbors_from_cell_membership_fixed10_one_based,
+        triangle_neighbors_from_cell_membership_one_based,
+    };
+
+    #[test]
+    fn returns_none_when_triangle_count_exceeds_row_len_without_panicking() {
+        let cells_on_triangle = [[0, 0, 0], [0, 0, 0], [1, 2, 3]];
+        let triangles_on_cell_vec = vec![vec![], vec![2], vec![2], vec![2]];
+        let triangles_on_cell_fixed10 = [
+            [0u32; 10],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        // Cell 1 declares count 2 (exceeding vec len 1) and count 11 (exceeding fixed10 width 10).
+        assert_eq!(
+            triangle_neighbors_from_cell_membership_one_based(
+                &cells_on_triangle,
+                &triangles_on_cell_vec,
+                &[0, 2, 1, 1],
+            ),
+            None
+        );
+        assert_eq!(
+            triangle_neighbors_from_cell_membership_fixed10_one_based(
+                &cells_on_triangle,
+                &triangles_on_cell_fixed10,
+                &[0, 11, 1, 1],
+            ),
+            None
+        );
+    }
 }
