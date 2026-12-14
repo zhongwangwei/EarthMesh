@@ -3,10 +3,12 @@ pub mod interval;
 use crate::{mother_grid::MotherGrid, outcome::FinalCertificationEvidence};
 use earthmesh_mesh::{
     in_circle_on_sphere, magnitude, orientation_on_sphere, CartesianPoint, MeshState, Sign,
+    MESH_STATE_FIRST_ID,
 };
 use interval::{next_down, next_up, Interval};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 pub(crate) const GEOMETRY_INTERIOR_MARGIN_DEGREES: f64 = 0.2;
 pub const CERTIFICATE_SCHEMA_VERSION: u32 = 2;
@@ -1037,40 +1039,76 @@ fn topology_error_count(topology: &Topology) -> usize {
 }
 
 fn topology(mesh: &MeshState) -> Topology {
-    let mut degrees = vec![0usize; mesh.vertices().len()];
-    let mut faces = 0usize;
-    let mut edge_count = 0usize;
-    let mut open_edges = 0usize;
-    for triangle in mesh.active_triangle_slots() {
-        faces += 1;
-        let [a, b, c] = mesh.triangles()[triangle];
-        for (corner, u) in [a, b, c].into_iter().enumerate() {
-            degrees[u] += 1;
-            let other = mesh.neighbours()[triangle][corner];
-            if other == 0 {
-                open_edges += 1;
-                edge_count += 1;
-            } else if triangle < other {
-                edge_count += 1;
-            }
-        }
-    }
-    let bad_degrees = degrees
-        .iter()
-        .enumerate()
-        .filter_map(|(v, &d)| (d != 0 && !(5..=7).contains(&d)).then_some((v, d)))
+    let degrees: Vec<AtomicU32> = (0..mesh.vertices().len())
+        .map(|_| AtomicU32::new(0))
         .collect();
+    let (faces, edge_count, open_edges) = mesh
+        .triangles()
+        .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let base = chunk_idx * PARALLEL_AUDIT_CHUNK_SIZE;
+            let mut local_faces = 0usize;
+            let mut local_edges = 0usize;
+            let mut local_open = 0usize;
+            for (offset, &[a, b, c]) in chunk.iter().enumerate() {
+                let triangle = base + offset;
+                if triangle < MESH_STATE_FIRST_ID || !mesh.is_triangle_live(triangle) {
+                    continue;
+                }
+                local_faces += 1;
+                let neighbours = mesh.neighbours()[triangle];
+                for (corner, u) in [a, b, c].into_iter().enumerate() {
+                    degrees[u].fetch_add(1, Ordering::Relaxed);
+                    let other = neighbours[corner];
+                    if other == 0 {
+                        local_open += 1;
+                        local_edges += 1;
+                    } else if triangle < other {
+                        local_edges += 1;
+                    }
+                }
+            }
+            (local_faces, local_edges, local_open)
+        })
+        .reduce(
+            || (0usize, 0usize, 0usize),
+            |acc, item| (acc.0 + item.0, acc.1 + item.1, acc.2 + item.2),
+        );
+
+    let degree_chunks: Vec<(isize, Vec<(usize, usize)>)> = degrees
+        .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let base = chunk_idx * PARALLEL_AUDIT_CHUNK_SIZE;
+            let mut local_charge = 0isize;
+            let mut local_bad = Vec::new();
+            for (offset, cell_deg) in chunk.iter().enumerate() {
+                let d = cell_deg.load(Ordering::Relaxed) as usize;
+                if d != 0 {
+                    local_charge += 6isize - d as isize;
+                    if !(5..=7).contains(&d) {
+                        local_bad.push((base + offset, d));
+                    }
+                }
+            }
+            (local_charge, local_bad)
+        })
+        .collect();
+    let mut charge = 0isize;
+    let mut bad_degrees = Vec::new();
+    for (local_charge, local_bad) in degree_chunks {
+        charge += local_charge;
+        bad_degrees.extend(local_bad);
+    }
+
     let vertices = mesh.vertex_count();
     Topology {
         vertices,
         edges: edge_count,
         faces,
         euler: vertices as isize - edge_count as isize + faces as isize,
-        charge: degrees
-            .iter()
-            .filter(|&&d| d != 0)
-            .map(|&d| 6isize - d as isize)
-            .sum(),
+        charge,
         open_edges,
         bad_degrees,
     }
@@ -1344,19 +1382,31 @@ struct DualReport {
 }
 
 fn verify_dual(mesh: &MeshState) -> Result<DualReport, CertificateError> {
-    let mut seeds = vec![None; mesh.vertices().len()];
-    for triangle in mesh.active_triangle_slots() {
-        for site in mesh.triangles()[triangle] {
-            seeds[site].get_or_insert(triangle);
-        }
-    }
+    let seeds: Vec<AtomicUsize> = (0..mesh.vertices().len())
+        .map(|_| AtomicUsize::new(usize::MAX))
+        .collect();
+    mesh.triangles()
+        .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk)| {
+            let base = chunk_idx * PARALLEL_AUDIT_CHUNK_SIZE;
+            for (offset, &sites) in chunk.iter().enumerate() {
+                let triangle = base + offset;
+                if triangle < MESH_STATE_FIRST_ID || !mesh.is_triangle_live(triangle) {
+                    continue;
+                }
+                for site in sites {
+                    seeds[site].fetch_min(triangle, Ordering::Relaxed);
+                }
+            }
+        });
 
     let chunks: Vec<Result<DualReport, CertificateError>> = mesh
         .vertices()
         .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
         .enumerate()
         .map(|(chunk, vertices)| {
-            dual_report_for_range(
+            dual_report_for_range_atomic(
                 mesh,
                 &seeds,
                 chunk * PARALLEL_AUDIT_CHUNK_SIZE,
@@ -1414,6 +1464,7 @@ fn verify_dual_within(
     Ok(report)
 }
 
+#[cfg(test)]
 fn dual_report_for_range(
     mesh: &MeshState,
     seeds: &[Option<usize>],
@@ -1421,6 +1472,31 @@ fn dual_report_for_range(
     len: usize,
 ) -> Result<DualReport, CertificateError> {
     dual_report_for_range_opt(mesh, seeds, start, len, false)
+}
+
+fn dual_report_for_range_atomic(
+    mesh: &MeshState,
+    seeds: &[AtomicUsize],
+    start: usize,
+    len: usize,
+) -> Result<DualReport, CertificateError> {
+    let mut report = DualReport::default();
+    for (site, seed) in seeds.iter().enumerate().skip(start).take(len) {
+        if !mesh.is_vertex_live(site) {
+            continue;
+        }
+        let seed = seed.load(Ordering::Relaxed);
+        if seed == usize::MAX {
+            return Err(CertificateError::Dual(format!(
+                "site {site} is in no triangle"
+            )));
+        }
+        let (invalid, reciprocal) = audit_dual_site(mesh, site, seed)?;
+        report.cells += 1;
+        report.invalid_cells += invalid;
+        report.reciprocal_errors += reciprocal;
+    }
+    Ok(report)
 }
 
 fn dual_report_for_range_opt(

@@ -375,6 +375,7 @@ pub fn certify_final_cell_requirements_from_raster(
         source_for_target,
         None,
         max_adjacent_level_delta,
+        None,
     );
     if report.physical_residuals == 0 && report.balance_residuals == 0 {
         Ok(report)
@@ -396,7 +397,13 @@ pub fn region_required_levels_from_raster(
     cellless: &std::collections::BTreeSet<usize>,
     whole_cells: usize,
 ) -> Result<Vec<usize>, String> {
-    region_required_levels_with_sources(raster, mesh, cellless, whole_cells).map(|levels| levels.0)
+    region_required_levels_with_sources_selected(
+        raster,
+        mesh,
+        |site| cellless.contains(&site),
+        whole_cells,
+    )
+    .map(|levels| levels.0)
 }
 
 /// `certify_final_cell_requirements_from_raster` on the final mesh of a
@@ -413,11 +420,31 @@ pub fn certify_region_final_cell_requirements_from_raster(
     whole_cells: usize,
     max_adjacent_level_delta: usize,
 ) -> Result<FinalCellRequirementCertificate, FinalCellRequirementError> {
+    certify_region_final_cell_requirements_from_raster_selected(
+        raster,
+        mesh,
+        levels,
+        |site| cellless.contains(&site),
+        whole_cells,
+        max_adjacent_level_delta,
+        None,
+    )
+}
+
+pub(crate) fn certify_region_final_cell_requirements_from_raster_selected(
+    raster: &RasterLevelField,
+    mesh: &MeshState,
+    levels: &TargetLevelField,
+    site_is_cellless: impl Fn(usize) -> bool + Sync,
+    whole_cells: usize,
+    max_adjacent_level_delta: usize,
+    precomputed_fingerprint: Option<u64>,
+) -> Result<FinalCellRequirementCertificate, FinalCellRequirementError> {
     levels
         .validate_for(mesh)
         .map_err(FinalCellRequirementError::InvalidInput)?;
     let (required_levels, source_for_target) =
-        region_required_levels_with_sources(raster, mesh, cellless, whole_cells)
+        region_required_levels_with_sources_selected(raster, mesh, site_is_cellless, whole_cells)
             .map_err(FinalCellRequirementError::InvalidInput)?;
     let report = final_report_from_required_levels(
         mesh,
@@ -426,6 +453,7 @@ pub fn certify_region_final_cell_requirements_from_raster(
         source_for_target,
         None,
         max_adjacent_level_delta,
+        precomputed_fingerprint,
     );
     if report.physical_residuals == 0 && report.balance_residuals == 0 {
         Ok(report)
@@ -434,15 +462,14 @@ pub fn certify_region_final_cell_requirements_from_raster(
     }
 }
 
-fn region_required_levels_with_sources(
+fn region_required_levels_with_sources_selected(
     raster: &RasterLevelField,
     mesh: &MeshState,
-    cellless: &std::collections::BTreeSet<usize>,
+    site_is_cellless: impl Fn(usize) -> bool + Sync,
     whole_cells: usize,
 ) -> Result<(Vec<usize>, Vec<Option<usize>>), String> {
-    let (rings, ids) =
-        crate::remap::voronoi_rings_selected(mesh, |site| !cellless.contains(&site))?;
-    let cells = mesh.active_vertex_slots().count();
+    let (rings, ids) = crate::remap::voronoi_rings_selected(mesh, |site| !site_is_cellless(site))?;
+    let cells = mesh.vertex_count();
     let (sources, source_ids) = raster.spherical_cells_near(&rings)?;
     let remap = ConservativeRemap::spherical_overlap_partial(
         &sources,
@@ -492,6 +519,7 @@ pub fn certify_final_cell_requirements_from_raster_global_bound(
         vec![Some(source); target_cells],
         None,
         max_adjacent_level_delta,
+        None,
     );
     if report.physical_residuals == 0 && report.balance_residuals == 0 {
         Ok(report)
@@ -535,6 +563,7 @@ fn final_cell_requirement_report(
         source_for_target,
         Some(source_sites),
         max_adjacent_level_delta,
+        None,
     ))
 }
 
@@ -597,69 +626,133 @@ fn final_report_from_required_levels(
     source_for_target: Vec<Option<usize>>,
     source_sites: Option<&[usize]>,
     max_adjacent_level_delta: usize,
+    precomputed_fingerprint: Option<u64>,
 ) -> FinalCellRequirementReport {
+    const CHUNK: usize = 65_536;
     let target_sites = target_levels.active_sites();
-    let mut witnesses = Vec::new();
-    for (target, (&required, &delivered)) in required_levels
-        .iter()
-        .zip(target_levels.levels())
+    let delivered_levels = target_levels.levels();
+    let physical_chunks: Vec<Vec<RequirementWitness>> = required_levels
+        .par_chunks(CHUNK)
+        .zip(delivered_levels.par_chunks(CHUNK))
         .enumerate()
-    {
-        if delivered < required {
-            let source = source_for_target[target];
-            witnesses.push(RequirementWitness {
-                kind: "physical",
-                target_cell: target,
-                target_site: target_sites[target],
-                source_cell: source,
-                source_site: source.and_then(|source| source_sites?.get(source).copied()),
-                neighbour_cell: None,
-                neighbour_site: None,
-                required_level: required,
-                delivered_level: delivered,
-            });
-        }
-    }
+        .map(|(chunk_idx, (req_chunk, del_chunk))| {
+            let base = chunk_idx * CHUNK;
+            let mut local = Vec::new();
+            for (offset, (&required, &delivered)) in
+                req_chunk.iter().zip(del_chunk.iter()).enumerate()
+            {
+                if delivered < required {
+                    let target = base + offset;
+                    let source = source_for_target[target];
+                    local.push(RequirementWitness {
+                        kind: "physical",
+                        target_cell: target,
+                        target_site: target_sites[target],
+                        source_cell: source,
+                        source_site: source.and_then(|src| source_sites?.get(src).copied()),
+                        neighbour_cell: None,
+                        neighbour_site: None,
+                        required_level: required,
+                        delivered_level: delivered,
+                    });
+                }
+            }
+            local
+        })
+        .collect();
+    let mut witnesses: Vec<RequirementWitness> = physical_chunks.into_iter().flatten().collect();
     let physical_residuals = witnesses.len();
 
-    let mut site_to_target = vec![usize::MAX; target_mesh.vertices().len()];
-    for (cell, &site) in target_sites.iter().enumerate() {
-        site_to_target[site] = cell;
-    }
-    let mut balance_residuals = 0;
-    for (left_site, right_site) in target_site_edges(target_mesh) {
-        let Some(&left) = site_to_target
-            .get(left_site)
-            .filter(|&&cell| cell != usize::MAX)
-        else {
-            continue;
-        };
-        let Some(&right) = site_to_target
-            .get(right_site)
-            .filter(|&&cell| cell != usize::MAX)
-        else {
-            continue;
-        };
-        let dl = target_levels.levels()[left];
-        let dr = target_levels.levels()[right];
-        if dl.abs_diff(dr) > max_adjacent_level_delta {
-            balance_residuals += 1;
-            witnesses.push(RequirementWitness {
-                kind: "balance",
-                target_cell: left,
-                target_site: left_site,
-                source_cell: None,
-                source_site: None,
-                neighbour_cell: Some(right),
-                neighbour_site: Some(right_site),
-                required_level: dl.min(dr) + max_adjacent_level_delta,
-                delivered_level: dl.max(dr),
+    let n_verts = target_mesh.vertices().len();
+    let dense_sites = target_mesh.vertex_count() + earthmesh_mesh::MESH_STATE_FIRST_ID == n_verts
+        && target_sites.len() == target_mesh.vertex_count()
+        && target_sites
+            .par_chunks(CHUNK)
+            .enumerate()
+            .all(|(chunk_idx, chunk)| {
+                let base = chunk_idx * CHUNK + earthmesh_mesh::MESH_STATE_FIRST_ID;
+                chunk
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, &site)| site == base + offset)
             });
+
+    let site_to_target = if dense_sites {
+        Vec::new()
+    } else {
+        let mut map = vec![usize::MAX; n_verts];
+        for (cell, &site) in target_sites.iter().enumerate() {
+            map[site] = cell;
         }
+        map
+    };
+
+    let cell_of_site = |site: usize| -> Option<usize> {
+        if dense_sites {
+            (site >= earthmesh_mesh::MESH_STATE_FIRST_ID && site < n_verts)
+                .then(|| site - earthmesh_mesh::MESH_STATE_FIRST_ID)
+        } else {
+            site_to_target
+                .get(site)
+                .copied()
+                .filter(|&cell| cell != usize::MAX)
+        }
+    };
+
+    let balance_chunks: Vec<Vec<RequirementWitness>> = target_mesh
+        .triangles()
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let base = chunk_idx * CHUNK;
+            let mut local = Vec::new();
+            for (offset, &[a, b, c]) in chunk.iter().enumerate() {
+                let face = base + offset;
+                if face < earthmesh_mesh::MESH_STATE_FIRST_ID || !target_mesh.is_triangle_live(face)
+                {
+                    continue;
+                }
+                let neighbours = target_mesh.neighbours()[face];
+                for (corner, u, v) in [(2, a, b), (0, b, c), (1, c, a)] {
+                    let neighbour = neighbours[corner];
+                    if neighbour != 0 && face >= neighbour {
+                        continue;
+                    }
+                    let (left_site, right_site) = if u < v { (u, v) } else { (v, u) };
+                    let (Some(left), Some(right)) =
+                        (cell_of_site(left_site), cell_of_site(right_site))
+                    else {
+                        continue;
+                    };
+                    let dl = delivered_levels[left];
+                    let dr = delivered_levels[right];
+                    if dl.abs_diff(dr) > max_adjacent_level_delta {
+                        local.push(RequirementWitness {
+                            kind: "balance",
+                            target_cell: left,
+                            target_site: left_site,
+                            source_cell: None,
+                            source_site: None,
+                            neighbour_cell: Some(right),
+                            neighbour_site: Some(right_site),
+                            required_level: dl.min(dr) + max_adjacent_level_delta,
+                            delivered_level: dl.max(dr),
+                        });
+                    }
+                }
+            }
+            local
+        })
+        .collect();
+    let mut balance_residuals = 0usize;
+    for chunk in balance_chunks {
+        balance_residuals += chunk.len();
+        witnesses.extend(chunk);
     }
 
     FinalCellRequirementReport {
-        target_fingerprint: mesh_fingerprint(target_mesh),
+        target_fingerprint: precomputed_fingerprint
+            .unwrap_or_else(|| mesh_fingerprint(target_mesh)),
         target_cells: target_sites.len(),
         physical_residuals,
         balance_residuals,
@@ -902,9 +995,34 @@ mod tests {
             let region = MotherGrid::generate_faces(n, built).unwrap();
             let outer = region.region.as_ref().unwrap().outer_boundary().clone();
             let whole_cells = 10 * n * n + 2;
-            let near =
-                region_required_levels_with_sources(&raster, &region.mesh, &outer, whole_cells)
-                    .unwrap();
+            let near = region_required_levels_with_sources_selected(
+                &raster,
+                &region.mesh,
+                |site| outer.contains(&site),
+                whole_cells,
+            )
+            .unwrap();
+            let levels =
+                TargetLevelField::from_active_voronoi_cells(&region.mesh, near.0.clone()).unwrap();
+            let cert_btree = certify_region_final_cell_requirements_from_raster(
+                &raster,
+                &region.mesh,
+                &levels,
+                &outer,
+                whole_cells,
+                n,
+            );
+            let precomputed_fp = mesh_fingerprint(&region.mesh);
+            let cert_selected = certify_region_final_cell_requirements_from_raster_selected(
+                &raster,
+                &region.mesh,
+                &levels,
+                |site| outer.contains(&site),
+                whole_cells,
+                n,
+                Some(precomputed_fp),
+            );
+            assert_eq!(cert_selected, cert_btree, "region at ({lon}, {lat})");
             let (rings, ids) =
                 crate::remap::voronoi_rings_selected(&region.mesh, |site| !outer.contains(&site))
                     .unwrap();

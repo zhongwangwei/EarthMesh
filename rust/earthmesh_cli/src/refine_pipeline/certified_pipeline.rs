@@ -1983,14 +1983,36 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
         })?;
 
     let active_faces: Vec<usize> = primal.active_triangle_slots().collect();
-    let mut face_remap = vec![0usize; primal.triangles().len()];
-    let mut seed_by_site = vec![None; primal.vertices().len()];
-    for (compact, &face) in active_faces.iter().enumerate() {
-        face_remap[face] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
-        for site in primal.triangles()[face] {
-            seed_by_site[site].get_or_insert(face);
+    let total_faces = primal.triangles().len();
+    let is_dense_faces = total_faces == active_faces.len() + earthmesh_mesh::MESH_STATE_FIRST_ID;
+    let face_remap: Vec<usize> = if is_dense_faces {
+        (0..total_faces)
+            .into_par_iter()
+            .map(|face| {
+                if face >= earthmesh_mesh::MESH_STATE_FIRST_ID {
+                    face
+                } else {
+                    0
+                }
+            })
+            .collect()
+    } else {
+        let mut map = vec![0usize; total_faces];
+        for (compact, &face) in active_faces.iter().enumerate() {
+            map[face] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
         }
-    }
+        map
+    };
+    let seed_by_site: Vec<std::sync::atomic::AtomicUsize> = (0..primal.vertices().len())
+        .map(|_| std::sync::atomic::AtomicUsize::new(usize::MAX))
+        .collect();
+    active_faces.par_chunks(65_536).for_each(|chunk| {
+        for &face in chunk {
+            for site in primal.triangles()[face] {
+                seed_by_site[site].fetch_min(face, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
 
     let lon_lat = |point: earthmesh_mesh::CartesianPoint| {
         let degrees = earthmesh_mesh::xyz_to_lonlat_degrees(point);
@@ -2082,12 +2104,13 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
                 .zip(w_points[1..].par_iter_mut())
                 .zip(n_w_to_m[1..].par_iter_mut())
                 .map(|((&site, point_out), degree_out)| -> io::Result<Vec<i32>> {
-                    let seed = seed_by_site[site].ok_or_else(|| {
-                        io::Error::new(
+                    let seed = seed_by_site[site].load(std::sync::atomic::Ordering::Relaxed);
+                    if seed == usize::MAX {
+                        return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("CMRC certified primal site {site} has no incident face"),
-                        )
-                    })?;
+                        ));
+                    }
                     let cell = primal
                         .voronoi_cell_from(site, seed)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -2153,14 +2176,36 @@ pub(super) fn build_certified_cmrc_gridfile(
         site_remap[site] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
     }
     let active_faces: Vec<usize> = primal.active_triangle_slots().collect();
-    let mut face_remap = vec![0usize; primal.triangles().len()];
-    let mut seed_by_site = vec![None; primal.vertices().len()];
-    for (compact, &face) in active_faces.iter().enumerate() {
-        face_remap[face] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
-        for site in primal.triangles()[face] {
-            seed_by_site[site].get_or_insert(face);
+    let total_faces = primal.triangles().len();
+    let is_dense_faces = total_faces == active_faces.len() + earthmesh_mesh::MESH_STATE_FIRST_ID;
+    let face_remap: Vec<usize> = if is_dense_faces {
+        (0..total_faces)
+            .into_par_iter()
+            .map(|face| {
+                if face >= earthmesh_mesh::MESH_STATE_FIRST_ID {
+                    face
+                } else {
+                    0
+                }
+            })
+            .collect()
+    } else {
+        let mut map = vec![0usize; total_faces];
+        for (compact, &face) in active_faces.iter().enumerate() {
+            map[face] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
         }
-    }
+        map
+    };
+    let seed_by_site: Vec<std::sync::atomic::AtomicUsize> = (0..primal.vertices().len())
+        .map(|_| std::sync::atomic::AtomicUsize::new(usize::MAX))
+        .collect();
+    active_faces.par_chunks(65_536).for_each(|chunk| {
+        for &face in chunk {
+            for site in primal.triangles()[face] {
+                seed_by_site[site].fetch_min(face, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
     if let Some(&first_missing) = active_sites.iter().find(|&&site| {
         let published_site = site_remap[site];
         published_site > state.grid.nwa || published_site >= state.tabs.w.len()
@@ -2225,12 +2270,13 @@ pub(super) fn build_certified_cmrc_gridfile(
                     format!("CMRC published Voronoi cell {site} has no incident face"),
                 ));
             }
-            let seed = seed_by_site[site].ok_or_else(|| {
-                io::Error::new(
+            let seed = seed_by_site[site].load(std::sync::atomic::Ordering::Relaxed);
+            if seed == usize::MAX {
+                return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("CMRC certified primal site {site} has no incident face"),
-                )
-            })?;
+                ));
+            }
             let cell = primal
                 .voronoi_cell_from(site, seed)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;

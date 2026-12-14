@@ -1114,14 +1114,20 @@ fn finish_refined(
         if across.is_empty() {
             (0.0, 0.0)
         } else {
-            across.sort_by(|left, right| {
+            let cmp = |left: &f64, right: &f64| {
                 left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let at = |fraction: f64| {
-                let index = ((across.len() - 1) as f64 * fraction).round() as usize;
-                across[index]
             };
-            (at(0.02), at(0.98))
+            let last = across.len() - 1;
+            let lo_idx = (last as f64 * 0.02).round() as usize;
+            let hi_idx = (last as f64 * 0.98).round() as usize;
+            let (_, &mut hi_val, _) = across.select_nth_unstable_by(hi_idx, cmp);
+            let lo_val = if lo_idx == hi_idx {
+                hi_val
+            } else {
+                let (_, &mut lo_val, _) = across[..hi_idx].select_nth_unstable_by(lo_idx, cmp);
+                lo_val
+            };
+            (lo_val, hi_val)
         }
     };
 
@@ -1146,33 +1152,50 @@ fn finish_refined(
             regions.as_slice()
         };
         let measure_index = earthmesh_mesh::RefinementRegionIndex::new(measure_regions);
-        let mut inside: Vec<f64> = Vec::new();
-        let mut outside: Vec<f64> = Vec::new();
-        for &(centre, across_km) in &cell_radii {
-            let in_region = if native_cartesian_xy {
-                let point = earthmesh_mesh::CartesianPoint::new(
-                    centre.lon_degrees,
-                    centre.lat_degrees,
-                    0.0,
-                );
-                measure_regions
-                    .iter()
-                    .any(|region| region.contains_cartesian_xy(point))
-            } else {
-                measure_index.contains_lonlat_canonical(centre, 0)
-            };
-            if in_region {
-                inside.push(across_km);
-            } else {
-                outside.push(across_km);
-            }
+        let chunks: Vec<(Vec<f64>, Vec<f64>)> = cell_radii
+            .par_chunks(65_536)
+            .map(|chunk| {
+                let mut local_in = Vec::new();
+                let mut local_out = Vec::new();
+                for &(centre, across_km) in chunk {
+                    let in_region = if native_cartesian_xy {
+                        let point = earthmesh_mesh::CartesianPoint::new(
+                            centre.lon_degrees,
+                            centre.lat_degrees,
+                            0.0,
+                        );
+                        measure_regions
+                            .iter()
+                            .any(|region| region.contains_cartesian_xy(point))
+                    } else {
+                        measure_index.contains_lonlat_canonical(centre, 0)
+                    };
+                    if in_region {
+                        local_in.push(across_km);
+                    } else {
+                        local_out.push(across_km);
+                    }
+                }
+                (local_in, local_out)
+            })
+            .collect();
+        let total_in: usize = chunks.iter().map(|(l_in, _)| l_in.len()).sum();
+        let total_out: usize = chunks.iter().map(|(_, l_out)| l_out.len()).sum();
+        let mut inside = Vec::with_capacity(total_in);
+        let mut outside = Vec::with_capacity(total_out);
+        for (l_in, l_out) in chunks {
+            inside.extend(l_in);
+            outside.extend(l_out);
         }
         let median = |values: &mut Vec<f64>| -> Option<f64> {
             if values.is_empty() {
                 return None;
             }
-            values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            Some(values[values.len() / 2])
+            let mid = values.len() / 2;
+            let (_, &mut value, _) = values.select_nth_unstable_by(mid, |a, b| {
+                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            Some(value)
         };
         let (fine, coarse) = (median(&mut inside), median(&mut outside));
         if std::env::var("EM_DEBUG_LEVEL").is_ok() {
@@ -1664,65 +1687,98 @@ fn refinement_cell_radii(
     };
     let first = if center_placeholders { 2 } else { 0 };
     let radius_km = earthmesh_core::EARTH_RADIUS_METERS / 1000.0;
-    let mut samples = Vec::with_capacity(centers.len());
-    for (row, center) in centers.iter().enumerate().skip(first) {
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid {mode_grid} cell row {row} in refinement size diagnostic"),
-            )
-        };
-        let corners: &[i32] = if triangular {
-            mesh.m_to_w.get(row).ok_or_else(invalid)?
-        } else {
-            let count = usize::try_from(*mesh.n_w_to_m.get(row).ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
-            mesh.w_to_m
-                .get(row)
-                .and_then(|corners| corners.get(..count))
-                .ok_or_else(invalid)?
-        };
-        // Compact output may retain a single sentinel row; it has no polygon.
-        if corners.len() < 3 || corners.iter().all(|id| *id == corners[0]) {
-            continue;
-        }
-        let polygon = corners
-            .iter()
-            .map(|&id| {
-                let vertex = mesh_row_for_canonical_id(id, vertices.len(), vertex_placeholders)
-                    .and_then(|index| vertices.get(index))
-                    .ok_or_else(invalid)?;
-                Ok(earthmesh_mesh::LonLatDegrees::new(vertex.lon, vertex.lat))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let radius = if cartesian_xy {
-            let origin = polygon[0];
-            let area_m2 = polygon[1..]
-                .windows(2)
-                .map(|edge| {
-                    let ax = edge[0].lon_degrees - origin.lon_degrees;
-                    let ay = edge[0].lat_degrees - origin.lat_degrees;
-                    let bx = edge[1].lon_degrees - origin.lon_degrees;
-                    let by = edge[1].lat_degrees - origin.lat_degrees;
-                    ax * by - ay * bx
-                })
-                .sum::<f64>()
-                .abs()
-                * 0.5;
-            if !area_m2.is_finite() || area_m2 <= 0.0 {
-                return Err(invalid());
+    let total_rows = centers.len().saturating_sub(first);
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    const CHUNK: usize = 32_768;
+    let chunks: Vec<io::Result<Vec<(earthmesh_mesh::LonLatDegrees, f64)>>> = centers[first..]
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(chunk_idx, center_chunk)| {
+            let base_row = first + chunk_idx * CHUNK;
+            let mut local = Vec::with_capacity(center_chunk.len());
+            let mut stack_buf = [earthmesh_mesh::LonLatDegrees::new(0.0, 0.0); 16];
+            let mut heap_buf = Vec::new();
+            for (offset, center) in center_chunk.iter().enumerate() {
+                let row = base_row + offset;
+                let invalid = || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid {mode_grid} cell row {row} in refinement size diagnostic"),
+                    )
+                };
+                let corners: &[i32] = if triangular {
+                    mesh.m_to_w.get(row).ok_or_else(invalid)?
+                } else {
+                    let count = usize::try_from(*mesh.n_w_to_m.get(row).ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?;
+                    mesh.w_to_m
+                        .get(row)
+                        .and_then(|corners| corners.get(..count))
+                        .ok_or_else(invalid)?
+                };
+                // Compact output may retain a single sentinel row; it has no polygon.
+                if corners.len() < 3 || corners.iter().all(|id| *id == corners[0]) {
+                    continue;
+                }
+                let polygon: &[earthmesh_mesh::LonLatDegrees] = if corners.len() <= stack_buf.len()
+                {
+                    for (slot, &id) in corners.iter().enumerate() {
+                        let vertex =
+                            mesh_row_for_canonical_id(id, vertices.len(), vertex_placeholders)
+                                .and_then(|index| vertices.get(index))
+                                .ok_or_else(invalid)?;
+                        stack_buf[slot] =
+                            earthmesh_mesh::LonLatDegrees::new(vertex.lon, vertex.lat);
+                    }
+                    &stack_buf[..corners.len()]
+                } else {
+                    heap_buf.clear();
+                    for &id in corners {
+                        let vertex =
+                            mesh_row_for_canonical_id(id, vertices.len(), vertex_placeholders)
+                                .and_then(|index| vertices.get(index))
+                                .ok_or_else(invalid)?;
+                        heap_buf.push(earthmesh_mesh::LonLatDegrees::new(vertex.lon, vertex.lat));
+                    }
+                    &heap_buf
+                };
+                let radius = if cartesian_xy {
+                    let origin = polygon[0];
+                    let area_m2 = polygon[1..]
+                        .windows(2)
+                        .map(|edge| {
+                            let ax = edge[0].lon_degrees - origin.lon_degrees;
+                            let ay = edge[0].lat_degrees - origin.lat_degrees;
+                            let bx = edge[1].lon_degrees - origin.lon_degrees;
+                            let by = edge[1].lat_degrees - origin.lat_degrees;
+                            ax * by - ay * bx
+                        })
+                        .sum::<f64>()
+                        .abs()
+                        * 0.5;
+                    if !area_m2.is_finite() || area_m2 <= 0.0 {
+                        return Err(invalid());
+                    }
+                    (area_m2 / std::f64::consts::PI).sqrt() / 1000.0
+                } else {
+                    let area = earthmesh_mesh::robust_spherical_area_unit(polygon)
+                        .and_then(minor_cell_steradians)
+                        .ok_or_else(invalid)?;
+                    (area / std::f64::consts::PI).sqrt() * radius_km
+                };
+                local.push((
+                    earthmesh_mesh::LonLatDegrees::new(center.lon, center.lat),
+                    radius,
+                ));
             }
-            (area_m2 / std::f64::consts::PI).sqrt() / 1000.0
-        } else {
-            let area = earthmesh_mesh::robust_spherical_area_unit(&polygon)
-                .and_then(minor_cell_steradians)
-                .ok_or_else(invalid)?;
-            (area / std::f64::consts::PI).sqrt() * radius_km
-        };
-        samples.push((
-            earthmesh_mesh::LonLatDegrees::new(center.lon, center.lat),
-            radius,
-        ));
+            Ok(local)
+        })
+        .collect();
+    let mut samples = Vec::with_capacity(total_rows);
+    for chunk in chunks {
+        samples.extend(chunk?);
     }
     Ok(samples)
 }

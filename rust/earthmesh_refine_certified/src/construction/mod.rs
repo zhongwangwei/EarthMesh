@@ -2225,7 +2225,8 @@ fn build_global_on_demand_mixed_construction<R>(
     timing_enabled: bool,
 ) -> io::Result<CertifiedConstruction<R>> {
     use crate::{coarsen, mother_grid, MotherGrid};
-    use std::collections::{HashMap, HashSet};
+    use rayon::prelude::*;
+    use std::collections::HashMap;
 
     let mut phase_started = Instant::now();
     let invalid_data = |error: String| io::Error::new(io::ErrorKind::InvalidData, error);
@@ -2427,15 +2428,90 @@ fn build_global_on_demand_mixed_construction<R>(
     .map_err(invalid_data)?;
     log_cmrc_phase(timing_enabled, "assemble_region_sphere", &mut phase_started);
 
-    let mut pentagons = [usize::MAX; 12];
-    for site in assembled.mesh.active_vertex_slots() {
-        let origin = assembled.origins[site]
-            .ok_or_else(|| invalid_data(format!("assembled site {site} has no origin")))?;
-        if let crate::VertexAddress::IcosahedronVertex(vertex) =
-            mother_grid::region::origin_address(initial_subdivision, origin)
-        {
-            pentagons[vertex as usize] = site;
+    let mut built_origin_to_idx = HashMap::with_capacity(built_cell_origins.len());
+    for (built_idx, &origin) in built_cell_origins.iter().enumerate() {
+        built_origin_to_idx.insert(origin, built_idx);
+    }
+    let is_covered_target: Vec<bool> = match region_remap.covered_targets() {
+        Some(covered) => {
+            let mut mask = vec![false; built_cell_origins.len()];
+            for &target in covered {
+                mask[target] = true;
+            }
+            mask
         }
+        None => vec![true; built_cell_origins.len()],
+    };
+
+    let total_assembled_verts = assembled.mesh.vertices().len();
+    let active_assembled_verts = assembled.mesh.vertex_count();
+    let is_dense_assembled =
+        total_assembled_verts == active_assembled_verts + earthmesh_mesh::MESH_STATE_FIRST_ID;
+    let origins_slice = &assembled.origins;
+    const SITE_SCAN_CHUNK: usize = 65_536;
+
+    struct SiteScanChunk {
+        pentagon_hits: Vec<(usize, usize)>,
+        matched_built_sites: Vec<(usize, usize, usize)>,
+    }
+
+    let (pentagon_hits, matched_built_sites) =
+        if is_dense_assembled && active_assembled_verts > SITE_SCAN_CHUNK {
+            let chunks = (earthmesh_mesh::MESH_STATE_FIRST_ID..total_assembled_verts)
+                .into_par_iter()
+                .chunks(SITE_SCAN_CHUNK)
+                .map(|chunk| -> io::Result<SiteScanChunk> {
+                    let mut local_pentagons = Vec::new();
+                    let mut local_matched = Vec::new();
+                    for site in chunk {
+                        let cell = site - earthmesh_mesh::MESH_STATE_FIRST_ID;
+                        let origin = origins_slice[site].ok_or_else(|| {
+                            invalid_data(format!("assembled site {site} has no origin"))
+                        })?;
+                        if let crate::VertexAddress::IcosahedronVertex(vertex) =
+                            mother_grid::region::origin_address(initial_subdivision, origin)
+                        {
+                            local_pentagons.push((vertex as usize, site));
+                        }
+                        if let Some(&built_idx) = built_origin_to_idx.get(&origin) {
+                            local_matched.push((built_idx, cell, site));
+                        }
+                    }
+                    Ok(SiteScanChunk {
+                        pentagon_hits: local_pentagons,
+                        matched_built_sites: local_matched,
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut p_hits = Vec::new();
+            let mut matched = Vec::with_capacity(built_cell_origins.len());
+            for chunk in chunks {
+                p_hits.extend(chunk.pentagon_hits);
+                matched.extend(chunk.matched_built_sites);
+            }
+            (p_hits, matched)
+        } else {
+            let mut p_hits = Vec::new();
+            let mut matched = Vec::with_capacity(built_cell_origins.len());
+            for (cell, site) in assembled.mesh.active_vertex_slots().enumerate() {
+                let origin = origins_slice[site]
+                    .ok_or_else(|| invalid_data(format!("assembled site {site} has no origin")))?;
+                if let crate::VertexAddress::IcosahedronVertex(vertex) =
+                    mother_grid::region::origin_address(initial_subdivision, origin)
+                {
+                    p_hits.push((vertex as usize, site));
+                }
+                if let Some(&built_idx) = built_origin_to_idx.get(&origin) {
+                    matched.push((built_idx, cell, site));
+                }
+            }
+            (p_hits, matched)
+        };
+    drop(built_origin_to_idx);
+
+    let mut pentagons = [usize::MAX; 12];
+    for (vertex, site) in pentagon_hits {
+        pentagons[vertex] = site;
     }
     if pentagons.contains(&usize::MAX) {
         return Err(invalid_data(
@@ -2443,41 +2519,26 @@ fn build_global_on_demand_mixed_construction<R>(
         ));
     }
 
-    let certified_origins: HashSet<mother_grid::VertexOrigin> = match region_remap.covered_targets()
-    {
-        Some(covered) => covered
-            .iter()
-            .map(|&target| built_cell_origins[target])
-            .collect(),
-        None => built_cell_origins.iter().copied().collect(),
-    };
-    let mut assembled_cell_of_origin = HashMap::with_capacity(assembled.mesh.vertex_count());
-    let mut settled_assembled_sites = BTreeSet::new();
-    for (cell, site) in assembled.mesh.active_vertex_slots().enumerate() {
-        let origin = assembled.origins[site]
-            .ok_or_else(|| invalid_data(format!("assembled site {site} has no origin")))?;
-        assembled_cell_of_origin.insert(origin, cell);
-        if !certified_origins.contains(&origin) {
-            settled_assembled_sites.insert(site);
+    let mut target_ids = vec![usize::MAX; built_cell_origins.len()];
+    let mut certified_site_mask = vec![false; total_assembled_verts];
+    for (built_idx, cell, site) in matched_built_sites {
+        target_ids[built_idx] = cell;
+        if is_covered_target[built_idx] {
+            certified_site_mask[site] = true;
         }
     }
-    let target_ids = built_cell_origins
-        .iter()
-        .map(|origin| {
-            assembled_cell_of_origin
-                .get(origin)
-                .copied()
-                .ok_or_else(|| {
-                    invalid_data("assembled sphere is missing a built region site".into())
-                })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    if target_ids.contains(&usize::MAX) {
+        return Err(invalid_data(
+            "assembled sphere is missing a built region site".into(),
+        ));
+    }
 
+    let assembled_fingerprint = crate::mesh_fingerprint(&assembled.mesh);
     let remap = region_remap.renumbered(
         |source| source_ids[source],
         |target| target_ids[target],
         whole_vertices,
-        crate::mesh_fingerprint(&assembled.mesh),
+        assembled_fingerprint,
     );
     let remap_certificate =
         remap.certify_spherical_overlap(whole_vertices, assembled.mesh.vertex_count());
@@ -2488,15 +2549,17 @@ fn build_global_on_demand_mixed_construction<R>(
         assembled.delivered_levels.clone(),
     )
     .map_err(|error| invalid_data(format!("CMRC assembled level field failed: {error}")))?;
-    let final_cell_requirements = crate::certify_region_final_cell_requirements_from_raster(
-        raster_requirements,
-        &assembled.mesh,
-        &final_levels,
-        &settled_assembled_sites,
-        whole_vertices,
-        1,
-    )
-    .map_err(|error| invalid_data(format!("CMRC final-cell certification failed: {error}")))?;
+    let final_cell_requirements =
+        crate::requirement::certify_region_final_cell_requirements_from_raster_selected(
+            raster_requirements,
+            &assembled.mesh,
+            &final_levels,
+            |site| !certified_site_mask.get(site).copied().unwrap_or(false),
+            whole_vertices,
+            1,
+            Some(assembled_fingerprint),
+        )
+        .map_err(|error| invalid_data(format!("CMRC final-cell certification failed: {error}")))?;
     log_cmrc_phase(
         timing_enabled,
         "final_requirement_projection",

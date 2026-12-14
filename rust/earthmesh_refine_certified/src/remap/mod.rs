@@ -2,8 +2,9 @@ use crate::fingerprint::mesh_fingerprint;
 use crate::mother_grid::{MotherGrid, TriangleAddress};
 use earthmesh_boundary::SphericalCap;
 use earthmesh_geometry::{Point, PreparedSphericalPolygon};
-use earthmesh_mesh::{spherical_triangle_area_unit, MeshState};
+use earthmesh_mesh::{spherical_triangle_area_unit, MeshState, MESH_STATE_FIRST_ID};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 /// Test-only count of incremental merges that actually recomputed rows; the
@@ -875,45 +876,111 @@ pub(crate) fn voronoi_rings_selected(
     mesh: &MeshState,
     select: impl Fn(usize) -> bool + Sync,
 ) -> Result<(Rings, Vec<usize>), String> {
-    let mut seeds = vec![usize::MAX; mesh.vertices().len()];
-    for triangle in mesh.active_triangle_slots() {
-        for site in mesh.triangles()[triangle] {
-            if seeds[site] == usize::MAX {
-                seeds[site] = triangle;
-            }
+    const CHUNK: usize = 65_536;
+    let total_vertices = mesh.vertices().len();
+    let active_vertices = mesh.vertex_count();
+    let is_dense = total_vertices == active_vertices + MESH_STATE_FIRST_ID;
+    let (ids, sites): (Vec<usize>, Vec<usize>) = if is_dense && active_vertices > CHUNK {
+        let chunks: Vec<(Vec<usize>, Vec<usize>)> = (MESH_STATE_FIRST_ID..total_vertices)
+            .into_par_iter()
+            .chunks(CHUNK)
+            .map(|chunk| {
+                let mut local_ids = Vec::new();
+                let mut local_sites = Vec::new();
+                for site in chunk {
+                    if select(site) {
+                        local_ids.push(site - MESH_STATE_FIRST_ID);
+                        local_sites.push(site);
+                    }
+                }
+                (local_ids, local_sites)
+            })
+            .collect();
+        let total_selected: usize = chunks.iter().map(|(c_ids, _)| c_ids.len()).sum();
+        let mut ids = Vec::with_capacity(total_selected);
+        let mut sites = Vec::with_capacity(total_selected);
+        for (c_ids, c_sites) in chunks {
+            ids.extend(c_ids);
+            sites.extend(c_sites);
         }
+        (ids, sites)
+    } else {
+        mesh.active_vertex_slots()
+            .enumerate()
+            .filter(|&(_, site)| select(site))
+            .unzip()
+    };
+
+    let mut is_selected = vec![false; total_vertices];
+    for &site in &sites {
+        is_selected[site] = true;
     }
-    let mut corners = vec![(0.0, 0.0); mesh.triangles().len()];
-    corners.par_iter_mut().enumerate().try_for_each(
-        |(triangle, corner)| -> Result<(), String> {
-            if !mesh.is_triangle_live(triangle) {
-                return Ok(());
-            }
-            *corner = voronoi_corner(mesh, triangle)?;
-            Ok(())
-        },
-    )?;
-    let (ids, sites): (Vec<_>, Vec<_>) = mesh
-        .active_vertex_slots()
+
+    let seeds: Vec<AtomicUsize> = (0..total_vertices)
+        .map(|_| AtomicUsize::new(usize::MAX))
+        .collect();
+    mesh.triangles()
+        .par_chunks(CHUNK)
         .enumerate()
-        .filter(|&(_, site)| select(site))
-        .unzip();
-    let rings = sites
-        .into_par_iter()
-        .map(|site| {
-            let seed = seeds[site];
-            if seed == usize::MAX {
-                return Err(format!("Voronoi cell {site} is in no triangle"));
+        .for_each(|(chunk_idx, chunk)| {
+            let base = chunk_idx * CHUNK;
+            for (offset, &corners) in chunk.iter().enumerate() {
+                let triangle = base + offset;
+                if triangle < MESH_STATE_FIRST_ID || !mesh.is_triangle_live(triangle) {
+                    continue;
+                }
+                for site in corners {
+                    if is_selected[site] {
+                        seeds[site].fetch_min(triangle, Ordering::Relaxed);
+                    }
+                }
             }
-            let ring = mesh
-                .triangle_fan_from(site, seed)
-                .map_err(|error| format!("Voronoi cell {site} cannot be remapped: {error}"))?
-                .into_iter()
-                .map(|triangle| corners[triangle])
-                .collect::<Vec<_>>();
-            Ok(ring)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+        });
+
+    let sparse_selection = sites.len().saturating_mul(4) < active_vertices;
+    let rings = if sparse_selection {
+        sites
+            .into_par_iter()
+            .map(|site| {
+                let seed = seeds[site].load(Ordering::Relaxed);
+                if seed == usize::MAX {
+                    return Err(format!("Voronoi cell {site} is in no triangle"));
+                }
+                mesh.triangle_fan_from(site, seed)
+                    .map_err(|error| format!("Voronoi cell {site} cannot be remapped: {error}"))?
+                    .into_iter()
+                    .map(|triangle| voronoi_corner(mesh, triangle))
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        let mut corners = vec![(0.0, 0.0); mesh.triangles().len()];
+        corners.par_iter_mut().enumerate().try_for_each(
+            |(triangle, corner)| -> Result<(), String> {
+                if !mesh.is_triangle_live(triangle) {
+                    return Ok(());
+                }
+                *corner = voronoi_corner(mesh, triangle)?;
+                Ok(())
+            },
+        )?;
+        sites
+            .into_par_iter()
+            .map(|site| {
+                let seed = seeds[site].load(Ordering::Relaxed);
+                if seed == usize::MAX {
+                    return Err(format!("Voronoi cell {site} is in no triangle"));
+                }
+                let ring = mesh
+                    .triangle_fan_from(site, seed)
+                    .map_err(|error| format!("Voronoi cell {site} cannot be remapped: {error}"))?
+                    .into_iter()
+                    .map(|triangle| corners[triangle])
+                    .collect::<Vec<_>>();
+                Ok(ring)
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
     Ok((rings, ids))
 }
 

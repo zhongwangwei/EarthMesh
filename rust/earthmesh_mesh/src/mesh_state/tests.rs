@@ -590,3 +590,8 @@ fn from_parts_accepts_empty_and_placeholder_only_slices_without_panicking() {
     assert_eq!(one.vertex_count(), 0);
     assert_eq!(one.triangle_count(), 0);
 }
+
+#[test]
+fn edge_claim_32_fits_in_sixteen_bytes() {
+    assert_eq!(std::mem::size_of::<super::EdgeClaim32>(), 16);
+}

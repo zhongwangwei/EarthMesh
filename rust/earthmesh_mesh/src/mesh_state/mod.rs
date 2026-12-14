@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use rayon::slice::ParallelSliceMut;
+use rayon::prelude::*;
 
 use crate::{CartesianPoint, TriangularMesh};
 
@@ -160,6 +160,22 @@ struct EdgeClaim {
     corner: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct EdgeClaim32 {
+    edge: (u32, u32),
+    triangle: u32,
+    corner: u8,
+}
+
+#[inline]
+fn edge_key_u32(left: u32, right: u32) -> (u32, u32) {
+    if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
 fn push_triangle_edge_claims(claims: &mut Vec<EdgeClaim>, triangle: usize, corners: [usize; 3]) {
     for corner in 0..3 {
         claims.push(EdgeClaim {
@@ -189,23 +205,63 @@ impl MeshState {
         vertices: Vec<CartesianPoint>,
         triangles: Vec<[usize; 3]>,
     ) -> Result<Self, Vec<MeshStateError>> {
-        let mut errors = Vec::new();
-        for (triangle, corners) in triangles.iter().enumerate().skip(MESH_STATE_FIRST_ID) {
-            for &corner in corners {
-                if !valid_vertex_slot(corner, vertices.len()) {
-                    errors.push(MeshStateError::UnknownVertex {
+        const VALIDATE_CHUNK: usize = 65_536;
+        let vertices_len = vertices.len();
+        let active_tris = triangles.len().saturating_sub(MESH_STATE_FIRST_ID);
+        let mut errors = if active_tris > VALIDATE_CHUNK {
+            triangles[MESH_STATE_FIRST_ID..]
+                .par_chunks(VALIDATE_CHUNK)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    let base = MESH_STATE_FIRST_ID + chunk_idx * VALIDATE_CHUNK;
+                    let mut local = Vec::new();
+                    for (offset, corners) in chunk.iter().enumerate() {
+                        let triangle = base + offset;
+                        for &corner in corners {
+                            if !valid_vertex_slot(corner, vertices_len) {
+                                local.push(MeshStateError::UnknownVertex {
+                                    triangle,
+                                    vertex: corner,
+                                });
+                            }
+                        }
+                        if corners[0] == corners[1]
+                            || corners[1] == corners[2]
+                            || corners[0] == corners[2]
+                        {
+                            local.push(MeshStateError::DegenerateTriangle {
+                                triangle,
+                                corners: *corners,
+                            });
+                        }
+                    }
+                    local
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        } else {
+            let mut local = Vec::new();
+            for (triangle, corners) in triangles.iter().enumerate().skip(MESH_STATE_FIRST_ID) {
+                for &corner in corners {
+                    if !valid_vertex_slot(corner, vertices_len) {
+                        local.push(MeshStateError::UnknownVertex {
+                            triangle,
+                            vertex: corner,
+                        });
+                    }
+                }
+                if corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2]
+                {
+                    local.push(MeshStateError::DegenerateTriangle {
                         triangle,
-                        vertex: corner,
+                        corners: *corners,
                     });
                 }
             }
-            if corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2] {
-                errors.push(MeshStateError::DegenerateTriangle {
-                    triangle,
-                    corners: *corners,
-                });
-            }
-        }
+            local
+        };
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -213,33 +269,131 @@ impl MeshState {
         // One pass to collect who claims each edge, one sorted pass to write
         // opposites. This keeps the BTreeMap ordering contract without paying
         // tree allocation/lookup costs for every edge.
-        let mut claims =
-            Vec::with_capacity(triangles.len().saturating_sub(MESH_STATE_FIRST_ID) * 3);
-        for (triangle, corners) in triangles.iter().enumerate().skip(MESH_STATE_FIRST_ID) {
-            push_triangle_edge_claims(&mut claims, triangle, *corners);
-        }
-        if rayon::current_num_threads() > 1 {
-            claims.par_sort_unstable();
-        } else {
-            claims.sort_unstable();
-        }
-        for group in claims.chunk_by(|left, right| left.edge == right.edge) {
-            if group.len() > 2 {
-                errors.push(MeshStateError::NonManifoldEdge {
-                    vertices: group[0].edge,
-                    triangles: group.len(),
-                });
-            }
-        }
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-
         let mut neighbours = vec![[0usize; 3]; triangles.len()];
-        for group in claims.chunk_by(|left, right| left.edge == right.edge) {
-            if group.len() == 2 {
-                neighbours[group[0].triangle][group[0].corner] = group[1].triangle;
-                neighbours[group[1].triangle][group[1].corner] = group[0].triangle;
+        let use_u32 = vertices.len() <= u32::MAX as usize && triangles.len() <= u32::MAX as usize;
+        if use_u32 {
+            let mut claims = vec![
+                EdgeClaim32 {
+                    edge: (0, 0),
+                    triangle: 0,
+                    corner: 0,
+                };
+                active_tris * 3
+            ];
+            let tri_tail = triangles.get(MESH_STATE_FIRST_ID..).unwrap_or(&[]);
+            if active_tris > VALIDATE_CHUNK {
+                claims
+                    .par_chunks_mut(3)
+                    .zip(tri_tail.par_iter().enumerate())
+                    .for_each(|(out, (offset, corners))| {
+                        let triangle = (MESH_STATE_FIRST_ID + offset) as u32;
+                        let a = corners[0] as u32;
+                        let b = corners[1] as u32;
+                        let c = corners[2] as u32;
+                        out[0] = EdgeClaim32 {
+                            edge: edge_key_u32(b, c),
+                            triangle,
+                            corner: 0,
+                        };
+                        out[1] = EdgeClaim32 {
+                            edge: edge_key_u32(c, a),
+                            triangle,
+                            corner: 1,
+                        };
+                        out[2] = EdgeClaim32 {
+                            edge: edge_key_u32(a, b),
+                            triangle,
+                            corner: 2,
+                        };
+                    });
+            } else {
+                for (offset, corners) in tri_tail.iter().enumerate() {
+                    let triangle = (MESH_STATE_FIRST_ID + offset) as u32;
+                    let a = corners[0] as u32;
+                    let b = corners[1] as u32;
+                    let c = corners[2] as u32;
+                    let base = offset * 3;
+                    claims[base] = EdgeClaim32 {
+                        edge: edge_key_u32(b, c),
+                        triangle,
+                        corner: 0,
+                    };
+                    claims[base + 1] = EdgeClaim32 {
+                        edge: edge_key_u32(c, a),
+                        triangle,
+                        corner: 1,
+                    };
+                    claims[base + 2] = EdgeClaim32 {
+                        edge: edge_key_u32(a, b),
+                        triangle,
+                        corner: 2,
+                    };
+                }
+            }
+            if rayon::current_num_threads() > 1 {
+                claims.par_sort_unstable();
+            } else {
+                claims.sort_unstable();
+            }
+            let has_non_manifold = if claims.len() >= 3 {
+                let num_chunks = claims.len().div_ceil(VALIDATE_CHUNK);
+                (0..num_chunks).into_par_iter().any(|c| {
+                    let start = c * VALIDATE_CHUNK;
+                    let end = (start + VALIDATE_CHUNK + 2).min(claims.len());
+                    claims[start..end]
+                        .windows(3)
+                        .any(|w| w[0].edge == w[2].edge)
+                })
+            } else {
+                false
+            };
+            if has_non_manifold {
+                for group in claims.chunk_by(|left, right| left.edge == right.edge) {
+                    if group.len() > 2 {
+                        errors.push(MeshStateError::NonManifoldEdge {
+                            vertices: (group[0].edge.0 as usize, group[0].edge.1 as usize),
+                            triangles: group.len(),
+                        });
+                    }
+                }
+                return Err(errors);
+            }
+            for group in claims.chunk_by(|left, right| left.edge == right.edge) {
+                if group.len() == 2 {
+                    let t0 = group[0].triangle as usize;
+                    let c0 = group[0].corner as usize;
+                    let t1 = group[1].triangle as usize;
+                    let c1 = group[1].corner as usize;
+                    neighbours[t0][c0] = t1;
+                    neighbours[t1][c1] = t0;
+                }
+            }
+        } else {
+            let mut claims = Vec::with_capacity(active_tris * 3);
+            for (triangle, corners) in triangles.iter().enumerate().skip(MESH_STATE_FIRST_ID) {
+                push_triangle_edge_claims(&mut claims, triangle, *corners);
+            }
+            if rayon::current_num_threads() > 1 {
+                claims.par_sort_unstable();
+            } else {
+                claims.sort_unstable();
+            }
+            for group in claims.chunk_by(|left, right| left.edge == right.edge) {
+                if group.len() > 2 {
+                    errors.push(MeshStateError::NonManifoldEdge {
+                        vertices: group[0].edge,
+                        triangles: group.len(),
+                    });
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            for group in claims.chunk_by(|left, right| left.edge == right.edge) {
+                if group.len() == 2 {
+                    neighbours[group[0].triangle][group[0].corner] = group[1].triangle;
+                    neighbours[group[1].triangle][group[1].corner] = group[0].triangle;
+                }
             }
         }
 
