@@ -11,8 +11,8 @@
 //! `earthmesh_quality` deliverable without churn (it already is one crate).
 
 use earthmesh_geometry::{
-    haversine_km, try_spherical_polygon_area, Point, SphericalArea, SphericalPolygonError,
-    SphericalWinding, EARTH_RADIUS_KM,
+    haversine_km, try_spherical_polygon_area, try_spherical_polygon_area_from_units, Point,
+    SphericalArea, SphericalPolygonError, SphericalWinding, EARTH_RADIUS_KM,
 };
 use rayon::prelude::*;
 
@@ -1505,10 +1505,50 @@ pub fn compute_with_options(
                     }
                 }
 
-                if !fill_cell_ring(input, cell, &mut ring_buf) {
-                    continue;
+                let mut xyz_stack = [[0.0; 3]; 16];
+                let mut all_xyz_valid = true;
+                if m <= 16 {
+                    for (slot, &vi) in xyz_stack[..m].iter_mut().zip(&cell.vertices) {
+                        let Some(&p) = input.vertices.get(vi) else {
+                            all_xyz_valid = false;
+                            break;
+                        };
+                        if !p.x.is_finite() || !p.y.is_finite() || !(-90.0..=90.0).contains(&p.y) {
+                            all_xyz_valid = false;
+                            break;
+                        }
+                        *slot = lonlat_to_unit(p);
+                    }
+                } else {
+                    xyz_scratch.clear();
+                    for &vi in &cell.vertices {
+                        let Some(&p) = input.vertices.get(vi) else {
+                            all_xyz_valid = false;
+                            break;
+                        };
+                        if !p.x.is_finite() || !p.y.is_finite() || !(-90.0..=90.0).contains(&p.y) {
+                            all_xyz_valid = false;
+                            break;
+                        }
+                        xyz_scratch.push(lonlat_to_unit(p));
+                    }
                 }
-                let spherical = match try_spherical_polygon_area(&ring_buf) {
+
+                let area_result = if all_xyz_valid {
+                    let xyz: &[[f64; 3]] = if m <= 16 {
+                        &xyz_stack[..m]
+                    } else {
+                        xyz_scratch.as_slice()
+                    };
+                    try_spherical_polygon_area_from_units(xyz)
+                } else {
+                    if !fill_cell_ring(input, cell, &mut ring_buf) {
+                        continue;
+                    }
+                    try_spherical_polygon_area(&ring_buf)
+                };
+
+                let spherical = match area_result {
                     Ok(area) => area,
                     Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => {
                         summary.non_finite_cell_count += 1;
@@ -1564,8 +1604,13 @@ pub fn compute_with_options(
                     );
                 }
 
-                let mut xyz_stack = [[0.0; 3]; 16];
-                let xyz: &[[f64; 3]] = if ring_buf.len() <= 16 {
+                let xyz: &[[f64; 3]] = if all_xyz_valid {
+                    if m <= 16 {
+                        &xyz_stack[..m]
+                    } else {
+                        xyz_scratch.as_slice()
+                    }
+                } else if ring_buf.len() <= 16 {
                     for (slot, p) in xyz_stack[..ring_buf.len()].iter_mut().zip(ring_buf.iter()) {
                         *slot = lonlat_to_unit(*p);
                     }
@@ -3951,5 +3996,61 @@ mod tests {
             full.topology.isolated_refined_cell_count
         );
         assert_eq!(derived.topology_issues.len(), full.topology_issues.len());
+    }
+
+    #[test]
+    fn compute_with_options_preserves_error_and_winding_counts_with_precomputed_units() {
+        let vertices = vec![
+            Point::new(0.0, 0.0),      // 0
+            Point::new(1.0, 0.0),      // 1
+            Point::new(1.0, 1.0),      // 2
+            Point::new(0.0, 1.0),      // 3
+            Point::new(0.0, 95.0),     // 4 out-of-range lat
+            Point::new(f64::NAN, 0.0), // 5 non-finite
+        ];
+        let cells = vec![
+            // Valid CCW quad
+            QualityCell {
+                vertices: vec![0, 1, 2, 3],
+                refine_level: Some(0),
+                neighbors: vec![],
+            },
+            // Clockwise quad -> negative_area_cell_count
+            QualityCell {
+                vertices: vec![3, 2, 1, 0],
+                refine_level: Some(0),
+                neighbors: vec![],
+            },
+            // Self-intersecting bowtie -> self_intersection_count + invalid_polygon_count
+            QualityCell {
+                vertices: vec![0, 2, 1, 3],
+                refine_level: Some(0),
+                neighbors: vec![],
+            },
+            // Out-of-range latitude -> non_finite_cell_count
+            QualityCell {
+                vertices: vec![0, 1, 4],
+                refine_level: Some(0),
+                neighbors: vec![],
+            },
+            // NaN coordinate -> non_finite_cell_count
+            QualityCell {
+                vertices: vec![0, 1, 5],
+                refine_level: Some(0),
+                neighbors: vec![],
+            },
+        ];
+        let report = compute_with_options(
+            &QualityMeshInput { vertices, cells },
+            &QualityThresholds::default(),
+            QualityComputationOptions {
+                expected_euler_characteristic: None,
+                derive_neighbors_from_edges: true,
+            },
+        );
+        assert_eq!(report.geometry.negative_area_cell_count, 1);
+        assert_eq!(report.geometry.self_intersection_count, 1);
+        assert_eq!(report.geometry.invalid_polygon_count, 2);
+        assert_eq!(report.geometry.non_finite_cell_count, 1);
     }
 }

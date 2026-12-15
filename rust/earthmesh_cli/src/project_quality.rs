@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use earthmesh_project::{MeshCellKind, ProjectConfig};
@@ -442,6 +443,9 @@ fn write_quality_report_impl(
     ),
     String,
 > {
+    let timing_enabled =
+        final_admission && std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let mut phase_started = Instant::now();
     let needs_cell_neighbors = target_namelist.is_some()
         || gridfile.parent().is_some_and(|dir| {
             dir.join(crate::refinement_demand::nest::ADAPTIVE_REFINEMENT_FILE)
@@ -449,6 +453,14 @@ fn write_quality_report_impl(
         });
     let mesh = crate::grid_quality_pipeline::read_gridfile_mesh_points(gridfile)
         .map_err(|err| format!("project quality read {}: {err}", gridfile.display()))?;
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_cli: cmrc_timing phase=admission_read elapsed_ms={}{}",
+            phase_started.elapsed().as_millis(),
+            earthmesh_delivery::format_cmrc_memory_suffix()
+        );
+        phase_started = Instant::now();
+    }
     let mut input = if needs_cell_neighbors {
         match spec.cell_kind {
             MeshCellKind::Hex if final_admission => {
@@ -501,6 +513,14 @@ fn write_quality_report_impl(
                 .for_each(|cell| cell.vertices.reverse());
         }
     }
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_cli: cmrc_timing phase=admission_build_input elapsed_ms={}{}",
+            phase_started.elapsed().as_millis(),
+            earthmesh_delivery::format_cmrc_memory_suffix()
+        );
+        phase_started = Instant::now();
+    }
     let target_namelist_text = target_namelist
         .map(|path| {
             fs::read_to_string(path)
@@ -515,6 +535,14 @@ fn write_quality_report_impl(
             derive_neighbors_from_edges: !needs_cell_neighbors,
         },
     );
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_cli: cmrc_timing phase=admission_quality_compute elapsed_ms={}{}",
+            phase_started.elapsed().as_millis(),
+            earthmesh_delivery::format_cmrc_memory_suffix()
+        );
+        phase_started = Instant::now();
+    }
     if spec.expected_euler_characteristic.is_none() {
         // Disconnected islands (including complete single-cell islands) are
         // legitimate in regional/surface-masked products. Keep the diagnostics,
@@ -609,6 +637,13 @@ fn write_quality_report_impl(
     .map_err(|err| format!("project quality attach point+radius diagnostics: {err}"))?;
     let admission = if final_admission {
         let admission = final_mesh_contract(spec, &input, &report);
+        if timing_enabled {
+            eprintln!(
+                "earthmesh_cli: cmrc_timing phase=admission_contract elapsed_ms={}{}",
+                phase_started.elapsed().as_millis(),
+                earthmesh_delivery::format_cmrc_memory_suffix()
+            );
+        }
         report.gates.push(earthmesh_quality::GateResult {
             metric: "final_mesh_admission".to_string(),
             value: f64::from(admission.is_err()),

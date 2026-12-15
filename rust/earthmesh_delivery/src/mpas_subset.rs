@@ -90,11 +90,15 @@ pub(crate) fn remap_id(v: i32, map: &[usize]) -> i32 {
     }
 }
 
-fn gather_f64_par(src: &[f64], kept: &[usize]) -> Vec<f64> {
+fn gather_copy_par<T: Copy + Send + Sync>(src: &[T], kept: &[usize]) -> Vec<T> {
     let mut out = Vec::with_capacity(kept.len() + 1);
     out.push(src[0]);
     out.par_extend(kept.par_iter().map(|&i| src[i]));
     out
+}
+
+fn gather_f64_par(src: &[f64], kept: &[usize]) -> Vec<f64> {
+    gather_copy_par(src, kept)
 }
 
 fn gather_i32_par(src: &[i32], kept: &[usize]) -> Vec<i32> {
@@ -443,9 +447,9 @@ pub(crate) fn compute_compact_subset_maps(
     cells: &[usize],
 ) -> io::Result<SubsetMaps> {
     compute_subset_maps(
-        global.lat_cell.len(),
-        global.lat_vertex.len(),
-        global.lat_edge.len(),
+        global.cell_lonlat.len(),
+        global.vertex_lonlat.len(),
+        global.edge_lonlat.len(),
         &global.cells_on_vertex,
         &global.cells_on_edge,
         cells,
@@ -459,21 +463,12 @@ pub(crate) fn subset_compact_mpas_mesh_with_maps_owned(
     maps: &SubsetMaps,
 ) -> io::Result<CompactMpasMesh> {
     let CompactMpasMesh {
-        lat_cell: g_lat_cell,
-        lon_cell: g_lon_cell,
-        x_cell: g_x_cell,
-        y_cell: g_y_cell,
-        z_cell: g_z_cell,
-        lat_vertex: g_lat_vertex,
-        lon_vertex: g_lon_vertex,
-        x_vertex: g_x_vertex,
-        y_vertex: g_y_vertex,
-        z_vertex: g_z_vertex,
-        lat_edge: g_lat_edge,
-        lon_edge: g_lon_edge,
-        x_edge: g_x_edge,
-        y_edge: g_y_edge,
-        z_edge: g_z_edge,
+        cell_lonlat: g_cell_lonlat,
+        cells_xyz: g_cells_xyz,
+        vertex_lonlat: g_vertex_lonlat,
+        vertices_xyz: g_vertices_xyz,
+        edge_lonlat: g_edge_lonlat,
+        edges_xyz: g_edges_xyz,
         n_edges_on_cell: g_n_edges_on_cell,
         cells_on_cell: g_cells_on_cell,
         vertices_on_cell: g_vertices_on_cell,
@@ -518,38 +513,20 @@ pub(crate) fn subset_compact_mpas_mesh_with_maps_owned(
     let kite_areas_on_vertex = gather_f64_fixed_par(&g_kite_areas_on_vertex, &maps.kept_vertices);
     drop(g_kite_areas_on_vertex);
 
-    let lat_cell = gather_f64_par(&g_lat_cell, &maps.kept_cells);
-    drop(g_lat_cell);
-    let lon_cell = gather_f64_par(&g_lon_cell, &maps.kept_cells);
-    drop(g_lon_cell);
-    let x_cell = gather_f64_par(&g_x_cell, &maps.kept_cells);
-    drop(g_x_cell);
-    let y_cell = gather_f64_par(&g_y_cell, &maps.kept_cells);
-    drop(g_y_cell);
-    let z_cell = gather_f64_par(&g_z_cell, &maps.kept_cells);
-    drop(g_z_cell);
+    let cell_lonlat = gather_copy_par(&g_cell_lonlat, &maps.kept_cells);
+    drop(g_cell_lonlat);
+    let cells_xyz = gather_copy_par(&g_cells_xyz, &maps.kept_cells);
+    drop(g_cells_xyz);
 
-    let lat_vertex = gather_f64_par(&g_lat_vertex, &maps.kept_vertices);
-    drop(g_lat_vertex);
-    let lon_vertex = gather_f64_par(&g_lon_vertex, &maps.kept_vertices);
-    drop(g_lon_vertex);
-    let x_vertex = gather_f64_par(&g_x_vertex, &maps.kept_vertices);
-    drop(g_x_vertex);
-    let y_vertex = gather_f64_par(&g_y_vertex, &maps.kept_vertices);
-    drop(g_y_vertex);
-    let z_vertex = gather_f64_par(&g_z_vertex, &maps.kept_vertices);
-    drop(g_z_vertex);
+    let vertex_lonlat = gather_copy_par(&g_vertex_lonlat, &maps.kept_vertices);
+    drop(g_vertex_lonlat);
+    let vertices_xyz = gather_copy_par(&g_vertices_xyz, &maps.kept_vertices);
+    drop(g_vertices_xyz);
 
-    let lat_edge = gather_f64_par(&g_lat_edge, &maps.kept_edges);
-    drop(g_lat_edge);
-    let lon_edge = gather_f64_par(&g_lon_edge, &maps.kept_edges);
-    drop(g_lon_edge);
-    let x_edge = gather_f64_par(&g_x_edge, &maps.kept_edges);
-    drop(g_x_edge);
-    let y_edge = gather_f64_par(&g_y_edge, &maps.kept_edges);
-    drop(g_y_edge);
-    let z_edge = gather_f64_par(&g_z_edge, &maps.kept_edges);
-    drop(g_z_edge);
+    let edge_lonlat = gather_copy_par(&g_edge_lonlat, &maps.kept_edges);
+    drop(g_edge_lonlat);
+    let edges_xyz = gather_copy_par(&g_edges_xyz, &maps.kept_edges);
+    drop(g_edges_xyz);
 
     let n_edges_on_cell = gather_i32_par(&g_n_edges_on_cell, &maps.kept_cells);
     drop(g_n_edges_on_cell);
@@ -567,21 +544,12 @@ pub(crate) fn subset_compact_mpas_mesh_with_maps_owned(
     drop(g_mesh_density);
 
     Ok(CompactMpasMesh {
-        lat_cell,
-        lon_cell,
-        x_cell,
-        y_cell,
-        z_cell,
-        lat_vertex,
-        lon_vertex,
-        x_vertex,
-        y_vertex,
-        z_vertex,
-        lat_edge,
-        lon_edge,
-        x_edge,
-        y_edge,
-        z_edge,
+        cell_lonlat,
+        cells_xyz,
+        vertex_lonlat,
+        vertices_xyz,
+        edge_lonlat,
+        edges_xyz,
         n_edges_on_cell,
         cells_on_cell,
         vertices_on_cell,

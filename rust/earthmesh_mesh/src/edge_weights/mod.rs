@@ -193,19 +193,18 @@ fn compute_edge_weights_core<V: EdgeWeightsView>(
         };
         let edge_index_cell = edge_index_cell?;
 
+        let mut kahan_sum = 0.0;
+        let mut kahan_c = 0.0;
+        let dc_this_edge = *dc_edge.get(edge_id)?;
         for local_edge_slot in 0..(ne - 1) {
-            let wrapped_index = vertex_index + local_edge_slot;
-            let mut kahan_sum = 0.0;
-            let mut kahan_c = 0.0;
-            for value in &riv_wrap[vertex_index..=wrapped_index] {
-                let kahan_y = *value - kahan_c;
-                let kahan_t = kahan_sum + kahan_y;
-                kahan_c = (kahan_t - kahan_sum) - kahan_y;
-                kahan_sum = kahan_t;
-            }
+            let value = riv_wrap[vertex_index + local_edge_slot];
+            let kahan_y = value - kahan_c;
+            let kahan_t = kahan_sum + kahan_y;
+            kahan_c = (kahan_t - kahan_sum) - kahan_y;
+            kahan_sum = kahan_t;
             let raw_weight = (kahan_sum - 0.5) * tev2;
             let contributing_edge_id = edge_index[edge_index_cell + local_edge_slot + 1];
-            let factor = *dv_edge.get(contributing_edge_id)? / *dc_edge.get(edge_id)?;
+            let factor = *dv_edge.get(contributing_edge_id)? / dc_this_edge;
             let mut weight = raw_weight * factor;
             if view.edge_cell_1(contributing_edge_id)? == cell_id {
                 weight = -weight;
@@ -515,4 +514,81 @@ pub fn set_weights_on_edge_fixed_one_based(
         n_edges_on_edge,
         error_segment,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_compact_edge_weights_row, set_weights_on_edge_one_based};
+
+    #[test]
+    fn compact_row_with_linear_kahan_matches_reference_bit_exact() {
+        let area_cell = [0.0f64, 0.0, 2.0, 2.5];
+        let angle_edge = [0.0f64, 0.0, 0.3, -0.7, 1.1, 0.2, -0.4];
+        let dc_edge = [0.0f64, 0.0, 1.2, 1.1, 1.3, 1.0, 1.4];
+        let dv_edge = [0.0f64, 0.0, 0.7, 0.65, 0.75, 0.6, 0.8];
+        let kite_areas = [[0.0; 3], [0.0; 3], [0.4, 0.5, 0.6], [0.45, 0.55, 0.65]];
+        let edges_on_cell_vec = vec![vec![], vec![], vec![2, 3, 4], vec![2, 5, 6]];
+        let vertices_on_cell_vec = vec![vec![], vec![], vec![2, 3, 2], vec![3, 2, 3]];
+        let n_edges_vec = vec![0, 0, 3, 3];
+        let kite_cells = [[0; 3], [0; 3], [2, 3, 0], [3, 2, 0]];
+        let cells_on_edge_usize = [[0, 0], [0, 0], [2, 3], [2, 0], [2, 0], [3, 0], [3, 0]];
+        let vertices_on_edge_usize = [[0, 0], [0, 0], [2, 3], [2, 3], [2, 3], [3, 2], [3, 2]];
+
+        let ref_out = set_weights_on_edge_one_based(
+            &area_cell,
+            &angle_edge,
+            &dc_edge,
+            &dv_edge,
+            &kite_areas,
+            &edges_on_cell_vec,
+            &kite_cells,
+            &cells_on_edge_usize,
+            &vertices_on_cell_vec,
+            &vertices_on_edge_usize,
+            &n_edges_vec,
+        )
+        .unwrap();
+
+        let edges_on_cell = [
+            [0; 10],
+            [0; 10],
+            [2, 3, 4, 0, 0, 0, 0, 0, 0, 0],
+            [2, 5, 6, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        let vertices_on_cell = [
+            [0; 10],
+            [0; 10],
+            [2, 3, 2, 0, 0, 0, 0, 0, 0, 0],
+            [3, 2, 3, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        let cells_on_edge_i32 = cells_on_edge_usize.map(|[a, b]| [a as i32, b as i32]);
+        let vertices_on_edge_i32 = vertices_on_edge_usize.map(|[a, b]| [a as i32, b as i32]);
+        let n_edges_i32 = [0, 0, 3, 3];
+        let kite_cells_i32 = kite_cells.map(|[a, b, c]| [a as i32, b as i32, c as i32]);
+
+        let (nw, eoe, woe, err) = compute_compact_edge_weights_row(
+            2,
+            &area_cell,
+            &angle_edge,
+            &dc_edge,
+            &dv_edge,
+            &kite_areas,
+            &edges_on_cell,
+            &kite_cells_i32,
+            &cells_on_edge_i32,
+            &vertices_on_cell,
+            &vertices_on_edge_i32,
+            &n_edges_i32,
+        )
+        .unwrap();
+        assert_eq!(nw as usize, ref_out.n_edges_on_edge[2]);
+        for slot in 0..ref_out.n_edges_on_edge[2] {
+            assert_eq!(eoe[slot] as usize, ref_out.edges_on_edge[2][slot]);
+            assert_eq!(
+                woe[slot].to_bits(),
+                ref_out.weights_on_edge[2][slot].to_bits()
+            );
+        }
+        assert_eq!(err.to_bits(), ref_out.error_segment[2].to_bits());
+    }
 }

@@ -548,13 +548,16 @@ fn write_final_mpas(
                     .into_par_iter()
                     .map(|row| row.to_vec())
                     .collect();
+                let (x_cell, y_cell, z_cell) = crate::split_cartesian_components(&full.cells_xyz);
+                let (x_vertex, y_vertex, z_vertex) =
+                    crate::split_cartesian_components(&full.vertices_xyz);
                 let simple = crate::MpasSimpleMesh {
-                    x_cell: full.x_cell,
-                    y_cell: full.y_cell,
-                    z_cell: full.z_cell,
-                    x_vertex: full.x_vertex,
-                    y_vertex: full.y_vertex,
-                    z_vertex: full.z_vertex,
+                    x_cell,
+                    y_cell,
+                    z_cell,
+                    x_vertex,
+                    y_vertex,
+                    z_vertex,
                     cells_on_vertex,
                     mesh_density: full.mesh_density,
                 };
@@ -616,9 +619,9 @@ fn write_final_mpas(
                 )?;
                 log_phase("mpas_write_graph_info", &mut phase_started);
 
-                let n_cells = full.x_cell.len() - 1;
-                let n_vertices = full.x_vertex.len() - 1;
-                let n_edges = full.x_edge.len() - 1;
+                let n_cells = full.cells_xyz.len() - 1;
+                let n_vertices = full.vertices_xyz.len() - 1;
+                let n_edges = full.edges_xyz.len() - 1;
                 let mut nc_file = begin_compact_mpas_netcdf_file(
                     &staged_mesh,
                     n_cells,

@@ -249,11 +249,8 @@ pub(super) fn trim_compact_mpas_inserted_placeholder_rows(
     }
     rayon::scope(|s| {
         if extra_cell_rows > 0 {
-            s.spawn(|_| drain_prefix(&mut mesh.lat_cell, extra_cell_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.lon_cell, extra_cell_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.x_cell, extra_cell_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.y_cell, extra_cell_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.z_cell, extra_cell_rows));
+            s.spawn(|_| drain_prefix(&mut mesh.cell_lonlat, extra_cell_rows));
+            s.spawn(|_| drain_prefix(&mut mesh.cells_xyz, extra_cell_rows));
             s.spawn(|_| drain_prefix(&mut mesh.n_edges_on_cell, extra_cell_rows));
             s.spawn(|_| drain_prefix(&mut mesh.cells_on_cell, extra_cell_rows));
             s.spawn(|_| drain_prefix(&mut mesh.vertices_on_cell, extra_cell_rows));
@@ -262,11 +259,8 @@ pub(super) fn trim_compact_mpas_inserted_placeholder_rows(
             s.spawn(|_| drain_prefix(&mut mesh.mesh_density, extra_cell_rows));
         }
         if extra_vertex_rows > 0 {
-            s.spawn(|_| drain_prefix(&mut mesh.lat_vertex, extra_vertex_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.lon_vertex, extra_vertex_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.x_vertex, extra_vertex_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.y_vertex, extra_vertex_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.z_vertex, extra_vertex_rows));
+            s.spawn(|_| drain_prefix(&mut mesh.vertex_lonlat, extra_vertex_rows));
+            s.spawn(|_| drain_prefix(&mut mesh.vertices_xyz, extra_vertex_rows));
             s.spawn(|_| drain_prefix(&mut mesh.cells_on_vertex, extra_vertex_rows));
             s.spawn(|_| drain_prefix(&mut mesh.edges_on_vertex, extra_vertex_rows));
             s.spawn(|_| drain_prefix(&mut mesh.area_triangle, extra_vertex_rows));
@@ -274,11 +268,8 @@ pub(super) fn trim_compact_mpas_inserted_placeholder_rows(
             s.spawn(|_| drain_prefix(&mut mesh.kite_areas_on_vertex, extra_vertex_rows));
         }
         if extra_edge_rows > 0 {
-            s.spawn(|_| drain_prefix(&mut mesh.lat_edge, extra_edge_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.lon_edge, extra_edge_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.x_edge, extra_edge_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.y_edge, extra_edge_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.z_edge, extra_edge_rows));
+            s.spawn(|_| drain_prefix(&mut mesh.edge_lonlat, extra_edge_rows));
+            s.spawn(|_| drain_prefix(&mut mesh.edges_xyz, extra_edge_rows));
             s.spawn(|_| drain_prefix(&mut mesh.cells_on_edge, extra_edge_rows));
             s.spawn(|_| drain_prefix(&mut mesh.vertices_on_edge, extra_edge_rows));
             s.spawn(|_| drain_prefix(&mut mesh.dv_edge, extra_edge_rows));

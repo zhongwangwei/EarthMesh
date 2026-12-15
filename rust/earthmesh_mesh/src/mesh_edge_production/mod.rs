@@ -47,12 +47,12 @@ pub fn get_edge_production_with_unit_xyz_one_based(
     Vec<CartesianPoint>,
     Vec<CartesianPoint>,
 )> {
-    let connectivity = get_edge_connectivity_one_based(triangle_neighbors, cells_on_vertex)?;
-    let vertices_on_edge = order_vertices_on_edge_one_based(
+    let mut connectivity = get_edge_connectivity_one_based(triangle_neighbors, cells_on_vertex)?;
+    order_vertices_on_edge_in_place_one_based(
         triangle_lonlat,
         cell_lonlat,
         &connectivity.cells_on_edge,
-        &connectivity.vertices_on_edge,
+        &mut connectivity.vertices_on_edge,
     )?;
     let edge_points =
         edge_midpoints_from_cells_one_based(&connectivity.cells_on_edge, cell_lonlat)?;
@@ -66,20 +66,20 @@ pub fn get_edge_production_with_unit_xyz_one_based(
         .copied()
         .map(lonlat_degrees_to_unit_xyz)
         .collect::<Vec<_>>();
-    let ordered_vertex_arrays = order_vertex_arrays_one_based(
+    let ordered_cells_on_vertex = order_vertex_arrays_in_place_one_based(
         &triangle_points,
         &edge_points_cartesian,
-        &connectivity.edges_on_vertex,
-        &vertices_on_edge,
+        &mut connectivity.edges_on_vertex,
+        &connectivity.vertices_on_edge,
         &connectivity.cells_on_edge,
     )?;
 
     Some((
         GetEdgeProductionOutput {
             cells_on_edge: connectivity.cells_on_edge,
-            vertices_on_edge,
-            edges_on_vertex: ordered_vertex_arrays.edges_on_vertex,
-            cells_on_vertex: ordered_vertex_arrays.cells_on_vertex,
+            vertices_on_edge: connectivity.vertices_on_edge,
+            edges_on_vertex: connectivity.edges_on_vertex,
+            cells_on_vertex: ordered_cells_on_vertex,
             edge_points,
         },
         triangle_points,

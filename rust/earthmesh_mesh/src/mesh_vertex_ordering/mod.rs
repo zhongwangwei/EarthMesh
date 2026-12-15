@@ -48,13 +48,29 @@ pub fn order_vertices_on_edge_one_based(
     cells_on_edge: &[[usize; 2]],
     vertices_on_edge: &[[usize; 2]],
 ) -> Option<Vec<[usize; 2]>> {
+    let mut ordered = vertices_on_edge.to_vec();
+    order_vertices_on_edge_in_place_one_based(
+        point_lonlat,
+        cell_lonlat,
+        cells_on_edge,
+        &mut ordered,
+    )?;
+    Some(ordered)
+}
+
+/// In-place companion to [`order_vertices_on_edge_one_based`].
+pub fn order_vertices_on_edge_in_place_one_based(
+    point_lonlat: &[LonLatDegrees],
+    cell_lonlat: &[LonLatDegrees],
+    cells_on_edge: &[[usize; 2]],
+    vertices_on_edge: &mut [[usize; 2]],
+) -> Option<()> {
     if cells_on_edge.len() != vertices_on_edge.len() {
         return None;
     }
 
-    let mut ordered = vertices_on_edge.to_vec();
-    if ordered.len() > 2 {
-        ordered[2..]
+    if vertices_on_edge.len() > 2 {
+        vertices_on_edge[2..]
             .par_iter_mut()
             .enumerate()
             .try_for_each(|(idx, vertices)| -> Option<()> {
@@ -72,7 +88,7 @@ pub fn order_vertices_on_edge_one_based(
             })?;
     }
 
-    Some(ordered)
+    Some(())
 }
 
 pub fn next_ccw_edge_candidate_slot(

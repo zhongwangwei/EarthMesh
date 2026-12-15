@@ -90,30 +90,24 @@ pub fn validate_mpas_mesh(mesh: &MpasMesh) -> io::Result<()> {
 }
 
 pub(crate) fn validate_compact_mpas_mesh(mesh: &crate::CompactMpasMesh) -> io::Result<()> {
-    if mesh.x_cell.is_empty() || mesh.x_vertex.is_empty() || mesh.x_edge.is_empty() {
+    if mesh.cells_xyz.is_empty() || mesh.vertices_xyz.is_empty() || mesh.edges_xyz.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "MPAS mesh arrays must include the compatibility placeholder row",
         ));
     }
-    let n_cells = mesh.x_cell.len();
-    let n_vertices = mesh.x_vertex.len();
-    let n_edges = mesh.x_edge.len();
+    let n_cells = mesh.cells_xyz.len();
+    let n_vertices = mesh.vertices_xyz.len();
+    let n_edges = mesh.edges_xyz.len();
     for (name, actual, required) in [
-        ("lat_cell", mesh.lat_cell.len(), n_cells),
-        ("lon_cell", mesh.lon_cell.len(), n_cells),
-        ("y_cell", mesh.y_cell.len(), n_cells),
-        ("z_cell", mesh.z_cell.len(), n_cells),
+        ("cell_lonlat", mesh.cell_lonlat.len(), n_cells),
         ("n_edges_on_cell", mesh.n_edges_on_cell.len(), n_cells),
         ("cells_on_cell", mesh.cells_on_cell.len(), n_cells),
         ("vertices_on_cell", mesh.vertices_on_cell.len(), n_cells),
         ("edges_on_cell", mesh.edges_on_cell.len(), n_cells),
         ("area_cell", mesh.area_cell.len(), n_cells),
         ("mesh_density", mesh.mesh_density.len(), n_cells),
-        ("lat_vertex", mesh.lat_vertex.len(), n_vertices),
-        ("lon_vertex", mesh.lon_vertex.len(), n_vertices),
-        ("y_vertex", mesh.y_vertex.len(), n_vertices),
-        ("z_vertex", mesh.z_vertex.len(), n_vertices),
+        ("vertex_lonlat", mesh.vertex_lonlat.len(), n_vertices),
         ("cells_on_vertex", mesh.cells_on_vertex.len(), n_vertices),
         ("edges_on_vertex", mesh.edges_on_vertex.len(), n_vertices),
         ("area_triangle", mesh.area_triangle.len(), n_vertices),
@@ -127,10 +121,7 @@ pub(crate) fn validate_compact_mpas_mesh(mesh: &crate::CompactMpasMesh) -> io::R
             mesh.kite_areas_on_vertex.len(),
             n_vertices,
         ),
-        ("lat_edge", mesh.lat_edge.len(), n_edges),
-        ("lon_edge", mesh.lon_edge.len(), n_edges),
-        ("y_edge", mesh.y_edge.len(), n_edges),
-        ("z_edge", mesh.z_edge.len(), n_edges),
+        ("edge_lonlat", mesh.edge_lonlat.len(), n_edges),
         ("cells_on_edge", mesh.cells_on_edge.len(), n_edges),
         ("vertices_on_edge", mesh.vertices_on_edge.len(), n_edges),
         ("dv_edge", mesh.dv_edge.len(), n_edges),

@@ -89,15 +89,37 @@ pub fn order_vertex_arrays_one_based(
     vertices_on_edge: &[[usize; 2]],
     cells_on_edge: &[[usize; 2]],
 ) -> Option<OrderedVertexArraysOutput> {
+    let mut ordered_edges = edges_on_vertex.to_vec();
+    let ordered_cells = order_vertex_arrays_in_place_one_based(
+        vertex_points,
+        edge_points,
+        &mut ordered_edges,
+        vertices_on_edge,
+        cells_on_edge,
+    )?;
+    Some(OrderedVertexArraysOutput {
+        edges_on_vertex: ordered_edges,
+        cells_on_vertex: ordered_cells,
+    })
+}
+
+/// In-place companion to [`order_vertex_arrays_one_based`] that sorts
+/// `edges_on_vertex` without cloning and returns `cells_on_vertex`.
+pub fn order_vertex_arrays_in_place_one_based(
+    vertex_points: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    edges_on_vertex: &mut [[usize; 3]],
+    vertices_on_edge: &[[usize; 2]],
+    cells_on_edge: &[[usize; 2]],
+) -> Option<Vec<[usize; 3]>> {
     if edges_on_vertex.len() < vertex_points.len() {
         return None;
     }
 
-    let mut ordered_edges = edges_on_vertex.to_vec();
     let mut ordered_cells = vec![[0usize; 3]; vertex_points.len()];
 
     if vertex_points.len() > 2 {
-        ordered_edges[2..]
+        edges_on_vertex[2..vertex_points.len()]
             .par_iter_mut()
             .zip(&mut ordered_cells[2..])
             .enumerate()
@@ -117,8 +139,5 @@ pub fn order_vertex_arrays_one_based(
             })?;
     }
 
-    Some(OrderedVertexArraysOutput {
-        edges_on_vertex: ordered_edges,
-        cells_on_vertex: ordered_cells,
-    })
+    Some(ordered_cells)
 }

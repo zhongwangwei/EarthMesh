@@ -35,14 +35,45 @@ pub fn quality_input_from_gridfile_without_neighbors(
         .zip(&mesh.w_lat)
         .map(|(&lon, &lat)| Point::new(lon, lat))
         .collect();
-    let cells = tri_quality_cells_from_gridfile(mesh)?
+    let wn = mesh.w_lon.len();
+    let mn = mesh.m_lon.len();
+    let expected = mn
+        .checked_mul(3)
+        .ok_or_else(|| invalid("M connectivity size overflow"))?;
+    if mesh.m_to_w.len() != expected {
+        return Err(invalid(format!(
+            "M coordinate rows {mn} require {expected} triangle connectivity values, found {}",
+            mesh.m_to_w.len()
+        )));
+    }
+    let m_layout = gridfile_m_row_layout(mesh);
+    let w_layout = gridfile_w_row_layout(mesh);
+    let cells = (m_layout.first_physical_row..mn)
         .into_par_iter()
-        .map(|(mi, vertices)| QualityCell {
-            vertices,
-            refine_level: refine_level_at(&mesh.m_refine_level, mi),
-            neighbors: Vec::new(),
+        .map(|mi| -> io::Result<QualityCell> {
+            let tri = &mesh.m_to_w[mi * 3..mi * 3 + 3];
+            let mut idx = Vec::with_capacity(3);
+            for &id in tri {
+                idx.push(
+                    w_layout
+                        .physical_row_for_canonical_id(id, wn)
+                        .ok_or_else(|| {
+                            invalid(format!("M cell row {mi} contains invalid W vertex id {id}"))
+                        })?,
+                );
+            }
+            if idx[0] == idx[1] || idx[1] == idx[2] || idx[0] == idx[2] {
+                return Err(invalid(format!(
+                    "M cell row {mi} contains duplicate W vertex ids {tri:?}"
+                )));
+            }
+            Ok(QualityCell {
+                vertices: idx,
+                refine_level: refine_level_at(&mesh.m_refine_level, mi),
+                neighbors: Vec::new(),
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<io::Result<Vec<_>>>()?;
     if cells.is_empty() {
         return Err(invalid("triangle quality input contains no physical cells"));
     }
@@ -114,14 +145,26 @@ pub fn quality_input_from_gridfile_hex_native_without_neighbors(
         .zip(&mesh.m_lat)
         .map(|(&lon, &lat)| Point::new(lon, lat))
         .collect();
-    let cells = hex_native_quality_cells_from_gridfile(mesh)?
+    if mesh.w_to_m_width == 0 || mesh.w_to_m.is_empty() || mesh.n_w.is_empty() {
+        return Err(invalid(
+            "native hex quality input requires itab_w%im and n_ngrwm",
+        ));
+    }
+    validate_authoritative_w_connectivity_shape(mesh)?;
+    let mn = mesh.m_lon.len();
+    let m_layout = gridfile_m_row_layout(mesh);
+    let w_layout = gridfile_w_row_layout(mesh);
+    let cells = (w_layout.first_physical_row..mesh.w_lon.len())
         .into_par_iter()
-        .map(|(wi, vertices)| QualityCell {
-            vertices,
-            refine_level: refine_level_at(&mesh.w_refine_level, wi),
-            neighbors: Vec::new(),
+        .map(|wi| -> io::Result<QualityCell> {
+            let vertices = authoritative_w_corners_unchecked(mesh, wi, mn, m_layout)?;
+            Ok(QualityCell {
+                vertices,
+                refine_level: refine_level_at(&mesh.w_refine_level, wi),
+                neighbors: Vec::new(),
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<io::Result<Vec<_>>>()?;
     if cells.is_empty() {
         return Err(invalid("hex quality input contains no physical cells"));
     }

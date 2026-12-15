@@ -91,6 +91,137 @@ pub fn edge_distance_angle_from_lonlat_one_based(
     )
 }
 
+/// Companion to [`edge_distance_angle_from_lonlat_one_based`] that reads
+/// already-trimmed compact `[i32; 2]` connectivity rows (`0` sentinel,
+/// non-zero file id decoded as `id as usize + 1`) and returns trimmed output arrays.
+#[allow(clippy::too_many_arguments)]
+pub fn edge_distance_angle_from_lonlat_i32_one_based(
+    vertices: &[CartesianPoint],
+    cells: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    vertices_on_edge: &[[i32; 2]],
+    cells_on_edge: &[[i32; 2]],
+    vertex_lonlat: &[LonLatDegrees],
+    edge_lonlat: &[LonLatDegrees],
+    trim_edge_rows: usize,
+) -> Option<EdgeDistanceAngleOutput> {
+    if cells_on_edge.len() != vertices_on_edge.len()
+        || vertex_lonlat.len() < vertices.len()
+        || edge_points.len() < vertices_on_edge.len() + trim_edge_rows
+        || edge_lonlat.len() < vertices_on_edge.len() + trim_edge_rows
+    {
+        return None;
+    }
+
+    let out_len = vertices_on_edge.len();
+    let mut dc_edge = vec![0.0; out_len];
+    let mut dv_edge = vec![0.0; out_len];
+    let mut angle_edge = vec![0.0; out_len];
+    let start = 2usize.saturating_sub(trim_edge_rows);
+
+    let decode_id = |id: i32| -> Option<usize> {
+        if id == 0 {
+            Some(0)
+        } else {
+            usize::try_from(id).ok().map(|v| v + 1)
+        }
+    };
+
+    if out_len > start {
+        dc_edge[start..]
+            .par_iter_mut()
+            .zip(&mut dv_edge[start..])
+            .zip(&mut angle_edge[start..])
+            .enumerate()
+            .try_for_each(|(idx, ((dc_slot, dv_slot), angle_slot))| -> Option<()> {
+                let out_idx = idx + start;
+                let edge_id = out_idx + trim_edge_rows;
+                let [v0_i32, v1_i32] = vertices_on_edge[out_idx];
+                let [c0_i32, c1_i32] = cells_on_edge[out_idx];
+                let v0 = decode_id(v0_i32)?;
+                let v1 = decode_id(v1_i32)?;
+                let c0 = decode_id(c0_i32)?;
+                let c1 = decode_id(c1_i32)?;
+                let (dc, dv, angle) = compute_edge_distance_angle_entry(
+                    vertices,
+                    cells,
+                    edge_points,
+                    [v0, v1],
+                    [c0, c1],
+                    edge_id,
+                    vertex_lonlat[v0].lat_degrees,
+                    vertex_lonlat[v1].lat_degrees,
+                    edge_lonlat[edge_id].lon_degrees,
+                    edge_lonlat[edge_id].lat_degrees,
+                )?;
+                *dc_slot = dc;
+                *dv_slot = dv;
+                *angle_slot = angle;
+                Some(())
+            })?;
+    }
+
+    Some(EdgeDistanceAngleOutput {
+        dc_edge,
+        dv_edge,
+        angle_edge,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn compute_edge_distance_angle_entry(
+    vertices: &[CartesianPoint],
+    cells: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    vertex_ids: [usize; 2],
+    cell_ids: [usize; 2],
+    edge_id: usize,
+    lat_v0_deg: f64,
+    lat_v1_deg: f64,
+    lon_edge_deg: f64,
+    lat_edge_deg: f64,
+) -> Option<(f64, f64, f64)> {
+    let pi = std::f64::consts::PI;
+    let vertex1 = *vertices.get(vertex_ids[0])?;
+    let vertex2 = *vertices.get(vertex_ids[1])?;
+    let cell1 = *cells.get(cell_ids[0])?;
+    let cell2 = *cells.get(cell_ids[1])?;
+
+    let dv = arc_length_unit_sphere(vertex1, vertex2);
+    let dc = arc_length_unit_sphere(cell1, cell2);
+    if dv == 0.0 || vertex_ids[0] >= vertices.len() || vertex_ids[1] >= vertices.len() {
+        return None;
+    }
+
+    let mut angle = (deg_to_rad(lat_v1_deg) - deg_to_rad(lat_v0_deg)) / dv;
+    angle = angle.clamp(-1.0, 1.0).acos();
+
+    let edge_point = *edge_points.get(edge_id)?;
+    let lon_north = deg_to_rad(lon_edge_deg);
+    let lat_north = deg_to_rad(lat_edge_deg + 0.05);
+    let north_point = CartesianPoint::new(
+        lat_north.cos() * lon_north.cos(),
+        lat_north.cos() * lon_north.sin(),
+        lat_north.sin(),
+    );
+    let mut sign = plane_angle_signed(edge_point, north_point, vertex2, edge_point)?;
+    if sign.abs() > 1.0e-14 {
+        sign /= sign.abs();
+    } else {
+        sign = 1.0;
+    }
+
+    angle *= sign;
+    if angle > pi {
+        angle -= 2.0 * pi;
+    }
+    if angle < -pi {
+        angle += 2.0 * pi;
+    }
+    Some((dc, dv, angle))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn edge_distance_angle_impl(
     vertices: &[CartesianPoint],
@@ -109,7 +240,6 @@ fn edge_distance_angle_impl(
     let mut dc_edge = vec![0.0; vertices_on_edge.len()];
     let mut dv_edge = vec![0.0; vertices_on_edge.len()];
     let mut angle_edge = vec![0.0; vertices_on_edge.len()];
-    let pi = std::f64::consts::PI;
 
     if vertices_on_edge.len() > 2 {
         dc_edge[2..]
@@ -121,48 +251,20 @@ fn edge_distance_angle_impl(
                 let edge_id = idx + 2;
                 let vertex_ids = vertices_on_edge[edge_id];
                 let cell_ids = cells_on_edge[edge_id];
-                let vertex1 = *vertices.get(vertex_ids[0])?;
-                let vertex2 = *vertices.get(vertex_ids[1])?;
-                let cell1 = *cells.get(cell_ids[0])?;
-                let cell2 = *cells.get(cell_ids[1])?;
-
-                let dv = arc_length_unit_sphere(vertex1, vertex2);
+                let (dc, dv, angle) = compute_edge_distance_angle_entry(
+                    vertices,
+                    cells,
+                    edge_points,
+                    vertex_ids,
+                    cell_ids,
+                    edge_id,
+                    lat_vertex_deg(vertex_ids[0]),
+                    lat_vertex_deg(vertex_ids[1]),
+                    lon_edge_deg(edge_id),
+                    lat_edge_deg(edge_id),
+                )?;
+                *dc_slot = dc;
                 *dv_slot = dv;
-                *dc_slot = arc_length_unit_sphere(cell1, cell2);
-                if dv == 0.0 {
-                    return None;
-                }
-                if vertex_ids[0] >= vertices.len() || vertex_ids[1] >= vertices.len() {
-                    return None;
-                }
-
-                let mut angle = (deg_to_rad(lat_vertex_deg(vertex_ids[1]))
-                    - deg_to_rad(lat_vertex_deg(vertex_ids[0])))
-                    / dv;
-                angle = angle.clamp(-1.0, 1.0).acos();
-
-                let edge_point = *edge_points.get(edge_id)?;
-                let lon_north = deg_to_rad(lon_edge_deg(edge_id));
-                let lat_north = deg_to_rad(lat_edge_deg(edge_id) + 0.05);
-                let north_point = CartesianPoint::new(
-                    lat_north.cos() * lon_north.cos(),
-                    lat_north.cos() * lon_north.sin(),
-                    lat_north.sin(),
-                );
-                let mut sign = plane_angle_signed(edge_point, north_point, vertex2, edge_point)?;
-                if sign.abs() > 1.0e-14 {
-                    sign /= sign.abs();
-                } else {
-                    sign = 1.0;
-                }
-
-                angle *= sign;
-                if angle > pi {
-                    angle -= 2.0 * pi;
-                }
-                if angle < -pi {
-                    angle += 2.0 * pi;
-                }
                 *angle_slot = angle;
                 Some(())
             })?;
@@ -233,6 +335,66 @@ mod tests {
             assert_eq!(
                 ref_out.angle_edge[i].to_bits(),
                 ll_out.angle_edge[i].to_bits()
+            );
+        }
+
+        let to_i32_pairs = |rows: &[[usize; 2]]| {
+            rows.iter()
+                .map(|&[a, b]| {
+                    [
+                        if a == 0 { 0 } else { (a - 1) as i32 },
+                        if b == 0 { 0 } else { (b - 1) as i32 },
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        let voe_i32_t0 = to_i32_pairs(&voe);
+        let coe_i32_t0 = to_i32_pairs(&coe);
+        let out_t0 = edge_distance_angle_from_lonlat_i32_one_based(
+            &verts,
+            &cells,
+            &edges,
+            &voe_i32_t0,
+            &coe_i32_t0,
+            &vertex_ll,
+            &edge_ll,
+            0,
+        )
+        .unwrap();
+        for i in 0..ref_out.dc_edge.len() {
+            assert_eq!(ref_out.dc_edge[i].to_bits(), out_t0.dc_edge[i].to_bits());
+            assert_eq!(ref_out.dv_edge[i].to_bits(), out_t0.dv_edge[i].to_bits());
+            assert_eq!(
+                ref_out.angle_edge[i].to_bits(),
+                out_t0.angle_edge[i].to_bits()
+            );
+        }
+        let voe_i32_t1 = to_i32_pairs(&voe[1..]);
+        let coe_i32_t1 = to_i32_pairs(&coe[1..]);
+        let out_t1 = edge_distance_angle_from_lonlat_i32_one_based(
+            &verts,
+            &cells,
+            &edges,
+            &voe_i32_t1,
+            &coe_i32_t1,
+            &vertex_ll,
+            &edge_ll,
+            1,
+        )
+        .unwrap();
+        assert_eq!(out_t1.dc_edge.len(), ref_out.dc_edge.len() - 1);
+        for i in 0..out_t1.dc_edge.len() {
+            assert_eq!(
+                ref_out.dc_edge[i + 1].to_bits(),
+                out_t1.dc_edge[i].to_bits()
+            );
+            assert_eq!(
+                ref_out.dv_edge[i + 1].to_bits(),
+                out_t1.dv_edge[i].to_bits()
+            );
+            assert_eq!(
+                ref_out.angle_edge[i + 1].to_bits(),
+                out_t1.angle_edge[i].to_bits()
             );
         }
     }

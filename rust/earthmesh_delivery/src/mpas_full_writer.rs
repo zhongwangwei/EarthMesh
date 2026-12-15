@@ -68,9 +68,9 @@ fn write_compact_mpas_mesh_netcdf_with_radius(
 ) -> io::Result<MpasMeshWriteReport> {
     validate_compact_mpas_mesh(&mesh)?;
     crate::ensure_parent_dir(output)?;
-    let n_cells = mesh.x_cell.len() - 1;
-    let n_vertices = mesh.x_vertex.len() - 1;
-    let n_edges = mesh.x_edge.len() - 1;
+    let n_cells = mesh.cells_xyz.len() - 1;
+    let n_vertices = mesh.vertices_xyz.len() - 1;
+    let n_edges = mesh.edges_xyz.len() - 1;
     let mut file = begin_compact_mpas_netcdf_file(
         output,
         n_cells,
@@ -489,6 +489,85 @@ fn log_mpas_nc_subphase(timing_enabled: bool, phase: &str, started: &mut Instant
     }
 }
 
+fn put_lonlat_radians_owned(
+    file: &mut netcdf::FileMut,
+    lat_name: &str,
+    lon_name: &str,
+    lonlat: Vec<earthmesh_mesh::LonLatDegrees>,
+) -> io::Result<()> {
+    if lonlat.len() <= 1 {
+        return Ok(());
+    }
+    let slice = &lonlat[1..];
+    let mut buf = vec![0.0f64; NETCDF_WRITE_1D_CHUNK_ROWS.min(slice.len())];
+    {
+        let mut var = existing_var(file, lat_name)?;
+        for start in (0..slice.len()).step_by(NETCDF_WRITE_1D_CHUNK_ROWS) {
+            let end = (start + NETCDF_WRITE_1D_CHUNK_ROWS).min(slice.len());
+            let out = &mut buf[..end - start];
+            out.par_iter_mut()
+                .zip(&slice[start..end])
+                .for_each(|(dst, pt)| *dst = earthmesh_core::deg_to_rad(pt.lat_degrees));
+            var.put_values(out, start..end)
+                .map_err(netcdf_to_io_error)?;
+        }
+    }
+    {
+        let mut var = existing_var(file, lon_name)?;
+        for start in (0..slice.len()).step_by(NETCDF_WRITE_1D_CHUNK_ROWS) {
+            let end = (start + NETCDF_WRITE_1D_CHUNK_ROWS).min(slice.len());
+            let out = &mut buf[..end - start];
+            out.par_iter_mut()
+                .zip(&slice[start..end])
+                .for_each(|(dst, pt)| {
+                    let mut lon_degrees = pt.lon_degrees;
+                    if lon_degrees < 0.0 {
+                        lon_degrees += 360.0;
+                    }
+                    *dst = earthmesh_core::deg_to_rad(lon_degrees);
+                });
+            var.put_values(out, start..end)
+                .map_err(netcdf_to_io_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn put_xyz_scaled_owned(
+    file: &mut netcdf::FileMut,
+    x_name: &str,
+    y_name: &str,
+    z_name: &str,
+    points: Vec<earthmesh_mesh::CartesianPoint>,
+    scale: f64,
+) -> io::Result<()> {
+    if points.len() <= 1 {
+        return Ok(());
+    }
+    let slice = &points[1..];
+    let mut buf = vec![0.0f64; NETCDF_WRITE_1D_CHUNK_ROWS.min(slice.len())];
+    for (axis, name) in [(0usize, x_name), (1usize, y_name), (2usize, z_name)] {
+        let mut var = existing_var(file, name)?;
+        for start in (0..slice.len()).step_by(NETCDF_WRITE_1D_CHUNK_ROWS) {
+            let end = (start + NETCDF_WRITE_1D_CHUNK_ROWS).min(slice.len());
+            let out = &mut buf[..end - start];
+            out.par_iter_mut()
+                .zip(&slice[start..end])
+                .for_each(|(dst, pt)| {
+                    let component = match axis {
+                        0 => pt.x,
+                        1 => pt.y,
+                        _ => pt.z,
+                    };
+                    *dst = component * scale;
+                });
+            var.put_values(out, start..end)
+                .map_err(netcdf_to_io_error)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write_compact_mpas_non_weight_fields_and_drop(
     file: &mut netcdf::FileMut,
     mesh: &mut CompactMpasMesh,
@@ -505,24 +584,18 @@ pub(crate) fn write_compact_mpas_non_weight_fields_and_drop(
         let mut var = existing_var(file, "indexToCellID")?;
         put_one_to_n_i32_chunked(&mut var, n_cells)?;
     }
-    put_existing_scaled_f64_1d_owned(file, "latCell", std::mem::take(&mut mesh.lat_cell), 1.0)?;
-    put_existing_scaled_f64_1d_owned(file, "lonCell", std::mem::take(&mut mesh.lon_cell), 1.0)?;
-    put_existing_scaled_f64_1d_owned(
+    put_lonlat_radians_owned(
+        file,
+        "latCell",
+        "lonCell",
+        std::mem::take(&mut mesh.cell_lonlat),
+    )?;
+    put_xyz_scaled_owned(
         file,
         "xCell",
-        std::mem::take(&mut mesh.x_cell),
-        sphere_radius,
-    )?;
-    put_existing_scaled_f64_1d_owned(
-        file,
         "yCell",
-        std::mem::take(&mut mesh.y_cell),
-        sphere_radius,
-    )?;
-    put_existing_scaled_f64_1d_owned(
-        file,
         "zCell",
-        std::mem::take(&mut mesh.z_cell),
+        std::mem::take(&mut mesh.cells_xyz),
         sphere_radius,
     )?;
 
@@ -530,24 +603,18 @@ pub(crate) fn write_compact_mpas_non_weight_fields_and_drop(
         let mut var = existing_var(file, "indexToVertexID")?;
         put_one_to_n_i32_chunked(&mut var, n_vertices)?;
     }
-    put_existing_scaled_f64_1d_owned(file, "latVertex", std::mem::take(&mut mesh.lat_vertex), 1.0)?;
-    put_existing_scaled_f64_1d_owned(file, "lonVertex", std::mem::take(&mut mesh.lon_vertex), 1.0)?;
-    put_existing_scaled_f64_1d_owned(
+    put_lonlat_radians_owned(
+        file,
+        "latVertex",
+        "lonVertex",
+        std::mem::take(&mut mesh.vertex_lonlat),
+    )?;
+    put_xyz_scaled_owned(
         file,
         "xVertex",
-        std::mem::take(&mut mesh.x_vertex),
-        sphere_radius,
-    )?;
-    put_existing_scaled_f64_1d_owned(
-        file,
         "yVertex",
-        std::mem::take(&mut mesh.y_vertex),
-        sphere_radius,
-    )?;
-    put_existing_scaled_f64_1d_owned(
-        file,
         "zVertex",
-        std::mem::take(&mut mesh.z_vertex),
+        std::mem::take(&mut mesh.vertices_xyz),
         sphere_radius,
     )?;
 
@@ -555,24 +622,18 @@ pub(crate) fn write_compact_mpas_non_weight_fields_and_drop(
         let mut var = existing_var(file, "indexToEdgeID")?;
         put_one_to_n_i32_chunked(&mut var, n_edges)?;
     }
-    put_existing_scaled_f64_1d_owned(file, "latEdge", std::mem::take(&mut mesh.lat_edge), 1.0)?;
-    put_existing_scaled_f64_1d_owned(file, "lonEdge", std::mem::take(&mut mesh.lon_edge), 1.0)?;
-    put_existing_scaled_f64_1d_owned(
+    put_lonlat_radians_owned(
+        file,
+        "latEdge",
+        "lonEdge",
+        std::mem::take(&mut mesh.edge_lonlat),
+    )?;
+    put_xyz_scaled_owned(
         file,
         "xEdge",
-        std::mem::take(&mut mesh.x_edge),
-        sphere_radius,
-    )?;
-    put_existing_scaled_f64_1d_owned(
-        file,
         "yEdge",
-        std::mem::take(&mut mesh.y_edge),
-        sphere_radius,
-    )?;
-    put_existing_scaled_f64_1d_owned(
-        file,
         "zEdge",
-        std::mem::take(&mut mesh.z_edge),
+        std::mem::take(&mut mesh.edges_xyz),
         sphere_radius,
     )?;
     log_mpas_nc_subphase(timing_enabled, "mpas_nc_coords", &mut sub_started);
@@ -751,9 +812,9 @@ pub(crate) fn finish_compact_mpas_netcdf_file_owned(
     output: &Path,
 ) -> io::Result<MpasMeshWriteReport> {
     validate_compact_mpas_mesh(&mesh)?;
-    let n_cells = mesh.x_cell.len().saturating_sub(1);
-    let n_vertices = mesh.x_vertex.len().saturating_sub(1);
-    let n_edges = mesh.x_edge.len().saturating_sub(1);
+    let n_cells = mesh.cells_xyz.len().saturating_sub(1);
+    let n_vertices = mesh.vertices_xyz.len().saturating_sub(1);
+    let n_edges = mesh.edges_xyz.len().saturating_sub(1);
     write_compact_mpas_non_weight_fields_and_drop(
         &mut file,
         &mut mesh,
@@ -1452,9 +1513,9 @@ mod tests {
         validate_compact_mpas_mesh(&early_mpas).unwrap();
         let mut early_nc = begin_compact_mpas_netcdf_file(
             &cmp_early,
-            early_mpas.x_cell.len() - 1,
-            early_mpas.x_vertex.len() - 1,
-            early_mpas.x_edge.len() - 1,
+            early_mpas.cells_xyz.len() - 1,
+            early_mpas.vertices_xyz.len() - 1,
+            early_mpas.edges_xyz.len() - 1,
             1.0,
             false,
             None,

@@ -292,6 +292,10 @@ fn raw_spherical_polygon_excess_from_units(
 /// Whether ring edges `first` and `second` (not adjacent) share a point.
 fn ring_edges_touch(vertices: &[[f64; 3]], first: usize, second: usize) -> bool {
     let on_minor_arc = |point: [f64; 3], start: [f64; 3], end: [f64; 3]| {
+        let min_dot = dot3(start, end) - 1.0e-7;
+        if dot3(point, start) < min_dot || dot3(point, end) < min_dot {
+            return false;
+        }
         let total = angle3(start, end);
         (angle3(start, point) + angle3(point, end) - total).abs() <= 1.0e-10
     };
@@ -334,6 +338,19 @@ fn ring_edges_touch(vertices: &[[f64; 3]], first: usize, second: usize) -> bool 
 /// The first touching pair is the same one the full scan finds.
 fn ring_has_self_intersection(vertices: &[[f64; 3]]) -> Option<(usize, usize)> {
     let n = vertices.len();
+    if n <= 12 {
+        for first in 0..n {
+            for second in (first + 2)..n {
+                if first == 0 && second + 1 == n {
+                    continue;
+                }
+                if ring_edges_touch(vertices, first, second) {
+                    return Some((first, second));
+                }
+            }
+        }
+        return None;
+    }
     let boxes: Vec<([f64; 3], [f64; 3])> = (0..n)
         .map(|edge| {
             let (a, b) = (vertices[edge], vertices[(edge + 1) % n]);
@@ -381,14 +398,29 @@ fn ring_has_self_intersection(vertices: &[[f64; 3]]) -> Option<(usize, usize)> {
 }
 
 fn raw_spherical_polygon_excess(ring: &[Point]) -> Result<f64, SphericalPolygonError> {
-    let vertices = checked_spherical_polygon_units(ring, |point| (point.x, point.y))?;
-    if let Some((first_edge, second_edge)) = ring_has_self_intersection(&vertices) {
+    let mut stack = [[0.0; 3]; 16];
+    let heap: Vec<[f64; 3]>;
+    let vertices: &[[f64; 3]] = if ring.len() <= stack.len() {
+        let count = effective_ring_len(ring.len(), |index| {
+            let point = ring[index];
+            unit_from_lon_lat(index, point.x, point.y)
+        })?;
+        for index in 0..count {
+            let point = ring[index];
+            stack[index] = unit_from_lon_lat(index, point.x, point.y)?;
+        }
+        &stack[..count]
+    } else {
+        heap = checked_spherical_polygon_units(ring, |point| (point.x, point.y))?;
+        &heap
+    };
+    if let Some((first_edge, second_edge)) = ring_has_self_intersection(vertices) {
         return Err(SphericalPolygonError::SelfIntersection {
             first_edge,
             second_edge,
         });
     }
-    raw_spherical_polygon_excess_from_units(&vertices)
+    raw_spherical_polygon_excess_from_units(vertices)
 }
 
 fn normalized_signed_minor_excess(raw: f64) -> Result<f64, SphericalPolygonError> {
@@ -433,9 +465,9 @@ pub fn try_spherical_polygon_signed_minor_excess_fast<T>(
     normalized_signed_minor_excess(raw_spherical_polygon_excess_by_index(ring.len(), unit_at)?)
 }
 
-/// Validate a directed ring and return both spherical complement candidates.
-pub fn try_spherical_polygon_area(ring: &[Point]) -> Result<SphericalArea, SphericalPolygonError> {
-    let raw = raw_spherical_polygon_excess(ring)?;
+fn try_spherical_polygon_area_from_excess(
+    raw: f64,
+) -> Result<SphericalArea, SphericalPolygonError> {
     if raw == 0.0 {
         return Err(SphericalPolygonError::DegenerateArea);
     }
@@ -456,6 +488,27 @@ pub fn try_spherical_polygon_area(ring: &[Point]) -> Result<SphericalArea, Spher
             SphericalWinding::Indeterminate
         },
     })
+}
+
+/// Validate a directed ring and return both spherical complement candidates.
+pub fn try_spherical_polygon_area(ring: &[Point]) -> Result<SphericalArea, SphericalPolygonError> {
+    try_spherical_polygon_area_from_excess(raw_spherical_polygon_excess(ring)?)
+}
+
+/// Same as [`try_spherical_polygon_area`], reading pre-normalized unit-sphere
+/// vertices directly to avoid re-running spherical trigonometry on shared vertices.
+pub fn try_spherical_polygon_area_from_units(
+    vertices: &[[f64; 3]],
+) -> Result<SphericalArea, SphericalPolygonError> {
+    let count = effective_ring_len(vertices.len(), |index| Ok(vertices[index]))?;
+    let ring = &vertices[..count];
+    if let Some((first_edge, second_edge)) = ring_has_self_intersection(ring) {
+        return Err(SphericalPolygonError::SelfIntersection {
+            first_edge,
+            second_edge,
+        });
+    }
+    try_spherical_polygon_area_from_excess(raw_spherical_polygon_excess_from_units(ring)?)
 }
 
 /// Validated spherical excess on the unit sphere, in steradians.
@@ -2370,4 +2423,77 @@ pub fn shift_longitudes_for_dateline_crossing(points: &[Point]) -> Vec<Point> {
             Point::new(shifted_lon, point.y)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod spherical_area_fast_tests {
+    use super::{
+        try_spherical_polygon_area, try_spherical_polygon_area_from_units, unit_from_lon_lat,
+        Point, SphericalPolygonError,
+    };
+
+    fn assert_area_matches_bit_exact(ring: &[Point]) {
+        let units: Vec<[f64; 3]> = ring
+            .iter()
+            .enumerate()
+            .map(|(i, p)| unit_from_lon_lat(i, p.x, p.y).unwrap())
+            .collect();
+        let expected = try_spherical_polygon_area(ring);
+        let actual = try_spherical_polygon_area_from_units(&units);
+        match (expected, actual) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.signed_minor_sr.to_bits(), b.signed_minor_sr.to_bits());
+                assert_eq!(a.minor_sr.to_bits(), b.minor_sr.to_bits());
+                assert_eq!(
+                    a.major_complement_sr.to_bits(),
+                    b.major_complement_sr.to_bits()
+                );
+                assert_eq!(a.oriented_left_sr.to_bits(), b.oriented_left_sr.to_bits());
+                assert_eq!(a.winding, b.winding);
+            }
+            (Err(ea), Err(eb)) => assert_eq!(ea, eb),
+            (ea, eb) => panic!("mismatch: {ea:?} vs {eb:?}"),
+        }
+    }
+
+    #[test]
+    fn from_units_matches_lonlat_bit_exact_and_detects_bowtie() {
+        let hex_ccw = vec![
+            Point::new(1.0, 0.0),
+            Point::new(0.5, 0.866),
+            Point::new(-0.5, 0.866),
+            Point::new(-1.0, 0.0),
+            Point::new(-0.5, -0.866),
+            Point::new(0.5, -0.866),
+        ];
+        assert_area_matches_bit_exact(&hex_ccw);
+        let mut hex_cw = hex_ccw.clone();
+        hex_cw.reverse();
+        assert_area_matches_bit_exact(&hex_cw);
+        let mut hex_closed = hex_ccw.clone();
+        hex_closed.push(hex_ccw[0]);
+        assert_area_matches_bit_exact(&hex_closed);
+
+        let bowtie = vec![
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 2.0),
+            Point::new(2.0, 0.0),
+            Point::new(0.0, 2.0),
+        ];
+        assert!(matches!(
+            try_spherical_polygon_area(&bowtie),
+            Err(SphericalPolygonError::SelfIntersection {
+                first_edge: 0,
+                second_edge: 2
+            })
+        ));
+        assert_area_matches_bit_exact(&bowtie);
+
+        let antipodal = vec![
+            Point::new(0.0, 0.0),
+            Point::new(180.0, 0.0),
+            Point::new(0.0, 1.0),
+        ];
+        assert_area_matches_bit_exact(&antipodal);
+    }
 }

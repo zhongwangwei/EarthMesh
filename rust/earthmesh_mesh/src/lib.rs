@@ -61,8 +61,8 @@ pub use edge_connectivity::{
 };
 mod edge_distance_angle;
 pub use edge_distance_angle::{
-    edge_distance_angle_from_lonlat_one_based, edge_distance_angle_one_based, plane_angle_signed,
-    EdgeDistanceAngleOutput,
+    edge_distance_angle_from_lonlat_i32_one_based, edge_distance_angle_from_lonlat_one_based,
+    edge_distance_angle_one_based, plane_angle_signed, EdgeDistanceAngleOutput,
 };
 mod edge_id_sort;
 pub use edge_id_sort::{edge_id_sort_one_based, EdgeIdSortOutput};
@@ -73,7 +73,8 @@ pub use edge_weights::{
 };
 mod mesh_vertex_ordering;
 pub use mesh_vertex_ordering::{
-    next_ccw_edge_candidate_slot, normalize_lon_m180_180, order_vertices_on_edge_one_based,
+    next_ccw_edge_candidate_slot, normalize_lon_m180_180,
+    order_vertices_on_edge_in_place_one_based, order_vertices_on_edge_one_based,
     should_swap_vertices_on_edge,
 };
 mod mesh_vertex_rotation;
@@ -84,8 +85,8 @@ pub use mesh_vertex_rotation::{
 };
 mod mesh_vertex_array_ordering;
 pub use mesh_vertex_array_ordering::{
-    order_vertex_arrays_for_vertex, order_vertex_arrays_one_based, OrderedVertexArrays,
-    OrderedVertexArraysOutput,
+    order_vertex_arrays_for_vertex, order_vertex_arrays_in_place_one_based,
+    order_vertex_arrays_one_based, OrderedVertexArrays, OrderedVertexArraysOutput,
 };
 mod mesh_cell_vertex_shared_edges;
 pub use mesh_cell_vertex_shared_edges::{
