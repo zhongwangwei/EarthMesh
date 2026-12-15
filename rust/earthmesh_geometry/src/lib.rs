@@ -245,8 +245,11 @@ fn raw_spherical_polygon_excess_by_index(
 ) -> Result<f64, SphericalPolygonError> {
     let count = effective_ring_len(original_len, unit_at)?;
     for index in 0..count {
-        let edge_dot = dot3(unit_at(index)?, unit_at((index + 1) % count)?);
-        if same_unit_vertex(unit_at(index)?, unit_at((index + 1) % count)?) {
+        let next = if index + 1 == count { 0 } else { index + 1 };
+        let a = unit_at(index)?;
+        let b = unit_at(next)?;
+        let edge_dot = dot3(a, b);
+        if same_unit_vertex(a, b) {
             return Err(SphericalPolygonError::DuplicateConsecutiveVertex {
                 start_vertex: index,
             });
@@ -290,7 +293,13 @@ fn raw_spherical_polygon_excess_from_units(
 }
 
 /// Whether ring edges `first` and `second` (not adjacent) share a point.
-fn ring_edges_touch(vertices: &[[f64; 3]], first: usize, second: usize) -> bool {
+fn ring_edges_touch_with_normals(
+    vertices: &[[f64; 3]],
+    first: usize,
+    second: usize,
+    normal1: [f64; 3],
+    normal2: [f64; 3],
+) -> bool {
     let on_minor_arc = |point: [f64; 3], start: [f64; 3], end: [f64; 3]| {
         let min_dot = dot3(start, end) - 1.0e-7;
         if dot3(point, start) < min_dot || dot3(point, end) < min_dot {
@@ -299,10 +308,9 @@ fn ring_edges_touch(vertices: &[[f64; 3]], first: usize, second: usize) -> bool 
         let total = angle3(start, end);
         (angle3(start, point) + angle3(point, end) - total).abs() <= 1.0e-10
     };
-    let first_next = (first + 1) % vertices.len();
-    let second_next = (second + 1) % vertices.len();
-    let normal1 = arc_normal(vertices[first], vertices[first_next]);
-    let normal2 = arc_normal(vertices[second], vertices[second_next]);
+    let n = vertices.len();
+    let first_next = if first + 1 == n { 0 } else { first + 1 };
+    let second_next = if second + 1 == n { 0 } else { second + 1 };
     let intersections = cross3(normal1, normal2);
     let intersection_norm = norm3(intersections);
     if intersection_norm > 64.0 * f64::EPSILON {
@@ -327,6 +335,16 @@ fn ring_edges_touch(vertices: &[[f64; 3]], first: usize, second: usize) -> bool 
     }
 }
 
+/// Whether ring edges `first` and `second` (not adjacent) share a point.
+fn ring_edges_touch(vertices: &[[f64; 3]], first: usize, second: usize) -> bool {
+    let n = vertices.len();
+    let first_next = if first + 1 == n { 0 } else { first + 1 };
+    let second_next = if second + 1 == n { 0 } else { second + 1 };
+    let normal1 = arc_normal(vertices[first], vertices[first_next]);
+    let normal2 = arc_normal(vertices[second], vertices[second_next]);
+    ring_edges_touch_with_normals(vertices, first, second, normal1, normal2)
+}
+
 /// The first pair of non-adjacent ring edges that share a point, in the
 /// order `(first, second)` with `first < second`.
 ///
@@ -339,12 +357,48 @@ fn ring_edges_touch(vertices: &[[f64; 3]], first: usize, second: usize) -> bool 
 fn ring_has_self_intersection(vertices: &[[f64; 3]]) -> Option<(usize, usize)> {
     let n = vertices.len();
     if n <= 12 {
+        let mut normals = [[0.0f64; 3]; 12];
+        let mut valid_normal = [false; 12];
+        let mut edge_dots = [0.0f64; 12];
+        for e in 0..n {
+            let next = if e + 1 == n { 0 } else { e + 1 };
+            let a = vertices[e];
+            let b = vertices[next];
+            edge_dots[e] = dot3(a, b);
+            let c = cross3(a, b);
+            let cn = norm3(c);
+            if cn > 1.0e-6 {
+                normals[e] = [c[0] / cn, c[1] / cn, c[2] / cn];
+                valid_normal[e] = true;
+            } else {
+                normals[e] = c;
+            }
+        }
         for first in 0..n {
+            let first_next = first + 1;
+            let n1 = normals[first];
+            let valid1 = valid_normal[first];
             for second in (first + 2)..n {
                 if first == 0 && second + 1 == n {
                     continue;
                 }
-                if ring_edges_touch(vertices, first, second) {
+                let second_next = if second + 1 == n { 0 } else { second + 1 };
+                if valid1 && edge_dots[second] > -0.99 {
+                    let d0 = dot3(n1, vertices[second]);
+                    let d1 = dot3(n1, vertices[second_next]);
+                    if (d0 > 1.0e-7 && d1 > 1.0e-7) || (d0 < -1.0e-7 && d1 < -1.0e-7) {
+                        continue;
+                    }
+                }
+                let n2 = normals[second];
+                if valid_normal[second] && edge_dots[first] > -0.99 {
+                    let e0 = dot3(n2, vertices[first]);
+                    let e1 = dot3(n2, vertices[first_next]);
+                    if (e0 > 1.0e-7 && e1 > 1.0e-7) || (e0 < -1.0e-7 && e1 < -1.0e-7) {
+                        continue;
+                    }
+                }
+                if ring_edges_touch_with_normals(vertices, first, second, n1, n2) {
                     return Some((first, second));
                 }
             }
@@ -843,6 +897,22 @@ pub fn cross_product_2d(p1: Point, p2: Point, p3: Point) -> f64 {
     (p2.x - p1.x) * (p3.y - p1.y) - (p2.y - p1.y) * (p3.x - p1.x)
 }
 
+/// Bit-exact companion to [`haversine_km`] reusing precomputed radian coordinates and `lat.cos()`.
+#[inline]
+pub fn haversine_km_from_rad_cos(
+    lon1_rad: f64,
+    lat1_rad: f64,
+    cos_lat1: f64,
+    lon2_rad: f64,
+    lat2_rad: f64,
+    cos_lat2: f64,
+) -> f64 {
+    let v = ((lat1_rad / 2.0 - lat2_rad / 2.0).sin().powi(2)
+        + cos_lat2 * cos_lat1 * (lon1_rad / 2.0 - lon2_rad / 2.0).sin().powi(2))
+    .clamp(0.0, 1.0);
+    EARTH_RADIUS_KM * 2.0 * v.sqrt().atan2((1.0 - v).sqrt())
+}
+
 /// Port of `MOD_Area_judge:haversine`.
 ///
 /// Inputs use the same convention as the Canonical `point_i(2)` arrays:
@@ -852,11 +922,7 @@ pub fn haversine_km(point_i: Point, point_c: Point) -> f64 {
     let py1 = point_i.y.to_radians();
     let px2 = point_c.x.to_radians();
     let py2 = point_c.y.to_radians();
-
-    let v = ((py1 / 2.0 - py2 / 2.0).sin().powi(2)
-        + py2.cos() * py1.cos() * (px1 / 2.0 - px2 / 2.0).sin().powi(2))
-    .clamp(0.0, 1.0);
-    EARTH_RADIUS_KM * 2.0 * v.sqrt().atan2((1.0 - v).sqrt())
+    haversine_km_from_rad_cos(px1, py1, py1.cos(), px2, py2, py2.cos())
 }
 
 /// Port of `MOD_Area_judge:is_point_in_circle`.
@@ -2495,5 +2561,74 @@ mod spherical_area_fast_tests {
             Point::new(0.0, 1.0),
         ];
         assert_area_matches_bit_exact(&antipodal);
+    }
+
+    #[test]
+    fn haversine_rad_cos_and_self_intersection_hemisphere_match_reference() {
+        use super::{
+            haversine_km, haversine_km_from_rad_cos, ring_edges_touch, ring_has_self_intersection,
+            unit_from_lon_lat,
+        };
+        let pairs = [
+            (Point::new(113.5, 22.3), Point::new(113.5003, 22.3002)),
+            (Point::new(179.99, -89.99), Point::new(-179.99, 89.99)),
+            (Point::new(-180.0, 0.0), Point::new(180.0, 0.0)),
+            (Point::new(0.0, 45.0), Point::new(12.345, -31.25)),
+        ];
+        for (a, b) in pairs {
+            let expected = haversine_km(a, b);
+            let lon1 = a.x.to_radians();
+            let lat1 = a.y.to_radians();
+            let lon2 = b.x.to_radians();
+            let lat2 = b.y.to_radians();
+            let actual = haversine_km_from_rad_cos(lon1, lat1, lat1.cos(), lon2, lat2, lat2.cos());
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+
+        // Verify ring_has_self_intersection (with hemisphere early reject) matches brute-force ring_edges_touch.
+        let cases = vec![
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(0.003, 0.0),
+                Point::new(0.0045, 0.0025),
+                Point::new(0.003, 0.005),
+                Point::new(0.0, 0.005),
+                Point::new(-0.0015, 0.0025),
+            ],
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(2.0, 2.0),
+                Point::new(2.0, 0.0),
+                Point::new(0.0, 2.0),
+                Point::new(1.0, -1.0),
+            ],
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(1.0, 0.0),
+                Point::new(1.0, 1.0),
+                Point::new(0.5, 0.0),
+                Point::new(0.0, 1.0),
+            ],
+        ];
+        for ring in cases {
+            let units: Vec<[f64; 3]> = ring
+                .iter()
+                .enumerate()
+                .map(|(i, p)| unit_from_lon_lat(i, p.x, p.y).unwrap())
+                .collect();
+            let mut expected = None;
+            'outer: for first in 0..units.len() {
+                for second in (first + 2)..units.len() {
+                    if first == 0 && second + 1 == units.len() {
+                        continue;
+                    }
+                    if ring_edges_touch(&units, first, second) {
+                        expected = Some((first, second));
+                        break 'outer;
+                    }
+                }
+            }
+            assert_eq!(ring_has_self_intersection(&units), expected);
+        }
     }
 }

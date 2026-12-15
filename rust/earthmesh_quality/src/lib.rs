@@ -11,8 +11,9 @@
 //! `earthmesh_quality` deliverable without churn (it already is one crate).
 
 use earthmesh_geometry::{
-    haversine_km, try_spherical_polygon_area, try_spherical_polygon_area_from_units, Point,
-    SphericalArea, SphericalPolygonError, SphericalWinding, EARTH_RADIUS_KM,
+    haversine_km, haversine_km_from_rad_cos, try_spherical_polygon_area,
+    try_spherical_polygon_area_from_units, Point, SphericalArea, SphericalPolygonError,
+    SphericalWinding, EARTH_RADIUS_KM,
 };
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -1088,10 +1089,13 @@ fn interior_angles_deg(ring: &[Point], winding: SphericalWinding) -> Vec<f64> {
         SphericalWinding::Clockwise => -1.0,
         SphericalWinding::Indeterminate => return Vec::new(),
     };
+    let mut prev_idx = n - 1;
     for i in 0..n {
-        let previous = xyz[(i + n - 1) % n];
+        let next_idx = if i + 1 < n { i + 1 } else { 0 };
+        let previous = xyz[prev_idx];
         let current = xyz[i];
-        let next = xyz[(i + 1) % n];
+        let next = xyz[next_idx];
+        prev_idx = i;
         let (Some(to_previous), Some(to_next)) = (
             tangent_toward(current, previous),
             tangent_toward(current, next),
@@ -1126,10 +1130,13 @@ fn interior_angle_stats_xyz(
     let mut min_angle = f64::INFINITY;
     let mut max_angle = f64::NEG_INFINITY;
     let mut max_dev = 0.0f64;
+    let mut prev_idx = n - 1;
     for i in 0..n {
-        let previous = xyz[(i + n - 1) % n];
+        let next_idx = if i + 1 < n { i + 1 } else { 0 };
+        let previous = xyz[prev_idx];
         let current = xyz[i];
-        let next = xyz[(i + 1) % n];
+        let next = xyz[next_idx];
+        prev_idx = i;
         let (Some(to_previous), Some(to_next)) = (
             tangent_toward(current, previous),
             tangent_toward(current, next),
@@ -1176,9 +1183,36 @@ fn interior_angle_stats(
 
 fn supports_local_shape_metrics_xyz(xyz: &[[f64; 3]]) -> bool {
     const MAX_LOCAL_EDGE_RAD: f64 = 15.0_f64.to_radians();
-    xyz.len() >= 3
-        && (0..xyz.len())
-            .all(|i| arc_length_unit_sphere(xyz[i], xyz[(i + 1) % xyz.len()]) <= MAX_LOCAL_EDGE_RAD)
+    // Exact monotonicity of 2*asin(chord/2) lets us decide nearly all edges
+    // from squared Euclidean chord length without sqrt/asin, falling back to
+    // exact arc_length_unit_sphere only in a tiny epsilon band around 15 deg.
+    let n = xyz.len();
+    if n < 3 {
+        return false;
+    }
+    let half_sin = (0.5 * MAX_LOCAL_EDGE_RAD).sin();
+    let max_chord = 2.0 * half_sin;
+    let safe_chord_sq_below = (max_chord - 1.0e-12) * (max_chord - 1.0e-12);
+    let safe_chord_sq_above = (max_chord + 1.0e-12) * (max_chord + 1.0e-12);
+    let mut j = 1usize;
+    for i in 0..n {
+        if j == n {
+            j = 0;
+        }
+        let a = xyz[i];
+        let b = xyz[j];
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        let chord_sq = dx * dx + dy * dy + dz * dz;
+        if chord_sq > safe_chord_sq_below
+            && (chord_sq > safe_chord_sq_above || arc_length_unit_sphere(a, b) > MAX_LOCAL_EDGE_RAD)
+        {
+            return false;
+        }
+        j += 1;
+    }
+    true
 }
 
 fn triangle_quality(lens: &[f64]) -> Option<(f64, f64)> {
@@ -1368,7 +1402,8 @@ pub fn audit_domain_publication(input: &QualityMeshInput) -> DomainPublicationAu
 
 const QUALITY_CELL_CHUNK: usize = 4096;
 
-#[derive(Default)]
+const SMALL_REFINE_LEVEL_SLOTS: usize = 16;
+
 struct ChunkQualitySummary {
     invalid_vertex_indices: usize,
     dangling_edges: usize,
@@ -1387,6 +1422,7 @@ struct ChunkQualitySummary {
     negative_area_cell_count: usize,
     local_shape_metric_sample_count: usize,
     local_shape_metric_excluded_cell_count: usize,
+    triangle_mesh_all_len3: bool,
     areas: Stat5Accumulator,
     edge_lengths_km: Stat5Accumulator,
     cell_edge_cvs: Stat5Accumulator,
@@ -1397,15 +1433,60 @@ struct ChunkQualitySummary {
     compactnesses: Stat5Accumulator,
     min_angle_deg: f64,
     max_angle_deg: f64,
-    refine_groups: std::collections::BTreeMap<Option<u32>, RefineLevelAccumulator>,
+    defect_cell_indices: Vec<usize>,
+    refine_none: Option<RefineLevelAccumulator>,
+    refine_small: [Option<RefineLevelAccumulator>; SMALL_REFINE_LEVEL_SLOTS],
+    refine_overflow: std::collections::BTreeMap<u32, RefineLevelAccumulator>,
 }
 
 impl ChunkQualitySummary {
     fn new() -> Self {
         Self {
+            invalid_vertex_indices: 0,
+            dangling_edges: 0,
+            invalid_cell_indices: 0,
+            abnormal_polygon_edge_count: 0,
+            triangle_cell_count: 0,
+            quadrilateral_cell_count: 0,
+            pentagon_cell_count: 0,
+            hexagon_cell_count: 0,
+            heptagon_cell_count: 0,
+            other_polygon_cell_count: 0,
+            non_finite_cell_count: 0,
+            self_intersection_count: 0,
+            invalid_polygon_count: 0,
+            zero_area_cell_count: 0,
+            negative_area_cell_count: 0,
+            local_shape_metric_sample_count: 0,
+            local_shape_metric_excluded_cell_count: 0,
+            triangle_mesh_all_len3: true,
+            areas: Stat5Accumulator::default(),
+            edge_lengths_km: Stat5Accumulator::default(),
+            cell_edge_cvs: Stat5Accumulator::default(),
+            angle_deviations_deg: Stat5Accumulator::default(),
+            triangle_etas: Stat5Accumulator::default(),
+            triangle_nsrs: Stat5Accumulator::default(),
+            aspects: Stat5Accumulator::default(),
+            compactnesses: Stat5Accumulator::default(),
             min_angle_deg: f64::INFINITY,
             max_angle_deg: f64::NEG_INFINITY,
-            ..Self::default()
+            defect_cell_indices: Vec::new(),
+            refine_none: None,
+            refine_small: std::array::from_fn(|_| None),
+            refine_overflow: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn refine_group_mut(&mut self, level: Option<u32>) -> &mut RefineLevelAccumulator {
+        match level {
+            None => self
+                .refine_none
+                .get_or_insert_with(RefineLevelAccumulator::default),
+            Some(l) if (l as usize) < SMALL_REFINE_LEVEL_SLOTS => {
+                self.refine_small[l as usize].get_or_insert_with(RefineLevelAccumulator::default)
+            }
+            Some(l) => self.refine_overflow.entry(l).or_default(),
         }
     }
 }
@@ -1462,11 +1543,16 @@ pub fn compute_with_options(
             let mut ring_buf = Vec::<Point>::with_capacity(16);
             let mut km_heap = Vec::<f64>::with_capacity(16);
             let mut xyz_scratch = Vec::<[f64; 3]>::with_capacity(16);
+            let mut rad_cos_scratch = Vec::<(f64, f64, f64)>::with_capacity(16);
+            let mut finite_scratch = Vec::<bool>::with_capacity(16);
+            const DEFECT_SLACK: f64 = 1.0e-9;
 
             for (offset, cell) in chunk.iter().enumerate() {
                 let ci = base + offset;
-                let group = summary.refine_groups.entry(cell.refine_level).or_default();
-                group.cell_count += 1;
+                let m = cell.vertices.len();
+                if m != 3 {
+                    summary.triangle_mesh_all_len3 = false;
+                }
 
                 let unique_vertices =
                     unique_vertex_count_fast(&cell.vertices).min(u16::MAX as usize) as u16;
@@ -1482,33 +1568,112 @@ pub fn compute_with_options(
                         _ => summary.other_polygon_cell_count += 1,
                     }
                 }
-                for &i in &cell.vertices {
-                    if i >= nv {
-                        summary.invalid_vertex_indices += 1;
-                    }
-                }
 
-                let m = cell.vertices.len();
+                // Single fused vertex fetch: validates bounds/finiteness, computes (lon_rad, lat_rad, cos_lat)
+                // once per vertex, and derives unit-sphere coordinates without re-indexing or re-evaluating trig.
                 let mut km_stack = [0.0f64; 16];
-                if m > 16 {
+                let mut xyz_stack = [[0.0; 3]; 16];
+                let mut rad_cos_stack = [(0.0f64, 0.0f64, 0.0f64); 16];
+                let mut finite_stack = [false; 16];
+                let mut all_indices_valid = true;
+                let mut all_xyz_valid = true;
+
+                if m <= 16 {
+                    for k in 0..m {
+                        let vi = cell.vertices[k];
+                        if vi >= nv {
+                            summary.invalid_vertex_indices += 1;
+                            all_indices_valid = false;
+                            all_xyz_valid = false;
+                            continue;
+                        }
+                        let p = input.vertices[vi];
+                        let finite = p.x.is_finite() && p.y.is_finite();
+                        finite_stack[k] = finite;
+                        if finite {
+                            let lon_rad = p.x.to_radians();
+                            let lat_rad = p.y.to_radians();
+                            let (sin_lon, cos_lon) = lon_rad.sin_cos();
+                            let (sin_lat, cos_lat) = lat_rad.sin_cos();
+                            rad_cos_stack[k] = (lon_rad, lat_rad, cos_lat);
+                            if (-90.0..=90.0).contains(&p.y) {
+                                xyz_stack[k] = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
+                            } else {
+                                all_xyz_valid = false;
+                            }
+                        } else {
+                            all_xyz_valid = false;
+                        }
+                    }
+                    for k in 0..m {
+                        let next_k = if k + 1 < m { k + 1 } else { 0 };
+                        let a = cell.vertices[k];
+                        let b = cell.vertices[next_k];
+                        if a >= nv || b >= nv || a == b {
+                            summary.dangling_edges += 1;
+                            continue;
+                        }
+                        if finite_stack[k] && finite_stack[next_k] {
+                            let (lon1, lat1, cos1) = rad_cos_stack[k];
+                            let (lon2, lat2, cos2) = rad_cos_stack[next_k];
+                            let len = haversine_km_from_rad_cos(lon1, lat1, cos1, lon2, lat2, cos2);
+                            summary.edge_lengths_km.push(len);
+                            km_stack[k] = len;
+                        }
+                    }
+                } else {
                     km_heap.clear();
                     km_heap.resize(m, 0.0);
-                }
-                for k in 0..m {
-                    let a = cell.vertices[k];
-                    let b = cell.vertices[(k + 1) % m];
-                    if a >= nv || b >= nv || a == b {
-                        summary.dangling_edges += 1;
-                        continue;
-                    }
-                    let (pa, pb) = (input.vertices[a], input.vertices[b]);
-                    if pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite()
-                    {
-                        let len = haversine_km(pa, pb);
-                        summary.edge_lengths_km.push(len);
-                        if m <= 16 {
-                            km_stack[k] = len;
+                    xyz_scratch.clear();
+                    rad_cos_scratch.clear();
+                    rad_cos_scratch.resize(m, (0.0, 0.0, 0.0));
+                    finite_scratch.clear();
+                    finite_scratch.resize(m, false);
+                    for k in 0..m {
+                        let vi = cell.vertices[k];
+                        if vi >= nv {
+                            summary.invalid_vertex_indices += 1;
+                            all_indices_valid = false;
+                            all_xyz_valid = false;
+                            continue;
+                        }
+                        let p = input.vertices[vi];
+                        let finite = p.x.is_finite() && p.y.is_finite();
+                        finite_scratch[k] = finite;
+                        if finite {
+                            let lon_rad = p.x.to_radians();
+                            let lat_rad = p.y.to_radians();
+                            let (sin_lon, cos_lon) = lon_rad.sin_cos();
+                            let (sin_lat, cos_lat) = lat_rad.sin_cos();
+                            rad_cos_scratch[k] = (lon_rad, lat_rad, cos_lat);
+                            if (-90.0..=90.0).contains(&p.y) {
+                                if all_xyz_valid {
+                                    xyz_scratch.push([
+                                        cos_lat * cos_lon,
+                                        cos_lat * sin_lon,
+                                        sin_lat,
+                                    ]);
+                                }
+                            } else {
+                                all_xyz_valid = false;
+                            }
                         } else {
+                            all_xyz_valid = false;
+                        }
+                    }
+                    for k in 0..m {
+                        let next_k = if k + 1 < m { k + 1 } else { 0 };
+                        let a = cell.vertices[k];
+                        let b = cell.vertices[next_k];
+                        if a >= nv || b >= nv || a == b {
+                            summary.dangling_edges += 1;
+                            continue;
+                        }
+                        if finite_scratch[k] && finite_scratch[next_k] {
+                            let (lon1, lat1, cos1) = rad_cos_scratch[k];
+                            let (lon2, lat2, cos2) = rad_cos_scratch[next_k];
+                            let len = haversine_km_from_rad_cos(lon1, lat1, cos1, lon2, lat2, cos2);
+                            summary.edge_lengths_km.push(len);
                             km_heap[k] = len;
                         }
                     }
@@ -1522,35 +1687,6 @@ pub fn compute_with_options(
                     }
                 }
 
-                let mut xyz_stack = [[0.0; 3]; 16];
-                let mut all_xyz_valid = true;
-                if m <= 16 {
-                    for (slot, &vi) in xyz_stack[..m].iter_mut().zip(&cell.vertices) {
-                        let Some(&p) = input.vertices.get(vi) else {
-                            all_xyz_valid = false;
-                            break;
-                        };
-                        if !p.x.is_finite() || !p.y.is_finite() || !(-90.0..=90.0).contains(&p.y) {
-                            all_xyz_valid = false;
-                            break;
-                        }
-                        *slot = lonlat_to_unit(p);
-                    }
-                } else {
-                    xyz_scratch.clear();
-                    for &vi in &cell.vertices {
-                        let Some(&p) = input.vertices.get(vi) else {
-                            all_xyz_valid = false;
-                            break;
-                        };
-                        if !p.x.is_finite() || !p.y.is_finite() || !(-90.0..=90.0).contains(&p.y) {
-                            all_xyz_valid = false;
-                            break;
-                        }
-                        xyz_scratch.push(lonlat_to_unit(p));
-                    }
-                }
-
                 let area_result = if all_xyz_valid {
                     let xyz: &[[f64; 3]] = if m <= 16 {
                         &xyz_stack[..m]
@@ -1560,6 +1696,7 @@ pub fn compute_with_options(
                     try_spherical_polygon_area_from_units(xyz)
                 } else {
                     if !fill_cell_ring(input, cell, &mut ring_buf) {
+                        summary.refine_group_mut(cell.refine_level).cell_count += 1;
                         continue;
                     }
                     try_spherical_polygon_area(&ring_buf)
@@ -1569,19 +1706,32 @@ pub fn compute_with_options(
                     Ok(area) => area,
                     Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => {
                         summary.non_finite_cell_count += 1;
+                        summary.refine_group_mut(cell.refine_level).cell_count += 1;
                         continue;
                     }
                     Err(SphericalPolygonError::SelfIntersection { .. }) => {
                         summary.self_intersection_count += 1;
                         summary.invalid_polygon_count += 1;
+                        if all_indices_valid {
+                            summary.defect_cell_indices.push(ci);
+                        }
+                        summary.refine_group_mut(cell.refine_level).cell_count += 1;
                         continue;
                     }
                     Err(SphericalPolygonError::DegenerateArea) => {
                         summary.zero_area_cell_count += 1;
+                        if all_indices_valid {
+                            summary.defect_cell_indices.push(ci);
+                        }
+                        summary.refine_group_mut(cell.refine_level).cell_count += 1;
                         continue;
                     }
                     Err(_) => {
                         summary.invalid_polygon_count += 1;
+                        if all_indices_valid {
+                            summary.defect_cell_indices.push(ci);
+                        }
+                        summary.refine_group_mut(cell.refine_level).cell_count += 1;
                         continue;
                     }
                 };
@@ -1591,12 +1741,15 @@ pub fn compute_with_options(
                 let area = spherical.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM;
                 if !area.is_finite() || area <= 1.0e-12 {
                     summary.zero_area_cell_count += 1;
+                    if all_indices_valid {
+                        summary.defect_cell_indices.push(ci);
+                    }
+                    summary.refine_group_mut(cell.refine_level).cell_count += 1;
                     continue;
                 }
 
                 scales[offset] = area.sqrt();
                 summary.areas.push(area);
-                group.areas.push(area);
 
                 let km_lens: &[f64] = if m <= 16 {
                     &km_stack[..m]
@@ -1605,12 +1758,22 @@ pub fn compute_with_options(
                 };
                 let emin = km_lens.iter().copied().fold(f64::INFINITY, f64::min);
                 let emax = km_lens.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut maybe_defect = false;
                 if emin > 0.0 {
-                    summary.aspects.push(emax / emin);
+                    let aspect_ratio = emax / emin;
+                    summary.aspects.push(aspect_ratio);
+                    if emin.is_finite()
+                        && emax.is_finite()
+                        && aspect_ratio > thresholds.aspect_ratio_warn - DEFECT_SLACK
+                    {
+                        maybe_defect = true;
+                    }
                 }
                 let edge_cv = Stat5::from_slice(km_lens).cv;
                 summary.cell_edge_cvs.push(edge_cv);
-                group.edge_cvs.push(edge_cv);
+                if edge_cv > thresholds.cell_edge_cv_warn - DEFECT_SLACK {
+                    maybe_defect = true;
+                }
 
                 let area_sr = area / (EARTH_RADIUS_KM * EARTH_RADIUS_KM);
                 let perimeter_rad = km_lens.iter().sum::<f64>() / EARTH_RADIUS_KM;
@@ -1640,25 +1803,54 @@ pub fn compute_with_options(
 
                 let ideal_deg =
                     (((m as f64 - 2.0) * std::f64::consts::PI + area_sr) / m as f64).to_degrees();
+                let mut ang_dev_opt = None;
                 if let Some((c_min, c_max, ang_dev)) =
                     interior_angle_stats_xyz(xyz, spherical.winding, ideal_deg)
                 {
                     summary.min_angle_deg = summary.min_angle_deg.min(c_min);
                     summary.max_angle_deg = summary.max_angle_deg.max(c_max);
                     summary.angle_deviations_deg.push(ang_dev);
-                    group.angle_deviations.push(ang_dev);
+                    ang_dev_opt = Some(ang_dev);
+                    if (c_min.is_finite()
+                        && (c_min < thresholds.min_angle_warn_deg + DEFECT_SLACK
+                            || (m == 3
+                                && c_min < thresholds.triangle_angle_window_deg.0 + DEFECT_SLACK)))
+                        || (m == 3
+                            && c_max.is_finite()
+                            && c_max > thresholds.triangle_angle_window_deg.1 - DEFECT_SLACK)
+                        || ang_dev > thresholds.angle_deviation_warn_deg - DEFECT_SLACK
+                    {
+                        maybe_defect = true;
+                    }
+                } else {
+                    maybe_defect = true;
+                }
+                if maybe_defect && all_indices_valid {
+                    summary.defect_cell_indices.push(ci);
                 }
 
+                let mut eta_nsr_opt = None;
                 if supports_local_shape_metrics_xyz(xyz) {
                     if let Some((eta, nsr)) = triangle_quality(km_lens) {
                         summary.local_shape_metric_sample_count += 1;
                         summary.triangle_etas.push(eta);
                         summary.triangle_nsrs.push(nsr);
-                        group.triangle_etas.push(eta);
-                        group.triangle_nsrs.push(nsr);
+                        eta_nsr_opt = Some((eta, nsr));
                     }
                 } else {
                     summary.local_shape_metric_excluded_cell_count += 1;
+                }
+
+                let group = summary.refine_group_mut(cell.refine_level);
+                group.cell_count += 1;
+                group.areas.push(area);
+                group.edge_cvs.push(edge_cv);
+                if let Some(ang_dev) = ang_dev_opt {
+                    group.angle_deviations.push(ang_dev);
+                }
+                if let Some((eta, nsr)) = eta_nsr_opt {
+                    group.triangle_etas.push(eta);
+                    group.triangle_nsrs.push(nsr);
                 }
             }
 
@@ -1676,6 +1868,8 @@ pub fn compute_with_options(
     let mut compactnesses = Stat5Accumulator::default();
     let mut min_angle = f64::INFINITY;
     let mut max_angle = f64::NEG_INFINITY;
+    let mut triangle_mesh_all_len3 = nc > 0;
+    let mut defect_cell_indices = Vec::new();
     let mut refine_groups: std::collections::BTreeMap<Option<u32>, RefineLevelAccumulator> =
         std::collections::BTreeMap::new();
 
@@ -1698,6 +1892,8 @@ pub fn compute_with_options(
         geom.local_shape_metric_sample_count += summary.local_shape_metric_sample_count;
         geom.local_shape_metric_excluded_cell_count +=
             summary.local_shape_metric_excluded_cell_count;
+        triangle_mesh_all_len3 &= summary.triangle_mesh_all_len3;
+        defect_cell_indices.extend(summary.defect_cell_indices);
 
         areas.merge(&summary.areas);
         edge_lengths_km.merge(&summary.edge_lengths_km);
@@ -1709,8 +1905,16 @@ pub fn compute_with_options(
         compactnesses.merge(&summary.compactnesses);
         min_angle = min_angle.min(summary.min_angle_deg);
         max_angle = max_angle.max(summary.max_angle_deg);
-        for (level, g) in summary.refine_groups {
-            refine_groups.entry(level).or_default().merge(g);
+        if let Some(g) = summary.refine_none {
+            refine_groups.entry(None).or_default().merge(g);
+        }
+        for (idx, acc_opt) in summary.refine_small.into_iter().enumerate() {
+            if let Some(g) = acc_opt {
+                refine_groups.entry(Some(idx as u32)).or_default().merge(g);
+            }
+        }
+        for (level, g) in summary.refine_overflow {
+            refine_groups.entry(Some(level)).or_default().merge(g);
         }
     }
 
@@ -1790,18 +1994,19 @@ pub fn compute_with_options(
         max_adj_ratio,
         transition_continuity_warning_count,
         isolated_refined_cell_count,
+        has_level_jump,
     ) = if options.derive_neighbors_from_edges {
         if nc == 0 {
-            (0, 0, 0, 0, 0.0f64, 0, 0)
+            (0, 0, 0, 0, 0.0f64, 0, 0, false)
         } else {
             let cell_flags: Vec<AtomicU8> =
                 (0..nc).into_par_iter().map(|_| AtomicU8::new(0)).collect();
-            let (max_adj_ratio, mut warn_pairs) = edge_table
+            let (max_adj_ratio, mut warn_pairs, has_level_jump) = edge_table
                 .edges
                 .par_chunks(4096)
                 .fold(
-                    || (0.0f64, Vec::<(u32, u32)>::new()),
-                    |(mut local_max, mut local_warn), chunk| {
+                    || (0.0f64, Vec::<(u32, u32)>::new(), false),
+                    |(mut local_max, mut local_warn, mut local_jump), chunk| {
                         for e in chunk {
                             match e.count() {
                                 0 | 1 => {}
@@ -1836,6 +2041,11 @@ pub fn compute_with_options(
                                     }
                                     let la = input.cells[c0].refine_level;
                                     let lb = input.cells[c1].refine_level;
+                                    if let (Some(a), Some(b)) = (la, lb) {
+                                        if a.abs_diff(b) > 1 {
+                                            local_jump = true;
+                                        }
+                                    }
                                     if let Some(a) = la {
                                         if a > 0 && !lb.is_some_and(|b| b < a) {
                                             set_cflag(&cell_flags, c0, CFLAG_NOT_ISOLATED_REFINED);
@@ -1860,21 +2070,43 @@ pub fn compute_with_options(
                                             );
                                         }
                                     }
+                                    for (idx, &a) in cells.iter().enumerate() {
+                                        let Some(la) = input
+                                            .cells
+                                            .get(a as usize)
+                                            .and_then(|c| c.refine_level)
+                                        else {
+                                            continue;
+                                        };
+                                        for &b in &cells[idx + 1..] {
+                                            if a == b {
+                                                continue;
+                                            }
+                                            if input
+                                                .cells
+                                                .get(b as usize)
+                                                .and_then(|c| c.refine_level)
+                                                .is_some_and(|lb| la.abs_diff(lb) > 1)
+                                            {
+                                                local_jump = true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        (local_max, local_warn)
+                        (local_max, local_warn, local_jump)
                     },
                 )
                 .reduce(
-                    || (0.0f64, Vec::new()),
-                    |(m1, mut w1), (m2, mut w2)| {
+                    || (0.0f64, Vec::new(), false),
+                    |(m1, mut w1, j1), (m2, mut w2, j2)| {
                         if w1.len() < w2.len() {
                             w2.extend(w1);
-                            (m1.max(m2), w2)
+                            (m1.max(m2), w2, j1 || j2)
                         } else {
                             w1.extend(w2);
-                            (m1.max(m2), w1)
+                            (m1.max(m2), w1, j1 || j2)
                         }
                     },
                 );
@@ -1920,10 +2152,11 @@ pub fn compute_with_options(
                 max_adj_ratio,
                 warn_cnt,
                 isolated_cnt,
+                has_level_jump,
             )
         }
     } else {
-        (0..nc)
+        let r = (0..nc)
             .into_par_iter()
             .fold(
                 || (0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
@@ -2091,8 +2324,16 @@ pub fn compute_with_options(
                         a.6 + b.6,
                     )
                 },
-            )
+            );
+        (r.0, r.1, r.2, r.3, r.4, r.5, r.6, false)
     };
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_quality: cmrc_timing phase=quality_derived_edge_scan elapsed_ms={}",
+            phase_started.elapsed().as_millis()
+        );
+        phase_started = Instant::now();
+    }
 
     topo.orphan_cell_count = orphan_cell_count;
     topo.neighbor_degree_mismatch_count = neighbor_degree_mismatch_count;
@@ -2106,24 +2347,50 @@ pub fn compute_with_options(
         .into_iter()
         .map(|(level, acc)| acc.finish(level))
         .collect();
-    let (gates, worst_cells, repair_cells, gate_verdict) =
-        evaluate(input, &geom, &topo, &refine_level_groups, thresholds);
+    let (gates, worst_cells, repair_cells, gate_verdict) = evaluate_with_candidates(
+        input,
+        &geom,
+        &topo,
+        &refine_level_groups,
+        thresholds,
+        Some((triangle_mesh_all_len3, &defect_cell_indices)),
+    );
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_quality: cmrc_timing phase=quality_evaluate_and_worst elapsed_ms={} candidates={}",
+            phase_started.elapsed().as_millis(),
+            defect_cell_indices.len()
+        );
+        phase_started = Instant::now();
+    }
 
     // Run the detailed topology validator and fold its worst severity into the
     // verdict (catastrophic connectivity = Fail; transition degradation = Warn).
     let validator = topology::MeshTopologyValidator::new(input);
     let topology_issues = if options.derive_neighbors_from_edges {
-        validator.validate_derived_topology_from_precomputed_with_known_orphans(
+        let none_level_cells = refine_level_groups
+            .iter()
+            .find(|g| g.refine_level.is_none())
+            .map_or(0, |g| g.cell_count);
+        let cell_basics_clean = topo.invalid_vertex_index_count == 0
+            && topo.dangling_edge_count == 0
+            && topo.abnormal_polygon_edge_count == 0
+            && (none_level_cells == 0 || none_level_cells == nc);
+        validator.validate_derived_topology_from_precomputed_with_known(
             &edge_table,
             &pre,
-            Some(orphan_cell_count),
+            topology::KnownDerivedValidationSummary {
+                cell_basics_clean,
+                orphan_cell_count: Some(orphan_cell_count),
+                has_transition_discontinuity: Some(has_level_jump),
+            },
         )
     } else {
         validator.validate_all_from_precomputed(&edge_table, &pre)
     };
     if timing_enabled {
         eprintln!(
-            "earthmesh_quality: cmrc_timing phase=quality_derived_and_validate elapsed_ms={}",
+            "earthmesh_quality: cmrc_timing phase=quality_topology_validate elapsed_ms={}",
             phase_started.elapsed().as_millis()
         );
     }
@@ -2460,12 +2727,13 @@ pub fn attach_hfield_diagnostics(
     report.hfield = Some(diagnostics);
 }
 
-fn evaluate(
+fn evaluate_with_candidates(
     input: &QualityMeshInput,
     geom: &GeometryMetrics,
     topo: &TopologyMetrics,
     refine_level_groups: &[RefineLevelQualitySummary],
     th: &QualityThresholds,
+    worst_candidates: Option<(bool, &[usize])>,
 ) -> (
     Vec<GateResult>,
     Vec<WorstCell>,
@@ -2731,48 +2999,53 @@ fn evaluate(
     let verdict = gates
         .iter()
         .fold(QualityLevel::Pass, |acc, g| acc.worse(g.level));
-    let (worst_cells, repair_cells) = collect_worst_cells(input, th);
+    let (worst_cells, repair_cells) = match worst_candidates {
+        Some((triangle_mesh, candidate_cells)) => {
+            collect_worst_cells_from_candidates(input, th, triangle_mesh, candidate_cells)
+        }
+        None => collect_worst_cells(input, th),
+    };
     (gates, worst_cells, repair_cells, verdict)
 }
 
-/// Worst cells: invalid rings first, then locally repairable shape defects.
-fn collect_worst_cells(
+fn score_worst_cell(
     input: &QualityMeshInput,
+    ci: usize,
+    th: &QualityThresholds,
+    triangle_mesh: bool,
+) -> Option<WorstCell> {
+    let cell = input.cells.get(ci)?;
+    let ring = cell_ring(input, cell)?;
+    let (metric, value, level) = match try_spherical_polygon_area(&ring) {
+        Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => return None,
+        Err(SphericalPolygonError::SelfIntersection { .. }) => {
+            ("self_intersection".to_string(), 1.0, QualityLevel::Fail)
+        }
+        Err(SphericalPolygonError::DegenerateArea) => {
+            ("zero_area".to_string(), 0.0, QualityLevel::Fail)
+        }
+        Err(_) => ("invalid_polygon".to_string(), 0.0, QualityLevel::Fail),
+        Ok(area) if area.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM <= 1.0e-12 => {
+            ("zero_area".to_string(), 0.0, QualityLevel::Fail)
+        }
+        Ok(area) => worst_local_shape_defect(&ring, area, th, triangle_mesh)?,
+    };
+    Some(WorstCell {
+        cell_index: ci,
+        refine_level: cell.refine_level,
+        centroid: centroid(&ring),
+        ring,
+        metric,
+        value,
+        level,
+    })
+}
+
+fn finalize_worst_and_repair(
+    input: &QualityMeshInput,
+    mut scored: Vec<WorstCell>,
     th: &QualityThresholds,
 ) -> (Vec<WorstCell>, Vec<WorstCell>) {
-    let triangle_mesh =
-        !input.cells.is_empty() && input.cells.iter().all(|cell| cell.vertices.len() == 3);
-    let mut scored: Vec<WorstCell> = input
-        .cells
-        .par_iter()
-        .enumerate()
-        .filter_map(|(ci, cell)| {
-            let ring = cell_ring(input, cell)?;
-            let (metric, value, level) = match try_spherical_polygon_area(&ring) {
-                Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => return None,
-                Err(SphericalPolygonError::SelfIntersection { .. }) => {
-                    ("self_intersection".to_string(), 1.0, QualityLevel::Fail)
-                }
-                Err(SphericalPolygonError::DegenerateArea) => {
-                    ("zero_area".to_string(), 0.0, QualityLevel::Fail)
-                }
-                Err(_) => ("invalid_polygon".to_string(), 0.0, QualityLevel::Fail),
-                Ok(area) if area.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM <= 1.0e-12 => {
-                    ("zero_area".to_string(), 0.0, QualityLevel::Fail)
-                }
-                Ok(area) => worst_local_shape_defect(&ring, area, th, triangle_mesh)?,
-            };
-            Some(WorstCell {
-                cell_index: ci,
-                refine_level: cell.refine_level,
-                centroid: centroid(&ring),
-                ring,
-                metric,
-                value,
-                level,
-            })
-        })
-        .collect();
     // Fail before Warn; within a level, compare threshold-normalized severity
     // so values with different units remain attributable.
     scored.sort_by(|a, b| {
@@ -2789,6 +3062,40 @@ fn collect_worst_cells(
         connected_repair_batch(input, &scored, th.repair_batch_limit, th.repair_level_cap);
     scored.truncate(th.worst_cells_limit);
     (scored, repair_cells)
+}
+
+fn collect_worst_cells_from_candidates(
+    input: &QualityMeshInput,
+    th: &QualityThresholds,
+    triangle_mesh: bool,
+    candidate_cells: &[usize],
+) -> (Vec<WorstCell>, Vec<WorstCell>) {
+    let scored: Vec<WorstCell> = if candidate_cells.len() >= 1024 {
+        candidate_cells
+            .par_iter()
+            .filter_map(|&ci| score_worst_cell(input, ci, th, triangle_mesh))
+            .collect()
+    } else {
+        candidate_cells
+            .iter()
+            .filter_map(|&ci| score_worst_cell(input, ci, th, triangle_mesh))
+            .collect()
+    };
+    finalize_worst_and_repair(input, scored, th)
+}
+
+/// Worst cells: invalid rings first, then locally repairable shape defects.
+fn collect_worst_cells(
+    input: &QualityMeshInput,
+    th: &QualityThresholds,
+) -> (Vec<WorstCell>, Vec<WorstCell>) {
+    let triangle_mesh =
+        !input.cells.is_empty() && input.cells.iter().all(|cell| cell.vertices.len() == 3);
+    let scored: Vec<WorstCell> = (0..input.cells.len())
+        .into_par_iter()
+        .filter_map(|ci| score_worst_cell(input, ci, th, triangle_mesh))
+        .collect();
+    finalize_worst_and_repair(input, scored, th)
 }
 
 fn worst_local_shape_defect(
@@ -4248,5 +4555,117 @@ mod tests {
             derived.topology_issues.len(),
             explicit.topology_issues.len()
         );
+    }
+
+    #[test]
+    fn fused_worst_cell_candidates_and_known_validation_match_reference() {
+        let vertices = vec![
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(0.5, 0.866_025_4),
+            Point::new(1.5, 0.866_025_4),
+            Point::new(1.0, 0.05),
+            Point::new(2.0, 0.05),
+            Point::new(1.05, 0.055),
+        ];
+        let cells = vec![
+            QualityCell {
+                vertices: vec![0, 1, 2],
+                neighbors: vec![1],
+                refine_level: Some(0),
+            },
+            QualityCell {
+                vertices: vec![1, 3, 2],
+                neighbors: vec![0, 2],
+                refine_level: Some(2),
+            },
+            QualityCell {
+                vertices: vec![1, 5, 4],
+                neighbors: vec![1, 3],
+                refine_level: Some(2),
+            },
+            QualityCell {
+                vertices: vec![4, 5, 6],
+                neighbors: vec![2],
+                refine_level: None,
+            },
+        ];
+        let input = QualityMeshInput { vertices, cells };
+        let th = QualityThresholds {
+            min_angle_warn_deg: 25.0,
+            triangle_angle_window_deg: (25.0, 115.0),
+            aspect_ratio_warn: 2.0,
+            ..Default::default()
+        };
+        let report = compute_with_options(
+            &input,
+            &th,
+            QualityComputationOptions {
+                derive_neighbors_from_edges: true,
+                ..Default::default()
+            },
+        );
+        let (_, ref_worst, ref_repair, _) = evaluate_with_candidates(
+            &input,
+            &report.geometry,
+            &report.topology,
+            &report.refine_level_groups,
+            &th,
+            None,
+        );
+        assert_eq!(report.worst_cells.len(), ref_worst.len());
+        for (a, b) in report.worst_cells.iter().zip(ref_worst.iter()) {
+            assert_eq!(a.cell_index, b.cell_index);
+            assert_eq!(a.metric, b.metric);
+            assert_eq!(a.level, b.level);
+            assert_eq!(a.value.to_bits(), b.value.to_bits());
+        }
+        assert_eq!(report.repair_cells.len(), ref_repair.len());
+        assert!(report
+            .topology_issues
+            .iter()
+            .any(|i| i.issue_type == topology::TopologyIssueType::TransitionDiscontinuity));
+        assert!(report
+            .topology_issues
+            .iter()
+            .any(|i| i.issue_type == topology::TopologyIssueType::InvalidRefinementLevel));
+
+        // Clean dual hexagon (~120 deg interior angles) must NOT trigger triangle_angle_window_deg
+        // candidate filtering when m != 3.
+        let mut hex_verts = Vec::with_capacity(6);
+        for k in 0..6 {
+            let ang = (k as f64) * std::f64::consts::FRAC_PI_3;
+            hex_verts.push(Point::new(0.1 * ang.cos(), 0.1 * ang.sin()));
+        }
+        let hex_input = QualityMeshInput {
+            vertices: hex_verts,
+            cells: vec![QualityCell {
+                vertices: vec![0, 1, 2, 3, 4, 5],
+                neighbors: Vec::new(),
+                refine_level: Some(0),
+            }],
+        };
+        let hex_th = QualityThresholds {
+            triangle_angle_window_deg: (30.0, 100.0),
+            ..Default::default()
+        };
+        let hex_report = compute_with_options(
+            &hex_input,
+            &hex_th,
+            QualityComputationOptions {
+                derive_neighbors_from_edges: true,
+                ..Default::default()
+            },
+        );
+        let (_, hex_ref_worst, _, _) = evaluate_with_candidates(
+            &hex_input,
+            &hex_report.geometry,
+            &hex_report.topology,
+            &hex_report.refine_level_groups,
+            &hex_th,
+            None,
+        );
+        assert!(hex_report.worst_cells.is_empty());
+        assert_eq!(hex_report.worst_cells.len(), hex_ref_worst.len());
     }
 }

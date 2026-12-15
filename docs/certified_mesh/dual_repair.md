@@ -622,3 +622,34 @@ Verified locally and on `7920ts` (`check_architecture.py` ✓, `cargo fmt --all 
      - **Peak physical RSS (`max_rss_kb`)**: `279,625,816 -> 279,008,988 KiB` (**`266.08 GiB`**, `35.5%` of `750 GiB` RAM, **`~0.769 KiB/cell`**); `mpas_build_full` steady at `317,787 ms` (`hwm=272,469.7 MiB`); total `wall_ms` `3,981,658 ms` (`66.36 min`) due to shared HDD RAID `/dev/sda1` writeback contention (`+815 s` across `mpas_write_netcdf_early` / `mpas_stream_weights` / `mpas_write_netcdf`).
 
 
+
+---
+
+## 31. v42 Single-Pass Fused Geometry Kernel, Candidate Defect Filtering & Zero-Rescan Derived Topology Validation
+
+1. **Zero-Drift Geometry & Admission Optimizations (3 Safe Rust Files)**:
+   - **Spherical geometry trig reuse & hemisphere early reject** ([`earthmesh_geometry/src/lib.rs`](../../rust/earthmesh_geometry/src/lib.rs)): added `haversine_km_from_rad_cos` reusing precomputed radians and $\cos(\text{lat})$; removed inner `% count` division from `raw_spherical_polygon_excess_by_index`; extracted shared `ring_edges_touch_with_normals` and added stack-based edge-normal hemisphere separation early rejection to `ring_has_self_intersection` (`n <= 12`); added `haversine_rad_cos_and_self_intersection_hemisphere_match_reference`.
+   - **Known-summary skip in derived topology validator** ([`earthmesh_quality/src/topology.rs`](../../rust/earthmesh_quality/src/topology.rs)): replaced single-orphan helper with `KnownDerivedValidationSummary { cell_basics_clean, orphan_cell_count, has_transition_discontinuity }` and `validate_derived_topology_from_precomputed_with_known`, skipping `validate_cell_basics_fused(false)`, `validate_orphan_cells_from_edges`, and `validate_transition_continuity_from_edges` whenever already proven clean in single-pass stats/edge scan while falling back deterministically if any issue exists.
+   - **Fused `quality_geom_cells` & candidate `worst_cells` filtering** ([`earthmesh_quality/src/lib.rs`](../../rust/earthmesh_quality/src/lib.rs)):
+     - Fused per-cell vertex load + `to_radians()` + `sin_cos()` feeding both `haversine_km_from_rad_cos` and unit-sphere `xyz`, eliminating redundant vertex reads and trig evaluations;
+     - Replaced `362.86M` per-cell `BTreeMap::entry` lookups in `ChunkQualitySummary` with `O(1)` stack slots (`refine_none`, `refine_small: [Option<RefineLevelAccumulator>; 16]`, overflow `BTreeMap`);
+     - Added squared-chord monotonic fast path in `supports_local_shape_metrics_xyz` (avoiding `sqrt`/`asin` outside a `±1e-12` epsilon band) and eliminated `% n` division in `interior_angle_stats_xyz`;
+     - Tracked conservative `defect_cell_indices` (using `DEFECT_SLACK = 1e-9` and strict `m == 3` gating for `triangle_angle_window_deg` so healthy dual hexagons/heptagons do not false-trigger) so `evaluate_with_candidates` calls shared `score_worst_cell` / `finalize_worst_and_repair` only on genuine defect candidates instead of rescanning the entire mesh;
+     - Checked adjacent `refine_level` jumps (`has_level_jump`) during the existing linear `derive_neighbors_from_edges` edge scan, split timing instrumentation into `quality_derived_edge_scan`, `quality_evaluate_and_worst` (`candidates={}`), and `quality_topology_validate`, and added `fused_worst_cell_candidates_and_known_validation_match_reference`.
+2. **Local Verification After Final Edit**:
+   - `cargo fmt --all --check`: pass; `python3 scripts/check_architecture.py`: pass; `cargo clippy -p earthmesh_geometry -p earthmesh_quality -p earthmesh_mesh -p earthmesh_delivery -p earthmesh_cli --all-targets -- -D warnings`: pass (`0` warnings).
+   - Unit & integration tests: `earthmesh_geometry` (`34+11+7`), `earthmesh_quality` (`72+27+2`), `earthmesh_delivery --lib` (`67`), `earthmesh_cli --lib project_quality` (`6`), `mpas_final_delivery` (`16`), `mpas_topology_validator` (`4`), `project_final_admission` (`8`) all passed (`0` failed).
+3. **`7920ts` Multi-Scale Parity & Head-to-Head Benchmarks vs `v41` (`32 CPUs`, `RAYON_NUM_THREADS=32`)**:
+   - **`global_sc_1km_n1024_l3` (`10,659,752` cells / `31,979,250` edges)**:
+     - Bit-exact parity (`ALL_5_EXACT_EQUAL=True`): all 5 verification JSONs match `v41` (`all_checks_passed=true`).
+     - `quality_geom_cells`: `1,558 -> 1,030 ms` (**`-33.9%`**); `quality_derived_edge_scan=35 ms`, `quality_evaluate_and_worst=0 ms (candidates=0)`, `quality_topology_validate=0 ms` (combined derived+validate `1,626 -> 35 ms`, **`46.5x`**); **`admission_quality_compute`**: `3,607 -> 1,462 ms` (**`-59.5%` / `2.47x`**); **`final_admission`**: `5,746 -> 3,522 ms` (**`-38.7%`**); `wall_ms`: `130,411 -> 127,796 ms`, `max_rss_kb`: `8,897,132 -> 8,907,496 KiB` (`8.49 GiB`).
+   - **`global_ocean_sc_n2048_l2` (`29,832,802` ocean cells / `59,875,261` vertices / `89,713,608` edges)**:
+     - Bit-exact parity (`ALL_5_EXACT_EQUAL=True`, `all_checks_passed=true`, `euler=-5545`).
+     - `quality_geom_cells`: `4,354 -> 2,797 ms` (**`-35.8%`**); `quality_derived_edge_scan=98 ms`, `quality_evaluate_and_worst=0 ms (candidates=0)`, `quality_topology_validate=0 ms` (`4,574 -> 98 ms`, **`46.7x`**); **`admission_quality_compute`**: `10,349 -> 4,317 ms` (**`-58.3%` / `2.40x`**); **`final_admission`**: `16,525 -> 11,670 ms` (**`-29.4%`**); `max_rss_kb`: `36,556,976 -> 36,488,560 KiB` (`34.80 GiB`); `wall_ms`: `301,401 -> 577,121 ms` (HDD RAID NetCDF writeback jitter `+136.3 s` in `model_delivery`).
+   - **`global_sc_320m_n6000_l2` (`362,858,076` cells / `725,716,148` vertices / `1,088,574,222` edges)**:
+     - Bit-exact parity (`ALL_5_EXACT_EQUAL=True`): all 5 JSON artifacts, `cdo sinfo` (`rc=0`), and `graph_info_head.txt` match `v41` (`verify_elapsed_s=607.48 s`, `all_checks_passed=true`).
+     - `quality_geom_cells`: `60,155 -> 33,713 ms` (**`-44.0%` / `1.78x`**); `quality_derived_edge_scan=1,160 ms`, `quality_evaluate_and_worst=0 ms (candidates=0)`, `quality_topology_validate=0 ms` (combined derived+validate `63,262 -> 1,160 ms`, **`-98.2%` / `54.5x`**).
+     - **`admission_quality_compute`**: `134,838 -> 47,527 ms` (**`-64.8%` / `-87.31 s` / `2.84x`**, HWM `162,582.8 -> 161,671.3 MiB`).
+     - **`final_admission`**: `208,245 -> 122,942 ms` (**`-41.0%` / `-85.30 s` / `2.05 min`**).
+     - End-to-end `wall_ms`: `3,981,658 -> 3,199,227 ms` (**`53.32 min`**), `max_rss_kb`: `279,434,976 KiB` (**`266.49 GiB`**, `35.5%` of `750 GiB` RAM, **`mpas_build_full=327,942 ms`**, `hwm=272,885.7 MiB`).
+- **Next (`v43`)**: `admission_quality_compute` is now down to `47.5 s` (`1.5%` of `53.3 min`). Remaining CPU hotspots at `362.86M` sit in `mpas_build_full` (`327.9 s`: `get_edge=69.4 s`, `build_area=67.3 s`, `build_edge_angle=58.0 s`) and `certified_construction` (`655.3 s`), alongside `mpas_stream_weights` (`1,218.4 s`) + NetCDF4 writeback (`564.8 s`) on HDD RAID.

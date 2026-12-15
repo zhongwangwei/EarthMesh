@@ -3177,36 +3177,54 @@ impl<'a> MeshTopologyValidator<'a> {
         edges: &CompactEdgeTable,
         pre: &PrecomputedTopology,
     ) -> Vec<TopologyIssue> {
-        self.validate_derived_topology_from_precomputed_with_known_orphans(edges, pre, None)
+        self.validate_derived_topology_from_precomputed_with_known(
+            edges,
+            pre,
+            KnownDerivedValidationSummary::default(),
+        )
     }
 
-    pub(crate) fn validate_derived_topology_from_precomputed_with_known_orphans(
+    pub(crate) fn validate_derived_topology_from_precomputed_with_known(
         &self,
         edges: &CompactEdgeTable,
         pre: &PrecomputedTopology,
-        known_orphan_count: Option<usize>,
+        known: KnownDerivedValidationSummary,
     ) -> Vec<TopologyIssue> {
-        let basic = self.validate_cell_basics_fused(false);
-        let mut all = basic.indices;
-        all.extend(basic.dangling);
+        let mut all = if known.cell_basics_clean {
+            Vec::new()
+        } else {
+            let basic = self.validate_cell_basics_fused(false);
+            let mut cell_issues = basic.indices;
+            cell_issues.extend(basic.dangling);
+            cell_issues.extend(basic.incidence);
+            cell_issues.extend(basic.poly_counts);
+            cell_issues.extend(basic.levels);
+            cell_issues
+        };
         if pre.duplicate_edge_count > 0 {
             all.extend(self.validate_duplicate_edges_from_edges(edges));
         }
         if pre.misoriented_shared_edge_count > 0 {
             all.extend(self.validate_shared_edge_orientation_from_edges(edges));
         }
-        all.extend(basic.incidence);
-        all.extend(basic.poly_counts);
-        if known_orphan_count != Some(0) {
+        if known.orphan_cell_count != Some(0) {
             all.extend(self.validate_orphan_cells_from_edges(edges));
         }
-        all.extend(basic.levels);
-        all.extend(self.validate_transition_continuity_from_edges(edges));
+        if known.has_transition_discontinuity != Some(false) {
+            all.extend(self.validate_transition_continuity_from_edges(edges));
+        }
         all.extend(self.validate_connected_components_count(pre.components));
         all.extend(self.validate_non_manifold_vertex_fans_list(&pre.non_manifold_fans));
         all.extend(self.validate_boundary_contract_from_precomputed(edges, pre));
         all
     }
+}
+
+#[derive(Default)]
+pub(crate) struct KnownDerivedValidationSummary {
+    pub cell_basics_clean: bool,
+    pub orphan_cell_count: Option<usize>,
+    pub has_transition_discontinuity: Option<bool>,
 }
 
 struct FusedCellBasicIssues {
