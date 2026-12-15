@@ -15,6 +15,20 @@ use earthmesh_geometry::{
     SphericalArea, SphericalPolygonError, SphericalWinding, EARTH_RADIUS_KM,
 };
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
+
+const CFLAG_HAS_OTHER_CELL: u8 = 1 << 0;
+const CFLAG_SELF_EDGE: u8 = 1 << 1;
+const CFLAG_HAS_DERIVED_NB: u8 = 1 << 2;
+const CFLAG_NOT_ISOLATED_REFINED: u8 = 1 << 3;
+
+#[inline]
+fn set_cflag(cell_flags: &[AtomicU8], ci: usize, bits: u8) {
+    if (cell_flags[ci].load(Ordering::Relaxed) & bits) != bits {
+        cell_flags[ci].fetch_or(bits, Ordering::Relaxed);
+    }
+}
 
 pub mod coupling;
 pub mod domain;
@@ -1424,6 +1438,8 @@ pub fn compute_with_options(
     thresholds: &QualityThresholds,
     options: QualityComputationOptions,
 ) -> MeshQualityReport {
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let mut phase_started = Instant::now();
     let mut geom = GeometryMetrics {
         cell_count: input.cells.len(),
         vertex_count: input.vertices.len(),
@@ -1434,14 +1450,15 @@ pub fn compute_with_options(
     let nv = input.vertices.len();
     let nc = input.cells.len();
 
-    let chunk_results: Vec<(ChunkQualitySummary, Vec<f64>)> = input
+    let mut cell_scales = vec![f64::NAN; nc];
+    let chunk_results: Vec<ChunkQualitySummary> = input
         .cells
         .par_chunks(QUALITY_CELL_CHUNK)
+        .zip(cell_scales.par_chunks_mut(QUALITY_CELL_CHUNK))
         .enumerate()
-        .map(|(chunk_idx, chunk)| {
+        .map(|(chunk_idx, (chunk, scales))| {
             let base = chunk_idx * QUALITY_CELL_CHUNK;
             let mut summary = ChunkQualitySummary::new();
-            let mut scales = vec![f64::NAN; chunk.len()];
             let mut ring_buf = Vec::<Point>::with_capacity(16);
             let mut km_heap = Vec::<f64>::with_capacity(16);
             let mut xyz_scratch = Vec::<[f64; 3]>::with_capacity(16);
@@ -1645,7 +1662,7 @@ pub fn compute_with_options(
                 }
             }
 
-            (summary, scales)
+            summary
         })
         .collect();
 
@@ -1657,14 +1674,12 @@ pub fn compute_with_options(
     let mut triangle_nsrs = Stat5Accumulator::default();
     let mut aspects = Stat5Accumulator::default();
     let mut compactnesses = Stat5Accumulator::default();
-    let mut cell_scales = Vec::with_capacity(nc);
     let mut min_angle = f64::INFINITY;
     let mut max_angle = f64::NEG_INFINITY;
     let mut refine_groups: std::collections::BTreeMap<Option<u32>, RefineLevelAccumulator> =
         std::collections::BTreeMap::new();
 
-    for (summary, scales) in chunk_results {
-        cell_scales.extend(scales);
+    for summary in chunk_results {
         topo.abnormal_polygon_edge_count += summary.abnormal_polygon_edge_count;
         topo.triangle_cell_count += summary.triangle_cell_count;
         topo.quadrilateral_cell_count += summary.quadrilateral_cell_count;
@@ -1699,7 +1714,23 @@ pub fn compute_with_options(
         }
     }
 
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_quality: cmrc_timing phase=quality_geom_cells elapsed_ms={}",
+            phase_started.elapsed().as_millis()
+        );
+        phase_started = Instant::now();
+    }
+
     let edge_table = topology::CompactEdgeTable::build(input);
+
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_quality: cmrc_timing phase=quality_edge_table elapsed_ms={}",
+            phase_started.elapsed().as_millis()
+        );
+        phase_started = Instant::now();
+    }
 
     geom.edge_count = edge_table.len();
     geom.cell_area = areas.finish();
@@ -1728,23 +1759,19 @@ pub fn compute_with_options(
 
     let pre = topology::PrecomputedTopology::compute(input, &edge_table);
 
-    topo.duplicate_edge_count = edge_table
-        .edges
-        .par_iter()
-        .filter(|e| e.count() > 2)
-        .count();
-    topo.boundary_edge_count = edge_table
-        .edges
-        .par_iter()
-        .filter(|e| e.count() == 1)
-        .count();
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_quality: cmrc_timing phase=quality_precomputed_topo elapsed_ms={}",
+            phase_started.elapsed().as_millis()
+        );
+        phase_started = Instant::now();
+    }
+
+    topo.duplicate_edge_count = pre.duplicate_edge_count;
+    topo.boundary_edge_count = pre.boundary.edge_count;
     topo.boundary_loop_count = pre.boundary.loops.len();
     topo.boundary_vertex_degree_violation_count = pre.boundary.invalid_vertex_degrees.len();
-    topo.misoriented_shared_edge_count = edge_table
-        .edges
-        .par_iter()
-        .filter(|e| e.same_direction())
-        .count();
+    topo.misoriented_shared_edge_count = pre.misoriented_shared_edge_count;
     topo.euler_characteristic = pre.euler;
     topo.expected_euler_characteristic = options.expected_euler_characteristic;
     topo.euler_characteristic_mismatch_count = usize::from(
@@ -1763,247 +1790,309 @@ pub fn compute_with_options(
         max_adj_ratio,
         transition_continuity_warning_count,
         isolated_refined_cell_count,
-    ) = (0..nc)
-        .into_par_iter()
-        .fold(
-            || (0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
-            |mut acc, ci| {
-                let cell = &input.cells[ci];
-                let m = cell.vertices.len();
-
-                // orphan cells: share no edge with any other cell
-                if m >= 3 {
-                    let shares = (0..m).any(|k| {
-                        let a = cell.vertices[k];
-                        let b = cell.vertices[(k + 1) % m];
-                        a < nv
-                            && b < nv
-                            && a != b
-                            && edge_table
-                                .get(a, b)
-                                .is_some_and(|e| edge_table.entry_has_other_cell(e, ci))
-                    });
-                    if !shares {
-                        acc.0 += 1;
-                    }
-                }
-
-                if options.derive_neighbors_from_edges {
-                    if m >= 3 {
-                        let mut derived_stack = [0usize; 16];
-                        let mut derived_heap = Vec::new();
-                        let mut dlen = 0usize;
-                        let mut self_edge_count = 0usize;
-                        for k in 0..m {
-                            let a = cell.vertices[k];
-                            let b = cell.vertices[(k + 1) % m];
-                            if a >= nv || b >= nv || a == b {
-                                continue;
-                            }
-                            let Some(entry) = edge_table.get(a, b) else {
-                                continue;
-                            };
-                            if entry.count() == 2 {
-                                if entry.first_cell == entry.second_cell {
-                                    self_edge_count += 1;
-                                    continue;
-                                }
-                                let other = if entry.first_cell as usize == ci {
-                                    entry.second_cell as usize
-                                } else {
-                                    entry.first_cell as usize
-                                };
-                                if m <= 16 {
-                                    if !derived_stack[..dlen].contains(&other) {
-                                        derived_stack[dlen] = other;
-                                        dlen += 1;
+    ) = if options.derive_neighbors_from_edges {
+        if nc == 0 {
+            (0, 0, 0, 0, 0.0f64, 0, 0)
+        } else {
+            let cell_flags: Vec<AtomicU8> =
+                (0..nc).into_par_iter().map(|_| AtomicU8::new(0)).collect();
+            let (max_adj_ratio, mut warn_pairs) = edge_table
+                .edges
+                .par_chunks(4096)
+                .fold(
+                    || (0.0f64, Vec::<(u32, u32)>::new()),
+                    |(mut local_max, mut local_warn), chunk| {
+                        for e in chunk {
+                            match e.count() {
+                                0 | 1 => {}
+                                2 => {
+                                    let c0 = e.first_cell as usize;
+                                    let c1 = e.second_cell() as usize;
+                                    if c0 == c1 {
+                                        set_cflag(&cell_flags, c0, CFLAG_SELF_EDGE);
+                                        continue;
                                     }
-                                } else if !derived_heap.contains(&other) {
-                                    derived_heap.push(other);
+                                    set_cflag(
+                                        &cell_flags,
+                                        c0,
+                                        CFLAG_HAS_OTHER_CELL | CFLAG_HAS_DERIVED_NB,
+                                    );
+                                    set_cflag(
+                                        &cell_flags,
+                                        c1,
+                                        CFLAG_HAS_OTHER_CELL | CFLAG_HAS_DERIVED_NB,
+                                    );
+                                    let (lo, hi) = if c0 < c1 { (c0, c1) } else { (c1, c0) };
+                                    if input.cells[lo].vertices.len() >= 3 {
+                                        let (here, there) = (cell_scales[lo], cell_scales[hi]);
+                                        if here.is_finite() && there.is_finite() {
+                                            let ratio = here.max(there) / here.min(there);
+                                            local_max = local_max.max(ratio);
+                                            if ratio > thresholds.max_adjacent_resolution_ratio_warn
+                                            {
+                                                local_warn.push((lo as u32, hi as u32));
+                                            }
+                                        }
+                                    }
+                                    let la = input.cells[c0].refine_level;
+                                    let lb = input.cells[c1].refine_level;
+                                    if let Some(a) = la {
+                                        if a > 0 && !lb.is_some_and(|b| b < a) {
+                                            set_cflag(&cell_flags, c0, CFLAG_NOT_ISOLATED_REFINED);
+                                        }
+                                    }
+                                    if let Some(b) = lb {
+                                        if b > 0 && !la.is_some_and(|a| a < b) {
+                                            set_cflag(&cell_flags, c1, CFLAG_NOT_ISOLATED_REFINED);
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if self_edge_count > 0 {
-                            acc.3 += 1;
-                        }
-                        let derived: &[usize] = if m <= 16 {
-                            &derived_stack[..dlen]
-                        } else {
-                            &derived_heap
-                        };
-                        for &nb in derived {
-                            if nb > ci {
-                                let (here, there) = (cell_scales[ci], cell_scales[nb]);
-                                if here.is_finite() && there.is_finite() {
-                                    let ratio = here.max(there) / here.min(there);
-                                    acc.4 = acc.4.max(ratio);
-                                    if ratio > thresholds.max_adjacent_resolution_ratio_warn {
-                                        acc.5 += 1;
+                                n => {
+                                    let start = e.overflow_start() as usize;
+                                    let cells =
+                                        &edge_table.overflow_cells[start..start + n as usize];
+                                    if cells.iter().any(|&c| c != cells[0]) {
+                                        for &c in cells {
+                                            set_cflag(
+                                                &cell_flags,
+                                                c as usize,
+                                                CFLAG_HAS_OTHER_CELL,
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                        if let Some(la) = cell.refine_level {
-                            if la > 0
-                                && !derived.is_empty()
-                                && derived.iter().all(|&nb| {
-                                    input
-                                        .cells
-                                        .get(nb)
-                                        .and_then(|c| c.refine_level)
-                                        .map(|lb| lb < la)
-                                        .unwrap_or(false)
-                                })
-                            {
-                                acc.6 += 1;
-                            }
-                        }
-                    }
-                    return acc;
-                }
-
-                // Closed-cell adjacency sanity
-                if m >= 3 {
-                    let mismatch = if m <= 16 && cell.neighbors.len() <= 16 {
-                        let mut derived = [0usize; 16];
-                        let mut dlen = 0usize;
-                        let mut closed = true;
-                        for k in 0..m {
-                            let a = cell.vertices[k];
-                            let b = cell.vertices[(k + 1) % m];
-                            if a >= nv || b >= nv || a == b {
-                                closed = false;
-                                break;
-                            }
-                            let Some(entry) = edge_table.get(a, b) else {
-                                closed = false;
-                                break;
-                            };
-                            let Some(other) = edge_table.entry_single_other_cell(entry, ci) else {
-                                closed = false;
-                                break;
-                            };
-                            if !derived[..dlen].contains(&other) {
-                                derived[dlen] = other;
-                                dlen += 1;
-                            }
-                        }
-                        if closed {
-                            derived[..dlen].sort_unstable();
-                            let mut declared = [0usize; 16];
-                            let mut nlen = 0usize;
-                            for &nb in &cell.neighbors {
-                                if nb < nc && nb != ci {
-                                    declared[nlen] = nb;
-                                    nlen += 1;
-                                }
-                            }
-                            declared[..nlen].sort_unstable();
-                            let mut dedup_len = 0usize;
-                            for i in 0..nlen {
-                                if dedup_len == 0 || declared[i] != declared[dedup_len - 1] {
-                                    declared[dedup_len] = declared[i];
-                                    dedup_len += 1;
-                                }
-                            }
-                            declared[..dedup_len] != derived[..dlen]
-                        } else {
-                            false
-                        }
-                    } else {
-                        let mut derived = Vec::new();
-                        let mut closed = true;
-                        for k in 0..m {
-                            let a = cell.vertices[k];
-                            let b = cell.vertices[(k + 1) % m];
-                            if a >= nv || b >= nv || a == b {
-                                closed = false;
-                                break;
-                            }
-                            let Some(entry) = edge_table.get(a, b) else {
-                                closed = false;
-                                break;
-                            };
-                            let Some(other) = edge_table.entry_single_other_cell(entry, ci) else {
-                                closed = false;
-                                break;
-                            };
-                            if !derived.contains(&other) {
-                                derived.push(other);
-                            }
-                        }
-                        if closed {
-                            derived.sort_unstable();
-                            let mut declared: Vec<usize> = cell
-                                .neighbors
-                                .iter()
-                                .copied()
-                                .filter(|&nb| nb < nc && nb != ci)
-                                .collect();
-                            declared.sort_unstable();
-                            declared.dedup();
-                            declared != derived
-                        } else {
-                            false
-                        }
-                    };
-                    if mismatch {
-                        acc.1 += 1;
-                    }
-                }
-
-                // Neighbor reciprocity plus the physical resolution jump across each shared edge.
-                for &nb in &cell.neighbors {
-                    if nb >= nc {
-                        continue;
-                    }
-                    if !input.cells[nb].neighbors.contains(&ci) {
-                        acc.2 += 1;
-                    }
-                    if nb > ci {
-                        let (here, there) = (cell_scales[ci], cell_scales[nb]);
-                        if here.is_finite() && there.is_finite() {
-                            let ratio = here.max(there) / here.min(there);
-                            acc.4 = acc.4.max(ratio);
-                            if ratio > thresholds.max_adjacent_resolution_ratio_warn {
-                                acc.5 += 1;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(la) = cell.refine_level {
-                    if la > 0
-                        && !cell.neighbors.is_empty()
-                        && cell.neighbors.iter().all(|&nb| {
-                            input
-                                .cells
-                                .get(nb)
-                                .and_then(|c| c.refine_level)
-                                .map(|lb| lb < la)
-                                .unwrap_or(false)
-                        })
-                    {
-                        acc.6 += 1;
-                    }
-                }
-                acc
-            },
-        )
-        .reduce(
-            || (0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
-            |a, b| {
-                (
-                    a.0 + b.0,
-                    a.1 + b.1,
-                    a.2 + b.2,
-                    a.3 + b.3,
-                    a.4.max(b.4),
-                    a.5 + b.5,
-                    a.6 + b.6,
+                        (local_max, local_warn)
+                    },
                 )
-            },
-        );
+                .reduce(
+                    || (0.0f64, Vec::new()),
+                    |(m1, mut w1), (m2, mut w2)| {
+                        if w1.len() < w2.len() {
+                            w2.extend(w1);
+                            (m1.max(m2), w2)
+                        } else {
+                            w1.extend(w2);
+                            (m1.max(m2), w1)
+                        }
+                    },
+                );
+            if !warn_pairs.is_empty() {
+                warn_pairs.par_sort_unstable();
+                warn_pairs.dedup();
+            }
+            let warn_cnt = warn_pairs.len();
+            let (orphan_cnt, self_edge_cells, isolated_cnt) = (0..nc)
+                .into_par_iter()
+                .fold(
+                    || (0usize, 0usize, 0usize),
+                    |mut acc, ci| {
+                        let cell = &input.cells[ci];
+                        if cell.vertices.len() < 3 {
+                            return acc;
+                        }
+                        let f = cell_flags[ci].load(Ordering::Relaxed);
+                        if (f & CFLAG_HAS_OTHER_CELL) == 0 {
+                            acc.0 += 1;
+                        }
+                        if (f & CFLAG_SELF_EDGE) != 0 {
+                            acc.1 += 1;
+                        }
+                        if (f & CFLAG_HAS_DERIVED_NB) != 0
+                            && (f & CFLAG_NOT_ISOLATED_REFINED) == 0
+                            && cell.refine_level.is_some_and(|la| la > 0)
+                        {
+                            acc.2 += 1;
+                        }
+                        acc
+                    },
+                )
+                .reduce(
+                    || (0usize, 0usize, 0usize),
+                    |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                );
+            (
+                orphan_cnt,
+                0,
+                0,
+                self_edge_cells,
+                max_adj_ratio,
+                warn_cnt,
+                isolated_cnt,
+            )
+        }
+    } else {
+        (0..nc)
+            .into_par_iter()
+            .fold(
+                || (0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
+                |mut acc, ci| {
+                    let cell = &input.cells[ci];
+                    let m = cell.vertices.len();
+
+                    // orphan cells: share no edge with any other cell
+                    if m >= 3 {
+                        let shares = (0..m).any(|k| {
+                            let a = cell.vertices[k];
+                            let b = cell.vertices[(k + 1) % m];
+                            a < nv
+                                && b < nv
+                                && a != b
+                                && edge_table
+                                    .get(a, b)
+                                    .is_some_and(|e| edge_table.entry_has_other_cell(e, ci))
+                        });
+                        if !shares {
+                            acc.0 += 1;
+                        }
+                    }
+
+                    // Closed-cell adjacency sanity
+                    if m >= 3 {
+                        let mismatch = if m <= 16 && cell.neighbors.len() <= 16 {
+                            let mut derived = [0usize; 16];
+                            let mut dlen = 0usize;
+                            let mut closed = true;
+                            for k in 0..m {
+                                let a = cell.vertices[k];
+                                let b = cell.vertices[(k + 1) % m];
+                                if a >= nv || b >= nv || a == b {
+                                    closed = false;
+                                    break;
+                                }
+                                let Some(entry) = edge_table.get(a, b) else {
+                                    closed = false;
+                                    break;
+                                };
+                                let Some(other) = edge_table.entry_single_other_cell(entry, ci)
+                                else {
+                                    closed = false;
+                                    break;
+                                };
+                                if !derived[..dlen].contains(&other) {
+                                    derived[dlen] = other;
+                                    dlen += 1;
+                                }
+                            }
+                            if closed {
+                                derived[..dlen].sort_unstable();
+                                let mut declared = [0usize; 16];
+                                let mut nlen = 0usize;
+                                for &nb in &cell.neighbors {
+                                    if nb < nc && nb != ci {
+                                        declared[nlen] = nb;
+                                        nlen += 1;
+                                    }
+                                }
+                                declared[..nlen].sort_unstable();
+                                let mut dedup_len = 0usize;
+                                for i in 0..nlen {
+                                    if dedup_len == 0 || declared[i] != declared[dedup_len - 1] {
+                                        declared[dedup_len] = declared[i];
+                                        dedup_len += 1;
+                                    }
+                                }
+                                declared[..dedup_len] != derived[..dlen]
+                            } else {
+                                false
+                            }
+                        } else {
+                            let mut derived = Vec::new();
+                            let mut closed = true;
+                            for k in 0..m {
+                                let a = cell.vertices[k];
+                                let b = cell.vertices[(k + 1) % m];
+                                if a >= nv || b >= nv || a == b {
+                                    closed = false;
+                                    break;
+                                }
+                                let Some(entry) = edge_table.get(a, b) else {
+                                    closed = false;
+                                    break;
+                                };
+                                let Some(other) = edge_table.entry_single_other_cell(entry, ci)
+                                else {
+                                    closed = false;
+                                    break;
+                                };
+                                if !derived.contains(&other) {
+                                    derived.push(other);
+                                }
+                            }
+                            if closed {
+                                derived.sort_unstable();
+                                let mut declared: Vec<usize> = cell
+                                    .neighbors
+                                    .iter()
+                                    .copied()
+                                    .filter(|&nb| nb < nc && nb != ci)
+                                    .collect();
+                                declared.sort_unstable();
+                                declared.dedup();
+                                declared != derived
+                            } else {
+                                false
+                            }
+                        };
+                        if mismatch {
+                            acc.1 += 1;
+                        }
+                    }
+
+                    // Neighbor reciprocity plus the physical resolution jump across each shared edge.
+                    for &nb in &cell.neighbors {
+                        if nb >= nc {
+                            continue;
+                        }
+                        if !input.cells[nb].neighbors.contains(&ci) {
+                            acc.2 += 1;
+                        }
+                        if nb > ci {
+                            let (here, there) = (cell_scales[ci], cell_scales[nb]);
+                            if here.is_finite() && there.is_finite() {
+                                let ratio = here.max(there) / here.min(there);
+                                acc.4 = acc.4.max(ratio);
+                                if ratio > thresholds.max_adjacent_resolution_ratio_warn {
+                                    acc.5 += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(la) = cell.refine_level {
+                        if la > 0
+                            && !cell.neighbors.is_empty()
+                            && cell.neighbors.iter().all(|&nb| {
+                                input
+                                    .cells
+                                    .get(nb)
+                                    .and_then(|c| c.refine_level)
+                                    .map(|lb| lb < la)
+                                    .unwrap_or(false)
+                            })
+                        {
+                            acc.6 += 1;
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || (0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize, 0usize),
+                |a, b| {
+                    (
+                        a.0 + b.0,
+                        a.1 + b.1,
+                        a.2 + b.2,
+                        a.3 + b.3,
+                        a.4.max(b.4),
+                        a.5 + b.5,
+                        a.6 + b.6,
+                    )
+                },
+            )
+    };
 
     topo.orphan_cell_count = orphan_cell_count;
     topo.neighbor_degree_mismatch_count = neighbor_degree_mismatch_count;
@@ -2024,10 +2113,20 @@ pub fn compute_with_options(
     // verdict (catastrophic connectivity = Fail; transition degradation = Warn).
     let validator = topology::MeshTopologyValidator::new(input);
     let topology_issues = if options.derive_neighbors_from_edges {
-        validator.validate_derived_topology_from_precomputed(&edge_table, &pre)
+        validator.validate_derived_topology_from_precomputed_with_known_orphans(
+            &edge_table,
+            &pre,
+            Some(orphan_cell_count),
+        )
     } else {
         validator.validate_all_from_precomputed(&edge_table, &pre)
     };
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_quality: cmrc_timing phase=quality_derived_and_validate elapsed_ms={}",
+            phase_started.elapsed().as_millis()
+        );
+    }
     let validator_level = match topology::worst_severity(&topology_issues) {
         Some(topology::Severity::Fail) => QualityLevel::Fail,
         Some(topology::Severity::Warn) => QualityLevel::Warn,
@@ -4052,5 +4151,102 @@ mod tests {
         assert_eq!(report.geometry.self_intersection_count, 1);
         assert_eq!(report.geometry.invalid_polygon_count, 2);
         assert_eq!(report.geometry.non_finite_cell_count, 1);
+    }
+
+    #[test]
+    fn linear_derived_edge_scan_matches_reference_on_multiedge_warn_and_isolated_cases() {
+        // Cell 0 (small, L2) and Cell 1 (large, L0) share TWO boundary/interior edges (1-2 and 3-4)
+        // or concave shared border, plus Cell 2 (L1) also borders Cell 1 (L0) and Cell 3 (None)
+        // plus degenerate cell 4 (m=2, L2).
+        let vertices = vec![
+            Point::new(0.0, 0.0), // 0
+            Point::new(0.2, 0.0), // 1
+            Point::new(0.2, 0.2), // 2
+            Point::new(0.0, 0.2), // 3
+            Point::new(2.0, 0.0), // 4
+            Point::new(2.0, 2.0), // 5
+            Point::new(0.0, 2.0), // 6
+            Point::new(0.2, 0.1), // 7
+            Point::new(4.0, 0.0), // 8
+            Point::new(4.0, 2.0), // 9
+            Point::new(2.0, 4.0), // 10
+        ];
+        // Cell 0 shares edges (1,7), (7,2), (2,3) with Cell 1 (multiple edges for same pair!),
+        // while Cell 2 & Cell 3 are ~same scale as Cell 1 (ratio < 2.0), so warn pair {0, 1}
+        // must be counted ONCE, matching explicit neighbor lists.
+        let cells = vec![
+            QualityCell {
+                vertices: vec![0, 1, 7, 2, 3],
+                refine_level: Some(2),
+                neighbors: vec![1],
+            },
+            QualityCell {
+                vertices: vec![1, 4, 5, 6, 3, 2, 7],
+                refine_level: Some(0),
+                neighbors: vec![0, 2, 3],
+            },
+            QualityCell {
+                vertices: vec![4, 8, 9, 5],
+                refine_level: Some(1),
+                neighbors: vec![1, 3],
+            },
+            QualityCell {
+                vertices: vec![5, 9, 10, 6],
+                refine_level: None,
+                neighbors: vec![1, 2],
+            },
+            QualityCell {
+                vertices: vec![0, 1],
+                refine_level: Some(3),
+                neighbors: vec![],
+            },
+        ];
+        let thresholds = QualityThresholds {
+            max_adjacent_resolution_ratio_warn: 2.0,
+            ..Default::default()
+        };
+
+        let derived = compute_with_options(
+            &QualityMeshInput {
+                vertices: vertices.clone(),
+                cells: cells.clone(),
+            },
+            &thresholds,
+            QualityComputationOptions {
+                expected_euler_characteristic: None,
+                derive_neighbors_from_edges: true,
+            },
+        );
+        let explicit = compute_with_options(
+            &QualityMeshInput { vertices, cells },
+            &thresholds,
+            QualityComputationOptions {
+                expected_euler_characteristic: None,
+                derive_neighbors_from_edges: false,
+            },
+        );
+        // Cell 0 is isolated refined (L2 > L0); Cell 2 touches Cell 3 (None) -> NOT isolated; Cell 4 has m<3 -> skipped.
+        assert_eq!(derived.topology.isolated_refined_cell_count, 1);
+        assert_eq!(
+            derived.topology.isolated_refined_cell_count,
+            explicit.topology.isolated_refined_cell_count
+        );
+        assert_eq!(derived.topology.transition_continuity_warning_count, 1);
+        assert_eq!(
+            derived.topology.transition_continuity_warning_count,
+            explicit.topology.transition_continuity_warning_count
+        );
+        assert_eq!(
+            derived.topology.max_adjacent_resolution_ratio.to_bits(),
+            explicit.topology.max_adjacent_resolution_ratio.to_bits()
+        );
+        assert_eq!(
+            derived.topology.orphan_cell_count,
+            explicit.topology.orphan_cell_count
+        );
+        assert_eq!(
+            derived.topology_issues.len(),
+            explicit.topology_issues.len()
+        );
     }
 }
