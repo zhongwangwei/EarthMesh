@@ -59,9 +59,9 @@ pub fn edge_distance_angle_one_based(
         edge_points,
         vertices_on_edge,
         cells_on_edge,
-        |v| lat_vertex_degrees[v],
-        |e| lon_edge_degrees[e],
-        |e| lat_edge_degrees[e],
+        |v| lat_vertex_degrees.get(v).copied(),
+        |e| lon_edge_degrees.get(e).copied(),
+        |e| lat_edge_degrees.get(e).copied(),
     )
 }
 
@@ -85,9 +85,9 @@ pub fn edge_distance_angle_from_lonlat_one_based(
         edge_points,
         vertices_on_edge,
         cells_on_edge,
-        |v| vertex_lonlat[v].lat_degrees,
-        |e| edge_lonlat[e].lon_degrees,
-        |e| edge_lonlat[e].lat_degrees,
+        |v| vertex_lonlat.get(v).map(|p| p.lat_degrees),
+        |e| edge_lonlat.get(e).map(|p| p.lon_degrees),
+        |e| edge_lonlat.get(e).map(|p| p.lat_degrees),
     )
 }
 
@@ -142,6 +142,9 @@ pub fn edge_distance_angle_from_lonlat_i32_one_based(
                 let v1 = decode_id(v1_i32)?;
                 let c0 = decode_id(c0_i32)?;
                 let c1 = decode_id(c1_i32)?;
+                let lat_v0_deg = vertex_lonlat.get(v0)?.lat_degrees;
+                let lat_v1_deg = vertex_lonlat.get(v1)?.lat_degrees;
+                let edge_ll = edge_lonlat.get(edge_id)?;
                 let (dc, dv, angle) = compute_edge_distance_angle_entry(
                     vertices,
                     cells,
@@ -149,10 +152,10 @@ pub fn edge_distance_angle_from_lonlat_i32_one_based(
                     [v0, v1],
                     [c0, c1],
                     edge_id,
-                    vertex_lonlat[v0].lat_degrees,
-                    vertex_lonlat[v1].lat_degrees,
-                    edge_lonlat[edge_id].lon_degrees,
-                    edge_lonlat[edge_id].lat_degrees,
+                    lat_v0_deg,
+                    lat_v1_deg,
+                    edge_ll.lon_degrees,
+                    edge_ll.lat_degrees,
                 )?;
                 *dc_slot = dc;
                 *dv_slot = dv;
@@ -229,9 +232,9 @@ fn edge_distance_angle_impl(
     edge_points: &[CartesianPoint],
     vertices_on_edge: &[[usize; 2]],
     cells_on_edge: &[[usize; 2]],
-    lat_vertex_deg: impl Fn(usize) -> f64 + Sync,
-    lon_edge_deg: impl Fn(usize) -> f64 + Sync,
-    lat_edge_deg: impl Fn(usize) -> f64 + Sync,
+    lat_vertex_deg: impl Fn(usize) -> Option<f64> + Sync,
+    lon_edge_deg: impl Fn(usize) -> Option<f64> + Sync,
+    lat_edge_deg: impl Fn(usize) -> Option<f64> + Sync,
 ) -> Option<EdgeDistanceAngleOutput> {
     if cells_on_edge.len() != vertices_on_edge.len() || edge_points.len() < vertices_on_edge.len() {
         return None;
@@ -258,10 +261,10 @@ fn edge_distance_angle_impl(
                     vertex_ids,
                     cell_ids,
                     edge_id,
-                    lat_vertex_deg(vertex_ids[0]),
-                    lat_vertex_deg(vertex_ids[1]),
-                    lon_edge_deg(edge_id),
-                    lat_edge_deg(edge_id),
+                    lat_vertex_deg(vertex_ids[0])?,
+                    lat_vertex_deg(vertex_ids[1])?,
+                    lon_edge_deg(edge_id)?,
+                    lat_edge_deg(edge_id)?,
                 )?;
                 *dc_slot = dc;
                 *dv_slot = dv;
@@ -397,5 +400,41 @@ mod tests {
                 out_t1.angle_edge[i].to_bits()
             );
         }
+    }
+
+    #[test]
+    fn from_lonlat_and_i32_return_none_on_out_of_bounds_vertex_ids() {
+        let zero = LonLatDegrees::new(0.0, 0.0);
+        let vertex_ll = vec![zero; 3];
+        let edge_ll = vec![zero; 3];
+        let verts = vec![lonlat_degrees_to_unit_xyz(zero); 3];
+        let cells = vec![lonlat_degrees_to_unit_xyz(zero); 3];
+        let edges = vec![lonlat_degrees_to_unit_xyz(zero); 3];
+        let bad_voe_usize = vec![[0, 0], [0, 0], [2, 99]];
+        let coe_usize = vec![[0, 0], [0, 0], [2, 2]];
+        assert!(edge_distance_angle_from_lonlat_one_based(
+            &verts,
+            &cells,
+            &edges,
+            &bad_voe_usize,
+            &coe_usize,
+            &vertex_ll,
+            &edge_ll,
+        )
+        .is_none());
+
+        let bad_voe_i32 = vec![[0, 0], [0, 0], [1, 99]];
+        let coe_i32 = vec![[0, 0], [0, 0], [1, 1]];
+        assert!(edge_distance_angle_from_lonlat_i32_one_based(
+            &verts,
+            &cells,
+            &edges,
+            &bad_voe_i32,
+            &coe_i32,
+            &vertex_ll,
+            &edge_ll,
+            0,
+        )
+        .is_none());
     }
 }
