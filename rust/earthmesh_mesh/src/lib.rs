@@ -153,7 +153,8 @@ mod mesh_edge_adjacency;
 pub use mesh_edge_adjacency::edges_on_edge_tri_one_based;
 mod mesh_edge_production;
 pub use mesh_edge_production::{
-    edge_midpoints_from_cells_one_based, get_edge_production_one_based,
+    edge_midpoints_from_cell_xyz_one_based, edge_midpoints_from_cells_one_based,
+    get_edge_production_one_based, get_edge_production_with_cell_xyz_one_based,
     get_edge_production_with_unit_xyz_one_based, GetEdgeProductionOutput,
 };
 mod mesh_area_primitives;
@@ -169,7 +170,7 @@ pub use mesh_area::{
 mod mesh_area_production;
 pub use mesh_area_production::{
     area_triangle_reconstruction_error_one_based, get_area_production_fixed10_one_based,
-    get_area_production_one_based, GetAreaProductionOutput,
+    get_area_production_one_based, validate_area_triangle_cells_one_based, GetAreaProductionOutput,
 };
 mod mesh_metrics;
 pub use mesh_metrics::{

@@ -1,6 +1,6 @@
 use super::mesh_area_primitives::{
-    arc_length_prepared, spherical_triangle_area_from_edges,
-    spherical_triangle_signed_area_prepared, PreparedArcPoint,
+    arc_length_prepared, arc_unit_prepared, spherical_triangle_area_from_edges,
+    spherical_triangle_signed_area_prepared_with_edges, PreparedArcPoint,
 };
 use super::*;
 use rayon::prelude::*;
@@ -126,7 +126,7 @@ fn get_area_unit_impl<'a, T: Copy + Sync + 'a>(
                 let mut edge_cache: [Option<(PreparedArcPoint, f64)>; 3] = [None; 3];
 
                 for edge_slot in 0..3 {
-                    let next_edge_slot = (edge_slot + 1) % 3;
+                    let next_edge_slot = if edge_slot == 2 { 0 } else { edge_slot + 1 };
                     let edge1 = eov[edge_slot];
                     let edge2 = eov[next_edge_slot];
                     if edge1 == 0 || edge2 == 0 {
@@ -209,16 +209,32 @@ fn get_area_unit_impl<'a, T: Copy + Sync + 'a>(
                     }
                     let anchor = buf[0];
                     let anchor_p = prep[0];
+                    let anchor_valid = anchor_p.is_valid();
+                    let anchor_r = anchor_p.radius();
+                    let mut prev_spoke_unit = arc_unit_prepared(anchor_p, prep[1]);
                     let mut area = 0.0;
                     for j in 0..(num_edges - 2) {
-                        area += spherical_triangle_signed_area_prepared(
+                        let next_spoke_unit = arc_unit_prepared(anchor_p, prep[j + 2]);
+                        let edge_a = arc_length_prepared(prep[j + 2], prep[j + 1]);
+                        let edge_b = if prep[j + 2].is_valid() && anchor_valid {
+                            prep[j + 2].radius() * next_spoke_unit
+                        } else {
+                            0.0
+                        };
+                        let edge_c = if anchor_valid && prep[j + 1].is_valid() {
+                            anchor_r * prev_spoke_unit
+                        } else {
+                            0.0
+                        };
+                        area += spherical_triangle_signed_area_prepared_with_edges(
                             anchor,
                             buf[j + 1],
                             buf[j + 2],
-                            anchor_p,
-                            prep[j + 1],
-                            prep[j + 2],
+                            edge_a,
+                            edge_b,
+                            edge_c,
                         );
+                        prev_spoke_unit = next_spoke_unit;
                     }
                     *cell_area_slot = area.is_finite().then_some(area)?.abs();
                 } else {

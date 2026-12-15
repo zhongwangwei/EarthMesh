@@ -3,6 +3,7 @@ use crate::CompactMpasMesh;
 use crate::LonLatPoint;
 use crate::MpasMesh;
 use crate::UnstructuredMesh;
+use earthmesh_mesh::LonLatDegrees;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io;
@@ -125,7 +126,344 @@ pub(super) fn normalize_mpas_placeholder_inputs(
     Ok((normalized, normalized_cellwidth))
 }
 
-fn needs_placeholder_normalization(mesh: &UnstructuredMesh, cellwidth: &[f64]) -> io::Result<bool> {
+pub(super) struct NormalizedCompactBuildInputs {
+    pub(super) trim_c: usize,
+    pub(super) trim_v: usize,
+    pub(super) cells_on_triangle: Vec<[usize; 3]>,
+    pub(super) vertices_on_cell: Vec<[u32; 10]>,
+    pub(super) n_edges_on_cell: Vec<usize>,
+    pub(super) triangle_lonlat: Vec<LonLatDegrees>,
+    pub(super) cell_lonlat: Vec<LonLatDegrees>,
+    pub(super) mesh_density: Vec<f64>,
+}
+
+/// Validates and extracts normalized 1-based MPAS build arrays directly in parallel
+/// without cloning or serial `Vec::insert(0)` shifting of multi-hundred-million row buffers.
+pub(super) fn extract_normalized_compact_inputs(
+    mut mesh_cow: Cow<'_, UnstructuredMesh>,
+    cellwidth: &[f64],
+) -> io::Result<NormalizedCompactBuildInputs> {
+    let mesh_ref = mesh_cow.as_ref();
+    validate_unstructured_mesh(mesh_ref)?;
+    if cellwidth.len() != mesh_ref.w_points.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cellwidth length {} must match w_points length {}",
+                cellwidth.len(),
+                mesh_ref.w_points.len()
+            ),
+        ));
+    }
+    if cellwidth
+        .par_iter()
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cellwidth values must be finite and positive",
+        ));
+    }
+
+    let max_cell_id = mesh_ref
+        .m_to_w
+        .par_iter()
+        .map(|row| {
+            row.iter()
+                .copied()
+                .filter_map(|value| usize::try_from(value).ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .reduce(|| 0, usize::max);
+    let max_triangle_id = mesh_ref
+        .w_to_m
+        .par_iter()
+        .map(|row| {
+            row.iter()
+                .copied()
+                .filter_map(|value| usize::try_from(value).ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .reduce(|| 0, usize::max);
+
+    let missing_cell_placeholder = max_cell_id >= mesh_ref.w_points.len();
+    let missing_triangle_placeholder = max_triangle_id >= mesh_ref.m_points.len();
+    let (prepend_m, shift_m_ids, prepend_w, shift_w_ids) =
+        if !missing_cell_placeholder && !missing_triangle_placeholder {
+            (0usize, 0i32, 0usize, 0i32)
+        } else if has_single_placeholder_row(mesh_ref) {
+            (
+                usize::from(missing_triangle_placeholder),
+                0i32,
+                usize::from(missing_cell_placeholder),
+                0i32,
+            )
+        } else {
+            (
+                if missing_triangle_placeholder { 2 } else { 0 },
+                if missing_triangle_placeholder { 1 } else { 0 },
+                if missing_cell_placeholder { 2 } else { 0 },
+                if missing_cell_placeholder { 1 } else { 0 },
+            )
+        };
+
+    let norm_m_len = prepend_m + mesh_ref.m_points.len();
+    let norm_w_len = prepend_w + mesh_ref.w_points.len();
+
+    let w_is_sentinel = |vrow: usize| -> bool {
+        if vrow < prepend_w {
+            return true;
+        }
+        let src = vrow - prepend_w;
+        mesh_ref
+            .w_points
+            .get(src)
+            .is_some_and(|p| p.lon == 0.0 && p.lat == 0.0)
+            && mesh_ref.n_w_to_m.get(src).is_some_and(|&count| {
+                (0..=1).contains(&count)
+                    && mesh_ref.w_to_m.get(src).is_some_and(|ring| {
+                        let count = count as usize;
+                        if count > ring.len() {
+                            return false;
+                        }
+                        ring.windows(2).all(|pair| {
+                            let a = if pair[0] > 0 {
+                                pair[0].saturating_add(shift_m_ids)
+                            } else {
+                                pair[0]
+                            };
+                            let b = if pair[1] > 0 {
+                                pair[1].saturating_add(shift_m_ids)
+                            } else {
+                                pair[1]
+                            };
+                            a == b
+                        })
+                    })
+            })
+    };
+    let first_physical_w = if w_is_sentinel(0) && w_is_sentinel(1) {
+        2usize
+    } else {
+        usize::from(w_is_sentinel(0))
+    };
+    let trim_c = first_physical_w.saturating_sub(1);
+
+    let m_is_sentinel = |vrow: usize| -> bool {
+        if vrow < prepend_m {
+            return true;
+        }
+        let src = vrow - prepend_m;
+        mesh_ref
+            .m_points
+            .get(src)
+            .is_some_and(|p| p.lon == 0.0 && p.lat == 0.0)
+            && mesh_ref.m_to_w.get(src).is_some_and(|ids| {
+                ids.windows(2).all(|pair| {
+                    let a = if pair[0] > 0 {
+                        pair[0].saturating_add(shift_w_ids)
+                    } else {
+                        pair[0]
+                    };
+                    let b = if pair[1] > 0 {
+                        pair[1].saturating_add(shift_w_ids)
+                    } else {
+                        pair[1]
+                    };
+                    a == b
+                })
+            })
+    };
+    let trim_v = usize::from(m_is_sentinel(0) && m_is_sentinel(1));
+
+    let cells_on_triangle = {
+        let mut out = vec![[1usize; 3]; norm_m_len];
+        out[prepend_m..]
+            .par_iter_mut()
+            .zip(mesh_cow.as_ref().m_to_w.par_iter())
+            .enumerate()
+            .try_for_each(|(src_idx, (dst, row))| -> io::Result<()> {
+                let row_idx = prepend_m + src_idx;
+                for (slot, raw) in row.iter().copied().enumerate() {
+                    let shifted = if raw > 0 && shift_w_ids > 0 {
+                        raw.checked_add(shift_w_ids).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "cell id overflow while inserting Canonical placeholder rows",
+                            )
+                        })?
+                    } else {
+                        raw
+                    };
+                    if shifted < 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "m_to_w row {row_idx} slot {slot} has negative cell id {shifted}"
+                            ),
+                        ));
+                    }
+                    let val = shifted as usize;
+                    if val >= norm_w_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "m_to_w row {row_idx} canonicals cell id {val}, but only {norm_w_len} cell rows exist"
+                            ),
+                        ));
+                    }
+                    dst[slot] = val;
+                }
+                Ok(())
+            })?;
+        out
+    };
+    if let Cow::Owned(owned) = &mut mesh_cow {
+        owned.m_to_w = Vec::new();
+    }
+
+    let vertices_on_cell = {
+        let mut out = vec![[0u32; 10]; norm_w_len];
+        for slot in out.iter_mut().take(prepend_w) {
+            slot[0] = 1;
+        }
+        out[prepend_w..]
+            .par_iter_mut()
+            .zip(mesh_cow.as_ref().w_to_m.par_iter())
+            .enumerate()
+            .try_for_each(|(src_idx, (dst, row))| -> io::Result<()> {
+                let row_idx = prepend_w + src_idx;
+                if row.len() > 10 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "w_to_m row {row_idx} width {} exceeds MPAS maxEdges 10",
+                            row.len()
+                        ),
+                    ));
+                }
+                for (slot, raw) in row.iter().copied().enumerate() {
+                    let shifted = if raw > 0 && shift_m_ids > 0 {
+                        raw.checked_add(shift_m_ids).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "triangle id overflow while inserting Canonical placeholder rows",
+                            )
+                        })?
+                    } else {
+                        raw
+                    };
+                    if shifted < 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "w_to_m row {row_idx} slot {slot} has negative triangle id {shifted}"
+                            ),
+                        ));
+                    }
+                    let val = shifted as usize;
+                    if val >= norm_m_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "w_to_m row {row_idx} canonicals triangle id {val}, but only {norm_m_len} triangle rows exist"
+                            ),
+                        ));
+                    }
+                    dst[slot] = shifted as u32;
+                }
+                Ok(())
+            })?;
+        out
+    };
+    if let Cow::Owned(owned) = &mut mesh_cow {
+        owned.w_to_m = Vec::new();
+    }
+
+    let n_edges_on_cell = {
+        let mut out = vec![1usize; norm_w_len];
+        out[prepend_w..]
+            .par_iter_mut()
+            .zip(mesh_cow.as_ref().n_w_to_m.par_iter())
+            .try_for_each(|(dst, &val)| -> io::Result<()> {
+                *dst = val as usize;
+                Ok(())
+            })?;
+        out
+    };
+    if let Cow::Owned(owned) = &mut mesh_cow {
+        owned.n_w_to_m = Vec::new();
+    }
+
+    let triangle_lonlat = {
+        let mut out = vec![LonLatDegrees::new(0.0, 0.0); norm_m_len];
+        out[prepend_m..]
+            .par_iter_mut()
+            .zip(mesh_cow.as_ref().m_points.par_iter())
+            .for_each(|(dst, pt)| {
+                *dst = LonLatDegrees::new(pt.lon, pt.lat);
+            });
+        out
+    };
+    if let Cow::Owned(owned) = &mut mesh_cow {
+        owned.m_points = Vec::new();
+    }
+
+    let cell_lonlat = {
+        let mut out = vec![LonLatDegrees::new(0.0, 0.0); norm_w_len];
+        out[prepend_w..]
+            .par_iter_mut()
+            .zip(mesh_cow.as_ref().w_points.par_iter())
+            .for_each(|(dst, pt)| {
+                *dst = LonLatDegrees::new(pt.lon, pt.lat);
+            });
+        out
+    };
+    drop(mesh_cow);
+
+    // Since prepended placeholder width equals cellwidth[0], min over normalized == min over cellwidth.
+    let placeholder_cellwidth = cellwidth.first().copied().unwrap_or(1.0);
+    let min_cellwidth = cellwidth
+        .par_iter()
+        .copied()
+        .reduce(|| f64::INFINITY, f64::min);
+    let mut mesh_density = vec![0.0f64; norm_w_len.saturating_sub(trim_c)];
+    if prepend_w > trim_c {
+        let head = prepend_w - trim_c;
+        let fill_val = (min_cellwidth / placeholder_cellwidth).powi(4);
+        for slot in &mut mesh_density[..head] {
+            *slot = fill_val;
+        }
+        mesh_density[head..]
+            .par_iter_mut()
+            .zip(cellwidth.par_iter())
+            .for_each(|(dst, &w)| *dst = (min_cellwidth / w).powi(4));
+    } else {
+        let skip = trim_c - prepend_w;
+        mesh_density
+            .par_iter_mut()
+            .zip(cellwidth[skip..].par_iter())
+            .for_each(|(dst, &w)| *dst = (min_cellwidth / w).powi(4));
+    }
+
+    Ok(NormalizedCompactBuildInputs {
+        trim_c,
+        trim_v,
+        cells_on_triangle,
+        vertices_on_cell,
+        n_edges_on_cell,
+        triangle_lonlat,
+        cell_lonlat,
+        mesh_density,
+    })
+}
+
+pub(super) fn needs_placeholder_normalization(
+    mesh: &UnstructuredMesh,
+    cellwidth: &[f64],
+) -> io::Result<bool> {
     if cellwidth.len() != mesh.w_points.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -170,17 +508,6 @@ pub(super) fn normalize_mpas_placeholder_inputs_cow<'a>(
         return Ok((Cow::Borrowed(mesh), Cow::Borrowed(cellwidth)));
     }
     let (normalized, normalized_cellwidth) = normalize_mpas_placeholder_inputs(mesh, cellwidth)?;
-    Ok((Cow::Owned(normalized), Cow::Owned(normalized_cellwidth)))
-}
-
-pub(super) fn normalize_mpas_placeholder_inputs_owned<'a>(
-    mesh: UnstructuredMesh,
-    cellwidth: &'a [f64],
-) -> io::Result<(Cow<'static, UnstructuredMesh>, Cow<'a, [f64]>)> {
-    if !needs_placeholder_normalization(&mesh, cellwidth)? {
-        return Ok((Cow::Owned(mesh), Cow::Borrowed(cellwidth)));
-    }
-    let (normalized, normalized_cellwidth) = normalize_mpas_placeholder_inputs(&mesh, cellwidth)?;
     Ok((Cow::Owned(normalized), Cow::Owned(normalized_cellwidth)))
 }
 

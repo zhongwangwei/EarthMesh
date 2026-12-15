@@ -422,11 +422,21 @@ pub(crate) fn stream_compact_edge_weights_to_netcdf(
     let chunk_max = MPAS_WEIGHT_STREAM_CHUNK_ROWS.min(n_edges);
     let mut n_edges_on_edge = vec![0u8; n_edges];
 
+    let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
+    let mut compute_ms: u128 = 0;
+    let mut write_ms: u128 = 0;
+
     if n_edges <= MPAS_WEIGHT_STREAM_CHUNK_ROWS {
         let mut buf = WeightChunkBuf::new(chunk_max);
+        let t0 = Instant::now();
         fill_weight_chunk(parent, subset_maps, 0, n_edges, &mut buf)?;
+        compute_ms += t0.elapsed().as_millis();
+        let t1 = Instant::now();
         write_weight_chunk(file, &buf, &mut n_edges_on_edge)?;
+        write_ms += t1.elapsed().as_millis();
     } else {
+        let compute_ms_atomic = std::sync::atomic::AtomicU64::new(0);
+        let compute_ms_ref = &compute_ms_atomic;
         std::thread::scope(|scope| -> io::Result<()> {
             let (filled_tx, filled_rx) = sync_channel::<io::Result<WeightChunkBuf>>(1);
             let (free_tx, free_rx) = sync_channel::<WeightChunkBuf>(2);
@@ -439,10 +449,15 @@ pub(crate) fn stream_compact_edge_weights_to_netcdf(
                     let Ok(mut buf) = free_rx.recv() else {
                         break;
                     };
+                    let t0 = Instant::now();
                     if let Err(err) = fill_weight_chunk(parent, subset_maps, start, end, &mut buf) {
                         let _ = filled_tx.send(Err(err));
                         break;
                     }
+                    compute_ms_ref.fetch_add(
+                        u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     if filled_tx.send(Ok(buf)).is_err() {
                         break;
                     }
@@ -452,7 +467,9 @@ pub(crate) fn stream_compact_edge_weights_to_netcdf(
             let write_result: io::Result<()> = (|| {
                 while let Ok(item) = filled_rx.recv() {
                     let buf = item?;
+                    let t1 = Instant::now();
                     write_weight_chunk(file, &buf, &mut n_edges_on_edge)?;
+                    write_ms += t1.elapsed().as_millis();
                     let _ = free_tx.send(buf);
                 }
                 Ok(())
@@ -462,11 +479,13 @@ pub(crate) fn stream_compact_edge_weights_to_netcdf(
             drop(filled_rx);
             write_result
         })?;
+        compute_ms = u128::from(compute_ms_atomic.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     {
         let mut var = existing_var(file, "nEdgesOnEdge")?;
         let mut n_buf = Vec::with_capacity(NETCDF_WRITE_1D_CHUNK_ROWS.min(n_edges));
+        let t1 = Instant::now();
         for start in (0..n_edges).step_by(NETCDF_WRITE_1D_CHUNK_ROWS) {
             let end = (start + NETCDF_WRITE_1D_CHUNK_ROWS).min(n_edges);
             n_buf.clear();
@@ -474,6 +493,13 @@ pub(crate) fn stream_compact_edge_weights_to_netcdf(
             var.put_values(&n_buf, start..end)
                 .map_err(netcdf_to_io_error)?;
         }
+        write_ms += t1.elapsed().as_millis();
+    }
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_delivery: cmrc_timing phase=mpas_stream_weights_detail compute_ms={compute_ms} write_ms={write_ms}{}",
+            crate::format_cmrc_memory_suffix()
+        );
     }
     Ok(())
 }

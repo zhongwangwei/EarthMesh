@@ -33,10 +33,20 @@ impl PreparedArcPoint {
             valid: true,
         }
     }
+
+    #[inline]
+    pub(crate) fn radius(self) -> f64 {
+        self.r
+    }
+
+    #[inline]
+    pub(crate) fn is_valid(self) -> bool {
+        self.valid
+    }
 }
 
 #[inline]
-pub(crate) fn arc_length_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f64 {
+pub(crate) fn arc_unit_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f64 {
     if !a.valid || !b.valid {
         return 0.0;
     }
@@ -50,7 +60,15 @@ pub(crate) fn arc_length_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f
     let term2 = b.cos_lat * a.cos_lat * sin_dlon_half * sin_dlon_half;
 
     let arg = (term1 + term2).max(0.0).sqrt().clamp(0.0, 1.0);
-    a.r * 2.0 * arg.asin()
+    2.0 * arg.asin()
+}
+
+#[inline]
+pub(crate) fn arc_length_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f64 {
+    if !a.valid || !b.valid {
+        return 0.0;
+    }
+    a.r * arc_unit_prepared(a, b)
 }
 
 #[inline]
@@ -65,13 +83,13 @@ pub(crate) fn spherical_triangle_area_from_edges(a: f64, b: f64, c: f64) -> f64 
 }
 
 #[inline]
-pub(crate) fn spherical_triangle_signed_area_prepared(
+pub(crate) fn spherical_triangle_signed_area_prepared_with_edges(
     a_cart: CartesianPoint,
     b_cart: CartesianPoint,
     c_cart: CartesianPoint,
-    a: PreparedArcPoint,
-    b: PreparedArcPoint,
-    c: PreparedArcPoint,
+    edge_a: f64,
+    edge_b: f64,
+    edge_c: f64,
 ) -> f64 {
     let ux = b_cart.x - a_cart.x;
     let uy = b_cart.y - a_cart.y;
@@ -82,9 +100,6 @@ pub(crate) fn spherical_triangle_signed_area_prepared(
     let orientation = a_cart.x * (uy * vz - uz * vy)
         + a_cart.y * (uz * vx - ux * vz)
         + a_cart.z * (ux * vy - uy * vx);
-    let edge_a = arc_length_prepared(c, b);
-    let edge_b = arc_length_prepared(c, a);
-    let edge_c = arc_length_prepared(a, b);
     spherical_triangle_area_from_edges(edge_a, edge_b, edge_c).copysign(orientation)
 }
 
@@ -217,8 +232,13 @@ mod tests {
             }
         }
         let tri = [pts[0], pts[1], pts[3]];
-        let got_signed = spherical_triangle_signed_area_prepared(
-            tri[0], tri[1], tri[2], prep[0], prep[1], prep[3],
+        let got_signed = spherical_triangle_signed_area_prepared_with_edges(
+            tri[0],
+            tri[1],
+            tri[2],
+            arc_length_prepared(prep[3], prep[1]),
+            arc_length_prepared(prep[3], prep[0]),
+            arc_length_prepared(prep[0], prep[1]),
         );
         assert_eq!(
             got_signed.to_bits(),

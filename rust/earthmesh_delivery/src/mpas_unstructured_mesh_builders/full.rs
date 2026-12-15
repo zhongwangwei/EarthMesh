@@ -1,6 +1,5 @@
 use crate::cells_on_triangle_one_based_from_mesh;
 use crate::lonlat_degrees_from_points;
-use crate::mesh_conversion_support::triangles_on_cell_fixed10_one_based_from_mesh;
 use crate::mpas_lat_lon_radians;
 use crate::mpas_netcdf_rows::zero_based_fixed_u32_rows;
 use crate::n_edges_on_cell_usize_from_mesh;
@@ -22,10 +21,10 @@ use earthmesh_mesh::connect_on_cell_compact_i32_one_based;
 use earthmesh_mesh::connect_on_cell_one_based;
 use earthmesh_mesh::edge_distance_angle_from_lonlat_i32_one_based;
 use earthmesh_mesh::edge_distance_angle_one_based;
-use earthmesh_mesh::get_area_production_fixed10_one_based;
 use earthmesh_mesh::get_area_production_one_based;
 use earthmesh_mesh::get_area_unit_fixed10_one_based;
 use earthmesh_mesh::get_area_unit_one_based;
+use earthmesh_mesh::get_edge_production_with_cell_xyz_one_based;
 use earthmesh_mesh::get_edge_production_with_unit_xyz_one_based;
 use earthmesh_mesh::lonlat_points_to_unit_xyz;
 use earthmesh_mesh::order_vertices_on_cell_by_shared_edges_in_place_fixed10_one_based;
@@ -37,6 +36,7 @@ use earthmesh_mesh::standardize_vertices_on_cell_rotation_in_place_fixed10_one_b
 use earthmesh_mesh::standardize_vertices_on_cell_rotation_in_place_one_based;
 use earthmesh_mesh::triangle_neighbors_from_cell_membership_fixed10_one_based;
 use earthmesh_mesh::triangle_neighbors_from_cell_membership_one_based;
+use earthmesh_mesh::validate_area_triangle_cells_one_based;
 use earthmesh_mesh::GetAreaUnitFixed10Input;
 use earthmesh_mesh::GetAreaUnitInput;
 use earthmesh_mesh::{
@@ -49,7 +49,7 @@ use std::io;
 use std::time::Instant;
 
 use super::placeholder_rows::{
-    normalize_mpas_placeholder_inputs_cow, normalize_mpas_placeholder_inputs_owned,
+    extract_normalized_compact_inputs, normalize_mpas_placeholder_inputs_cow,
     normalized_mpas_output_trim_counts, trim_mpas_inserted_placeholder_rows,
 };
 
@@ -91,8 +91,7 @@ pub(crate) fn build_compact_mpas_mesh_from_unstructured_one_based(
     nxp: usize,
     step: usize,
 ) -> io::Result<CompactMpasMesh> {
-    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_cow(mesh, cellwidth)?;
-    build_compact_mpas_mesh(mesh_cow, cellwidth_cow, nxp, step, false)
+    build_compact_mpas_mesh(Cow::Borrowed(mesh), cellwidth, nxp, step, false)
 }
 
 pub(crate) fn build_compact_mpas_mesh_from_unstructured_one_based_owned(
@@ -101,8 +100,7 @@ pub(crate) fn build_compact_mpas_mesh_from_unstructured_one_based_owned(
     nxp: usize,
     step: usize,
 ) -> io::Result<CompactMpasMesh> {
-    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_owned(mesh, cellwidth)?;
-    build_compact_mpas_mesh(mesh_cow, cellwidth_cow, nxp, step, false)
+    build_compact_mpas_mesh(Cow::Owned(mesh), cellwidth, nxp, step, false)
 }
 
 pub(crate) fn build_compact_mpas_mesh_from_open_parent_one_based_owned(
@@ -111,8 +109,7 @@ pub(crate) fn build_compact_mpas_mesh_from_open_parent_one_based_owned(
     nxp: usize,
     step: usize,
 ) -> io::Result<CompactMpasMesh> {
-    let (mesh_cow, cellwidth_cow) = normalize_mpas_placeholder_inputs_owned(mesh, cellwidth)?;
-    build_compact_mpas_mesh(mesh_cow, cellwidth_cow, nxp, step, true)
+    build_compact_mpas_mesh(Cow::Owned(mesh), cellwidth, nxp, step, true)
 }
 
 struct PreparedMpasBuild<'a> {
@@ -542,9 +539,9 @@ fn build_mpas_mesh(
     Ok(mpas)
 }
 
-fn build_compact_mpas_mesh<'a>(
-    mesh_cow: Cow<'a, UnstructuredMesh>,
-    cellwidth_cow: Cow<'a, [f64]>,
+fn build_compact_mpas_mesh(
+    mesh_cow: Cow<'_, UnstructuredMesh>,
+    cellwidth: &[f64],
     nxp: usize,
     step: usize,
     open: bool,
@@ -552,43 +549,25 @@ fn build_compact_mpas_mesh<'a>(
     let timing_enabled = std::env::var("EARTHMESH_CMRC_TIMING").as_deref() == Ok("1");
     let mut phase_started = Instant::now();
 
-    let (trim_c, trim_v) = normalized_mpas_output_trim_counts(&mesh_cow);
-    let trim_e = trim_c.max(trim_v);
-    if matches!(mesh_cow, Cow::Owned(_)) {
-        validate_unstructured_mesh(&mesh_cow)?;
-    }
-    if cellwidth_cow.len() != mesh_cow.w_points.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "cellwidth length {} must match w_points length {}",
-                cellwidth_cow.len(),
-                mesh_cow.w_points.len()
-            ),
-        ));
-    }
     if nxp == 0 || step == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "nxp and step must be positive for MPAS nominalMinDc",
         ));
     }
-    if cellwidth_cow
-        .iter()
-        .any(|value| !value.is_finite() || *value <= 0.0)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cellwidth values must be finite and positive",
-        ));
-    }
 
-    let mut cells_on_triangle = cells_on_triangle_one_based_from_mesh(&mesh_cow)?;
-    let mut vertices_on_cell = triangles_on_cell_fixed10_one_based_from_mesh(&mesh_cow)?;
-    let n_edges_on_cell = n_edges_on_cell_usize_from_mesh(&mesh_cow)?;
-    let mut triangle_lonlat = lonlat_degrees_from_points(&mesh_cow.m_points);
-    let mut cell_lonlat = lonlat_degrees_from_points(&mesh_cow.w_points);
-    drop(mesh_cow);
+    let extracted = extract_normalized_compact_inputs(mesh_cow, cellwidth)?;
+    let trim_c = extracted.trim_c;
+    let trim_v = extracted.trim_v;
+    let trim_e = trim_c.max(trim_v);
+    let mut cells_on_triangle = extracted.cells_on_triangle;
+    let mut vertices_on_cell = extracted.vertices_on_cell;
+    let n_edges_on_cell = extracted.n_edges_on_cell;
+    let mut triangle_lonlat = extracted.triangle_lonlat;
+    let mut cell_lonlat = extracted.cell_lonlat;
+    let mesh_density = extracted.mesh_density;
+    let mut cells = lonlat_points_to_unit_xyz(&cell_lonlat);
+    let nominal_min_dc = nominal_min_dc_radians(nxp, step);
     log_cmrc_phase(timing_enabled, "mpas_build_prepare", &mut phase_started);
 
     let triangle_neighbors = triangle_neighbors_from_cell_membership_fixed10_one_based(
@@ -603,11 +582,12 @@ fn build_compact_mpas_mesh<'a>(
         )
     })?;
     let (mut edge_output, mut vertices, mut edge_points) =
-        get_edge_production_with_unit_xyz_one_based(
+        get_edge_production_with_cell_xyz_one_based(
             &triangle_neighbors,
             &cells_on_triangle,
             &triangle_lonlat,
             &cell_lonlat,
+            &cells,
         )
         .ok_or_else(|| {
             io::Error::new(
@@ -620,12 +600,6 @@ fn build_compact_mpas_mesh<'a>(
         zero_based_fixed_triplets("cells_on_vertex", &edge_output.cells_on_vertex[trim_v..])?;
     edge_output.cells_on_vertex = Vec::new();
     log_cmrc_phase(timing_enabled, "mpas_build_get_edge", &mut phase_started);
-
-    let mut cells = lonlat_points_to_unit_xyz(&cell_lonlat);
-    let mesh_density = compute_mesh_density_trimmed(&cellwidth_cow, trim_c);
-    drop(cellwidth_cow);
-    let nominal_min_dc = nominal_min_dc_radians(nxp, step);
-    log_cmrc_phase(timing_enabled, "mpas_build_unit_xyz", &mut phase_started);
 
     order_vertices_on_cell_in_place_fixed10_one_based(
         &cells,
@@ -701,17 +675,21 @@ fn build_compact_mpas_mesh<'a>(
         vertices_on_cell: &vertices_on_cell,
         n_edges_on_cell: &n_edges_on_cell,
     };
-    let mut area = if open {
-        get_area_unit_fixed10_one_based(area_input)
-    } else {
-        get_area_production_fixed10_one_based(area_input).map(|area| area.unit)
-    }
-    .ok_or_else(|| {
+    let mut area = get_area_unit_fixed10_one_based(area_input).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "failed to compute MPAS area payload from unstructured mesh",
         )
     })?;
+    if !open {
+        validate_area_triangle_cells_one_based(&area.area_triangle, &cells, &cells_on_triangle)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to validate MPAS area triangle reconstruction cells",
+                )
+            })?;
+    }
     log_cmrc_phase(timing_enabled, "mpas_build_area", &mut phase_started);
 
     let vertices_on_cell_i32 =
@@ -825,4 +803,78 @@ fn build_compact_mpas_mesh<'a>(
     }
     log_cmrc_phase(timing_enabled, "mpas_build_pack", &mut phase_started);
     Ok(mpas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LonLatPoint;
+
+    #[test]
+    fn direct_normalized_compact_build_matches_legacy_on_placeholder_layouts() {
+        let base_w_pts = [
+            LonLatPoint { lon: 0.0, lat: 0.0 },
+            LonLatPoint {
+                lon: 10.0,
+                lat: 10.0,
+            },
+            LonLatPoint {
+                lon: 20.0,
+                lat: 10.0,
+            },
+            LonLatPoint {
+                lon: 10.0,
+                lat: 20.0,
+            },
+            LonLatPoint {
+                lon: 20.0,
+                lat: 20.0,
+            },
+        ];
+        let base_m_pts = vec![
+            LonLatPoint {
+                lon: 13.3,
+                lat: 13.3,
+            },
+            LonLatPoint {
+                lon: 16.7,
+                lat: 16.7,
+            },
+        ];
+        // Test 0-placeholder (starts at canonical 1 without origin rows) and 2-placeholder layouts.
+        let unpadded = UnstructuredMesh {
+            m_points: base_m_pts.clone(),
+            w_points: base_w_pts[1..].to_vec(),
+            m_to_w: vec![[1, 2, 3], [2, 4, 3]],
+            w_to_m: vec![vec![1], vec![1, 2], vec![1, 2], vec![2]],
+            n_w_to_m: vec![1, 2, 2, 1],
+        };
+        let cw_unpadded = vec![50.0; unpadded.w_points.len()];
+        let two_padded = UnstructuredMesh {
+            m_points: [vec![LonLatPoint { lon: 0.0, lat: 0.0 }; 2], base_m_pts].concat(),
+            w_points: [
+                vec![LonLatPoint { lon: 0.0, lat: 0.0 }; 2],
+                base_w_pts[1..].to_vec(),
+            ]
+            .concat(),
+            m_to_w: vec![[1, 1, 1], [1, 1, 1], [2, 3, 4], [3, 5, 4]],
+            w_to_m: vec![vec![1], vec![1], vec![2], vec![2, 3], vec![2, 3], vec![3]],
+            n_w_to_m: vec![1, 1, 1, 2, 2, 1],
+        };
+        let cw_padded = vec![50.0; two_padded.w_points.len()];
+
+        for (mesh, cw) in [(unpadded, cw_unpadded), (two_padded, cw_padded)] {
+            let (norm_mesh, norm_cw) = normalize_mpas_placeholder_inputs_cow(&mesh, &cw).unwrap();
+            let (legacy_trim_c, legacy_trim_v) = normalized_mpas_output_trim_counts(&norm_mesh);
+            let legacy_cot = cells_on_triangle_one_based_from_mesh(&norm_mesh).unwrap();
+            let legacy_ne = n_edges_on_cell_usize_from_mesh(&norm_mesh).unwrap();
+            let legacy_density = compute_mesh_density_trimmed(&norm_cw, legacy_trim_c);
+            let extracted_owned = extract_normalized_compact_inputs(Cow::Owned(mesh), &cw).unwrap();
+            assert_eq!(extracted_owned.trim_c, legacy_trim_c);
+            assert_eq!(extracted_owned.trim_v, legacy_trim_v);
+            assert_eq!(extracted_owned.cells_on_triangle, legacy_cot);
+            assert_eq!(extracted_owned.n_edges_on_cell, legacy_ne);
+            assert_eq!(extracted_owned.mesh_density, legacy_density);
+        }
+    }
 }

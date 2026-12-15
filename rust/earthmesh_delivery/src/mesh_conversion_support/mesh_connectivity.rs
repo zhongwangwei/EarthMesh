@@ -70,49 +70,6 @@ pub fn triangles_on_cell_one_based_from_mesh(
         .collect()
 }
 
-pub(crate) fn triangles_on_cell_fixed10_one_based_from_mesh(
-    mesh: &UnstructuredMesh,
-) -> io::Result<Vec<[u32; 10]>> {
-    mesh.w_to_m
-        .par_iter()
-        .enumerate()
-        .map(|(row_idx, row)| {
-            if row.len() > 10 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "w_to_m row {row_idx} width {} exceeds MPAS maxEdges 10",
-                        row.len()
-                    ),
-                ));
-            }
-            let mut out = [0u32; 10];
-            for (slot, value) in row.iter().copied().enumerate() {
-                if value < 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "w_to_m row {row_idx} slot {slot} has negative triangle id {value}"
-                        ),
-                    ));
-                }
-                let value_usize = value as usize;
-                if value_usize >= mesh.m_points.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "w_to_m row {row_idx} canonicals triangle id {value}, but only {} triangle rows exist",
-                            mesh.m_points.len()
-                        ),
-                    ));
-                }
-                out[slot] = value as u32;
-            }
-            Ok(out)
-        })
-        .collect()
-}
-
 pub fn n_edges_on_cell_usize_from_mesh(mesh: &UnstructuredMesh) -> io::Result<Vec<usize>> {
     mesh.n_w_to_m
         .par_iter()

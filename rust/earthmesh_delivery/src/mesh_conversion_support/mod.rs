@@ -2,7 +2,6 @@ mod mesh_connectivity;
 mod netcdf_rows;
 mod primitives;
 
-pub(crate) use mesh_connectivity::triangles_on_cell_fixed10_one_based_from_mesh;
 pub use mesh_connectivity::{
     cells_on_triangle_one_based_from_mesh, n_edges_on_cell_usize_from_mesh,
     triangles_on_cell_one_based_from_mesh,

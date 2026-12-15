@@ -98,3 +98,107 @@ pub fn area_triangle_reconstruction_error_one_based(
         avg_relative: sum_relative / count as f64,
     })
 }
+
+/// Exact structural/non-degeneracy guard matching [`area_triangle_reconstruction_error_one_based`]
+/// without computing expensive spherical triangle trig when vertices are clearly non-collinear.
+pub fn validate_area_triangle_cells_one_based(
+    area_triangle: &[f64],
+    cell_points: &[CartesianPoint],
+    cells_on_vertex: &[[usize; 3]],
+) -> Option<()> {
+    if area_triangle.len() < 3 || cells_on_vertex.len() < area_triangle.len() {
+        return None;
+    }
+
+    (2..area_triangle.len())
+        .into_par_iter()
+        .try_for_each(|vertex_id| -> Option<()> {
+            let cell_ids = cells_on_vertex[vertex_id];
+            if cell_ids.contains(&0) {
+                return None;
+            }
+            let c0 = *cell_points.get(cell_ids[0])?;
+            let c1 = *cell_points.get(cell_ids[1])?;
+            let c2 = *cell_points.get(cell_ids[2])?;
+            let ux = c1.x - c0.x;
+            let uy = c1.y - c0.y;
+            let uz = c1.z - c0.z;
+            let vx = c2.x - c0.x;
+            let vy = c2.y - c0.y;
+            let vz = c2.z - c0.z;
+            let cx = uy * vz - uz * vy;
+            let cy = uz * vx - ux * vz;
+            let cz = ux * vy - uy * vx;
+            let cross_sq = cx * cx + cy * cy + cz * cz;
+            if cross_sq > 1.0e-24
+                && c0.x.is_finite()
+                && c0.y.is_finite()
+                && c0.z.is_finite()
+                && c1.x.is_finite()
+                && c1.y.is_finite()
+                && c1.z.is_finite()
+                && c2.x.is_finite()
+                && c2.y.is_finite()
+                && c2.z.is_finite()
+            {
+                return Some(());
+            }
+            let p0 = PreparedArcPoint::from_cartesian(c0);
+            let p1 = PreparedArcPoint::from_cartesian(c1);
+            let p2 = PreparedArcPoint::from_cartesian(c2);
+            let exact = spherical_triangle_area_from_edges(
+                arc_length_prepared(p2, p1),
+                arc_length_prepared(p2, p0),
+                arc_length_prepared(p0, p1),
+            );
+            (exact != 0.0).then_some(())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinates::lonlat_degrees_to_unit_xyz;
+    use crate::LonLatDegrees;
+
+    #[test]
+    fn validate_area_triangle_cells_matches_reconstruction_contract() {
+        let p = |lon, lat| lonlat_degrees_to_unit_xyz(LonLatDegrees::new(lon, lat));
+        let dummy = CartesianPoint::new(0.0, 0.0, 0.0);
+        let cell_points = vec![
+            dummy,
+            dummy,
+            p(10.0, 0.0),
+            p(11.0, 0.0),
+            p(10.5, 1.0),
+            p(10.5, 0.0), // collinear on the equatorial great circle with vertices 2 and 3
+        ];
+        let area_triangle = vec![0.0, 0.0, 1.0];
+
+        for cov in [
+            [[0; 3], [0; 3], [2, 3, 4]],
+            [[0; 3], [0; 3], [0, 3, 4]],
+            [[0; 3], [0; 3], [2, 2, 3]],
+            [[0; 3], [0; 3], [2, 3, 99]],
+        ] {
+            let expected =
+                area_triangle_reconstruction_error_one_based(&area_triangle, &cell_points, &cov)
+                    .is_some();
+            let actual = validate_area_triangle_cells_one_based(&area_triangle, &cell_points, &cov)
+                .is_some();
+            assert_eq!(actual, expected, "mismatch for cov={cov:?}");
+        }
+        assert!(validate_area_triangle_cells_one_based(
+            &area_triangle,
+            &cell_points,
+            &[[0; 3], [0; 3], [2, 3, 4]],
+        )
+        .is_some());
+        assert!(validate_area_triangle_cells_one_based(
+            &area_triangle,
+            &cell_points,
+            &[[0; 3], [0; 3], [2, 2, 3]],
+        )
+        .is_none());
+    }
+}

@@ -21,7 +21,7 @@ pub fn validate_unstructured_mesh(mesh: &UnstructuredMesh) -> io::Result<()> {
             "w_to_m and n_w_to_m lengths must match w_points length",
         ));
     }
-    if mesh.n_w_to_m.iter().any(|&n| n < 0) {
+    if mesh.n_w_to_m.par_iter().any(|&n| n < 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "n_w_to_m values must be non-negative",

@@ -162,7 +162,10 @@ fn get_edge_connectivity_one_based_parallel(
 
     let mut cells_on_edge = vec![[0usize; 2]; total_edges];
     let mut vertices_on_edge = vec![[0usize; 2]; total_edges];
-    let new_eids: Vec<AtomicU32> = (0..(n * 3)).map(|_| AtomicU32::new(0)).collect();
+    let new_eids: Vec<AtomicU32> = (0..(n * 3))
+        .into_par_iter()
+        .map(|_| AtomicU32::new(0))
+        .collect();
 
     {
         struct EdgeChunk<'a> {

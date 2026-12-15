@@ -201,19 +201,47 @@ fn compute_edge_distance_angle_entry(
     angle = angle.clamp(-1.0, 1.0).acos();
 
     let edge_point = *edge_points.get(edge_id)?;
-    let lon_north = deg_to_rad(lon_edge_deg);
-    let lat_north = deg_to_rad(lat_edge_deg + 0.05);
-    let north_point = CartesianPoint::new(
-        lat_north.cos() * lon_north.cos(),
-        lat_north.cos() * lon_north.sin(),
-        lat_north.sin(),
-    );
-    let mut sign = plane_angle_signed(edge_point, north_point, vertex2, edge_point)?;
-    if sign.abs() > 1.0e-14 {
-        sign /= sign.abs();
-    } else {
-        sign = 1.0;
+    let r_xy_sq = edge_point.x * edge_point.x + edge_point.y * edge_point.y;
+    let mut fast_sign = None;
+    if r_xy_sq > 1.0e-5 {
+        let r_xy = r_xy_sq.sqrt();
+        // Exact unit-sphere displacement north by +0.05 deg from unit `edge_point`, avoiding 3 trig calls.
+        const COS_NORTH_STEP: f64 = 0.9999996192282494_f64;
+        const SIN_NORTH_STEP: f64 = 0.0008726645152351495_f64;
+        let scale_xy = COS_NORTH_STEP - (edge_point.z / r_xy) * SIN_NORTH_STEP;
+        let north_point = CartesianPoint::new(
+            scale_xy * edge_point.x,
+            scale_xy * edge_point.y,
+            edge_point.z * COS_NORTH_STEP + r_xy * SIN_NORTH_STEP,
+        );
+        let ab = vector_between(edge_point, north_point);
+        let ac = vector_between(edge_point, vertex2);
+        let mab_sq = dot(ab, ab);
+        let mac_sq = dot(ac, ac);
+        let cross_dot = dot(cross(ab, ac), edge_point);
+        if mab_sq > 0.0 && mac_sq > 1.0e-20 && cross_dot * cross_dot > 1.0e-18 * mab_sq * mac_sq {
+            fast_sign = Some(if cross_dot >= 0.0 { 1.0 } else { -1.0 });
+        }
     }
+    let sign = match fast_sign {
+        Some(s) => s,
+        None => {
+            let lon_north = deg_to_rad(lon_edge_deg);
+            let lat_north = deg_to_rad(lat_edge_deg + 0.05);
+            let north_point = CartesianPoint::new(
+                lat_north.cos() * lon_north.cos(),
+                lat_north.cos() * lon_north.sin(),
+                lat_north.sin(),
+            );
+            let mut s = plane_angle_signed(edge_point, north_point, vertex2, edge_point)?;
+            if s.abs() > 1.0e-14 {
+                s /= s.abs();
+            } else {
+                s = 1.0;
+            }
+            s
+        }
+    };
 
     angle *= sign;
     if angle > pi {
@@ -436,5 +464,103 @@ mod tests {
             0,
         )
         .is_none());
+    }
+
+    #[test]
+    fn fast_north_sign_matches_reference_plane_angle_across_spheres() {
+        let mut vertex_ll = vec![LonLatDegrees::new(0.0, 0.0); 2];
+        let mut cell_ll = vec![LonLatDegrees::new(0.0, 0.0); 2];
+        let mut edge_ll = vec![LonLatDegrees::new(0.0, 0.0); 2];
+        let mut voe = vec![[0usize, 0]; 2];
+        let mut coe = vec![[0usize, 0]; 2];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f64 = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            let bits = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            (bits >> 11) as f64 / ((1u64 << 53) as f64)
+        };
+        for _ in 0..200 {
+            let lon0 = -180.0 + 360.0 * next_f64();
+            let lat0 = -89.95 + 179.9 * next_f64();
+            let lon1 = lon0 + (next_f64() - 0.5) * 0.5;
+            let lat1 = (lat0 + (next_f64() - 0.5) * 0.5).clamp(-89.98, 89.98);
+            let clon0 = 0.5 * (lon0 + lon1) + (next_f64() - 0.5) * 0.2;
+            let clat0 = (0.5 * (lat0 + lat1) + (next_f64() - 0.5) * 0.2).clamp(-89.98, 89.98);
+            let clon1 = clon0 + 0.1;
+            let clat1 = (clat0 - 0.1).clamp(-89.98, 89.98);
+            let v0 = vertex_ll.len();
+            vertex_ll.push(LonLatDegrees::new(lon0, lat0));
+            vertex_ll.push(LonLatDegrees::new(lon1, lat1));
+            let c0 = cell_ll.len();
+            cell_ll.push(LonLatDegrees::new(clon0, clat0));
+            cell_ll.push(LonLatDegrees::new(clon1, clat1));
+            let eid = edge_ll.len();
+            edge_ll.push(LonLatDegrees::new(0.5 * (lon0 + lon1), 0.5 * (lat0 + lat1)));
+            voe.push([v0, v0 + 1]);
+            coe.push([c0, c0 + 1]);
+            let _ = eid;
+        }
+        // Include near-meridional and near-polar edges explicitly.
+        for (lon0, lat0, lon1, lat1) in [
+            (10.0, 20.0, 10.0, 20.5),
+            (10.0, 20.5, 10.0, 20.0),
+            (-179.9, 89.92, 0.1, 89.96),
+            (45.0, -89.93, 45.05, -89.91),
+        ] {
+            let v0 = vertex_ll.len();
+            vertex_ll.push(LonLatDegrees::new(lon0, lat0));
+            vertex_ll.push(LonLatDegrees::new(lon1, lat1));
+            let c0 = cell_ll.len();
+            cell_ll.push(LonLatDegrees::new(lon0 - 0.05, lat0));
+            cell_ll.push(LonLatDegrees::new(lon0 + 0.05, lat0));
+            edge_ll.push(LonLatDegrees::new(0.5 * (lon0 + lon1), 0.5 * (lat0 + lat1)));
+            voe.push([v0, v0 + 1]);
+            coe.push([c0, c0 + 1]);
+        }
+        let to_xyz = |s: &[LonLatDegrees]| {
+            s.iter()
+                .copied()
+                .map(lonlat_degrees_to_unit_xyz)
+                .collect::<Vec<_>>()
+        };
+        let verts = to_xyz(&vertex_ll);
+        let cells = to_xyz(&cell_ll);
+        let edges = to_xyz(&edge_ll);
+        let out = edge_distance_angle_from_lonlat_one_based(
+            &verts, &cells, &edges, &voe, &coe, &vertex_ll, &edge_ll,
+        )
+        .unwrap();
+        for eid in 2..voe.len() {
+            let [v0, v1] = voe[eid];
+            let [c0, c1] = coe[eid];
+            let dv = arc_length_unit_sphere(verts[v0], verts[v1]);
+            let dc = arc_length_unit_sphere(cells[c0], cells[c1]);
+            let mut angle = ((deg_to_rad(vertex_ll[v1].lat_degrees)
+                - deg_to_rad(vertex_ll[v0].lat_degrees))
+                / dv)
+                .clamp(-1.0, 1.0)
+                .acos();
+            let lon_n = deg_to_rad(edge_ll[eid].lon_degrees);
+            let lat_n = deg_to_rad(edge_ll[eid].lat_degrees + 0.05);
+            let north = CartesianPoint::new(
+                lat_n.cos() * lon_n.cos(),
+                lat_n.cos() * lon_n.sin(),
+                lat_n.sin(),
+            );
+            let mut s = plane_angle_signed(edges[eid], north, verts[v1], edges[eid]).unwrap();
+            s = if s.abs() > 1.0e-14 { s / s.abs() } else { 1.0 };
+            angle *= s;
+            if angle > std::f64::consts::PI {
+                angle -= 2.0 * std::f64::consts::PI;
+            }
+            if angle < -std::f64::consts::PI {
+                angle += 2.0 * std::f64::consts::PI;
+            }
+            assert_eq!(out.dc_edge[eid].to_bits(), dc.to_bits());
+            assert_eq!(out.dv_edge[eid].to_bits(), dv.to_bits());
+            assert_eq!(out.angle_edge[eid].to_bits(), angle.to_bits());
+        }
     }
 }
