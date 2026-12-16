@@ -128,7 +128,14 @@ impl MeshState {
     /// Rotation rather than a scan: each step crosses one of the two edges at
     /// the site, always the same one relative to it, so the walk comes back
     /// round having visited each incident triangle exactly once.
-    pub fn triangle_fan_from(&self, site: usize, seed: usize) -> Result<Vec<usize>, VoronoiError> {
+    /// Populate `fan` with the triangles having `site` as a corner, in rotational order, starting at `seed`.
+    pub fn triangle_fan_into(
+        &self,
+        site: usize,
+        seed: usize,
+        fan: &mut Vec<usize>,
+    ) -> Result<(), VoronoiError> {
+        fan.clear();
         let corner_of = |triangle: usize| {
             self.is_triangle_live(triangle)
                 .then(|| {
@@ -148,7 +155,7 @@ impl MeshState {
             return Err(VoronoiError::SeedDoesNotTouchTheSite { site, seed });
         };
 
-        let mut fan = vec![seed];
+        fan.push(seed);
         let mut current = seed;
         // Slots, not the active count. This is a runaway backstop, so any bound
         // at least as large as the number of live triangles is correct, and the
@@ -164,7 +171,7 @@ impl MeshState {
                 return Err(VoronoiError::FanIsOpen { site, at: current });
             }
             if next == seed {
-                return Ok(fan);
+                return Ok(());
             }
             let Some(next_corner) = corner_of(next) else {
                 return Err(VoronoiError::SeedDoesNotTouchTheSite { site, seed: next });
@@ -177,6 +184,12 @@ impl MeshState {
             site,
             visited: fan.len(),
         })
+    }
+
+    pub fn triangle_fan_from(&self, site: usize, seed: usize) -> Result<Vec<usize>, VoronoiError> {
+        let mut fan = Vec::with_capacity(8);
+        self.triangle_fan_into(site, seed, &mut fan)?;
+        Ok(fan)
     }
 
     /// The fan around a site, finding a starting triangle by scanning.

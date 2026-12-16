@@ -524,9 +524,19 @@ fn assemble_region_sphere_parallel_base(
         .map(Vec::len)
         .sum();
     let mut triangles = Vec::with_capacity(total_leaf_tris + transition_count + 2);
-    triangles.resize(2, [1usize; 3]);
-    for face_tris in face_triangles {
-        triangles.extend(face_tris);
+    triangles.resize(2 + total_leaf_tris, [1usize; 3]);
+    {
+        let mut rest = &mut triangles[2..];
+        let mut dst_slices = Vec::with_capacity(face_triangles.len());
+        for face_tris in &face_triangles {
+            let (head, tail) = rest.split_at_mut(face_tris.len());
+            dst_slices.push(head);
+            rest = tail;
+        }
+        dst_slices
+            .into_par_iter()
+            .zip(face_triangles.into_par_iter())
+            .for_each(|(dst, src)| dst.copy_from_slice(&src));
     }
     for triangles_of_parent in state.custom_transition_triangles().values() {
         for &triangle in triangles_of_parent {

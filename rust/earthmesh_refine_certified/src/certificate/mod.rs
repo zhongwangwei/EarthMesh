@@ -169,22 +169,217 @@ impl Certificate {
         mesh: &MeshState,
     ) -> Result<GeometryCertificateReport, CertificateError> {
         let angle_contract_id = self.angle_contract_id()?;
-        prove_angle_window_with_outward_intervals(mesh, self)?;
-        let angles = fast_angle_filter(mesh)?;
+        let bounds = interval_angle_bounds(self)?;
+        let vertices = mesh.vertices();
+        let triangles = mesh.triangles();
+        let neighbours_table = mesh.neighbours();
+        let degrees: Vec<AtomicU32> = (0..vertices.len())
+            .into_par_iter()
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        let seeds: Vec<AtomicUsize> = (0..vertices.len())
+            .into_par_iter()
+            .map(|_| AtomicUsize::new(usize::MAX))
+            .collect();
+        let mut circumcentres = vec![CartesianPoint::new(0.0, 0.0, 0.0); triangles.len()];
+        let mut circumcentre_status = vec![0u8; triangles.len()];
+
+        let chunks: Vec<FusedTriangleAuditChunk> = triangles
+            .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+            .zip(circumcentres.par_chunks_mut(PARALLEL_AUDIT_CHUNK_SIZE))
+            .zip(circumcentre_status.par_chunks_mut(PARALLEL_AUDIT_CHUNK_SIZE))
+            .enumerate()
+            .map(|(chunk_idx, ((chunk, cc_chunk), st_chunk))| {
+                let start = chunk_idx * PARALLEL_AUDIT_CHUNK_SIZE;
+                let mut interval_err = None;
+                let mut degenerate_err = None;
+                let mut min_cos = f64::INFINITY;
+                let mut max_cos = f64::NEG_INFINITY;
+                let mut any_angle = false;
+                let mut orientation_predicate_err = None;
+                let mut orientation_errors = 0usize;
+                let mut local_faces = 0usize;
+                let mut local_edges = 0usize;
+                let mut local_open = 0usize;
+                let mut delaunay_predicate_err = None;
+                let mut local_delaunay = 0usize;
+
+                for (offset, &corners) in chunk.iter().enumerate() {
+                    let triangle = start + offset;
+                    if triangle < MESH_STATE_FIRST_ID || !mesh.is_triangle_live(triangle) {
+                        continue;
+                    }
+                    let points = corners.map(|site| vertices[site]);
+                    if let Err(err) =
+                        prove_triangle_angle_window_points(triangle, points, self, bounds)
+                    {
+                        interval_err = Some(err);
+                        break;
+                    }
+                    let barycentre = CartesianPoint::new(
+                        (points[0].x + points[1].x + points[2].x) / 3.0,
+                        (points[0].y + points[1].y + points[2].y) / 3.0,
+                        (points[0].z + points[1].z + points[2].z) / 3.0,
+                    );
+                    if let Some(center) =
+                        earthmesh_mesh::spherical_circumcenter_from_barycenter(barycentre, points)
+                    {
+                        cc_chunk[offset] = center;
+                        st_chunk[offset] = u8::from(!circumcentre_is_equidistant(center, points));
+                    } else {
+                        st_chunk[offset] = 2;
+                    }
+                    if degenerate_err.is_none() {
+                        match spherical_triangle_angle_cosines(points) {
+                            Some(cosines) => {
+                                any_angle = true;
+                                for cos in cosines {
+                                    min_cos = min_cos.min(cos);
+                                    max_cos = max_cos.max(cos);
+                                }
+                            }
+                            None => {
+                                degenerate_err =
+                                    Some(CertificateError::DegenerateTriangle { triangle });
+                            }
+                        }
+                    }
+                    if orientation_predicate_err.is_none() {
+                        match orientation_on_sphere(points[0], points[1], points[2]) {
+                            Ok(Sign::Positive) => {}
+                            Ok(Sign::Negative | Sign::Zero) => orientation_errors += 1,
+                            Err(e) => {
+                                orientation_predicate_err =
+                                    Some(CertificateError::GeometricPredicate(e.to_string()));
+                            }
+                        }
+                    }
+                    local_faces += 1;
+                    let neighbours = neighbours_table[triangle];
+                    for (corner, u) in corners.into_iter().enumerate() {
+                        degrees[u].fetch_add(1, Ordering::Relaxed);
+                        seeds[u].fetch_min(triangle, Ordering::Relaxed);
+                        let other = neighbours[corner];
+                        if other == 0 {
+                            local_open += 1;
+                            local_edges += 1;
+                        } else if triangle < other {
+                            local_edges += 1;
+                        }
+                        if delaunay_predicate_err.is_none() && other != 0 && triangle <= other {
+                            let edge = [corners[(corner + 1) % 3], corners[(corner + 2) % 3]];
+                            if let Some(d) =
+                                triangles[other].iter().copied().find(|v| !edge.contains(v))
+                            {
+                                match in_circle_on_sphere(
+                                    points[0],
+                                    points[1],
+                                    points[2],
+                                    vertices[d],
+                                ) {
+                                    Ok(Sign::Positive) => local_delaunay += 1,
+                                    Ok(Sign::Negative | Sign::Zero) => {}
+                                    Err(e) => {
+                                        delaunay_predicate_err = Some(
+                                            CertificateError::GeometricPredicate(e.to_string()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                FusedTriangleAuditChunk {
+                    interval_err,
+                    degenerate_err,
+                    min_cos,
+                    max_cos,
+                    any_angle,
+                    orientation_predicate_err,
+                    orientation_errors,
+                    faces: local_faces,
+                    edges: local_edges,
+                    open_edges: local_open,
+                    delaunay_predicate_err,
+                    delaunay_violations: local_delaunay,
+                }
+            })
+            .collect();
+
+        let mut degenerate_err = None;
+        let mut min_cos = f64::INFINITY;
+        let mut max_cos = f64::NEG_INFINITY;
+        let mut any_angle = false;
+        let mut orientation_predicate_err = None;
+        let mut orientation_errors = 0usize;
+        let mut faces = 0usize;
+        let mut edges = 0usize;
+        let mut open_edges = 0usize;
+        let mut delaunay_predicate_err = None;
+        let mut delaunay_violations = 0usize;
+
+        for chunk in chunks {
+            if let Some(err) = chunk.interval_err {
+                return Err(err);
+            }
+            if degenerate_err.is_none() {
+                degenerate_err = chunk.degenerate_err;
+            }
+            if chunk.any_angle {
+                any_angle = true;
+                min_cos = min_cos.min(chunk.min_cos);
+                max_cos = max_cos.max(chunk.max_cos);
+            }
+            if orientation_predicate_err.is_none() {
+                orientation_predicate_err = chunk.orientation_predicate_err;
+            }
+            orientation_errors += chunk.orientation_errors;
+            faces += chunk.faces;
+            edges += chunk.edges;
+            open_edges += chunk.open_edges;
+            if delaunay_predicate_err.is_none() {
+                delaunay_predicate_err = chunk.delaunay_predicate_err;
+            }
+            delaunay_violations += chunk.delaunay_violations;
+        }
+
+        if let Some(err) = degenerate_err {
+            return Err(err);
+        }
+        let angles = if any_angle {
+            AngleSummary {
+                min: max_cos.acos().to_degrees(),
+                max: min_cos.acos().to_degrees(),
+            }
+        } else {
+            AngleSummary {
+                min: f64::INFINITY,
+                max: f64::NEG_INFINITY,
+            }
+        };
         if angles.min < self.min_angle_degrees || angles.max > self.max_angle_degrees {
             return Err(CertificateError::AngleOutOfRange {
                 min_angle: angles.min,
                 max_angle: angles.max,
             });
         }
-        verify_face_orientations(mesh)?;
-        let topology = topology(mesh);
+        if let Some(err) = orientation_predicate_err {
+            return Err(err);
+        }
+        if orientation_errors > 0 {
+            return Err(CertificateError::GeometryGateResiduals(orientation_errors));
+        }
+        let topology = topology_from_degrees(mesh, &degrees, faces, edges, open_edges);
         check_topology(&topology)?;
-        let delaunay_violations = delaunay_violations(mesh)?;
+        if let Some(err) = delaunay_predicate_err {
+            return Err(err);
+        }
         if delaunay_violations != 0 {
             return Err(CertificateError::Delaunay(delaunay_violations));
         }
-        let dual = verify_dual(mesh)?;
+        let dual =
+            verify_dual_with_precomputed(mesh, &seeds, &circumcentres, &circumcentre_status)?;
         let report = GeometryCertificateReport {
             schema_version: CERTIFICATE_SCHEMA_VERSION,
             angle_contract_id,
@@ -721,11 +916,20 @@ fn prove_triangle_angle_window(
     certificate: &Certificate,
     bounds: IntervalAngleBounds,
 ) -> Result<(), CertificateError> {
-    let corners = mesh.triangles()[triangle];
+    let corners = mesh.triangles()[triangle].map(|site| mesh.vertices()[site]);
+    prove_triangle_angle_window_points(triangle, corners, certificate, bounds)
+}
+
+fn prove_triangle_angle_window_points(
+    triangle: usize,
+    corners: [CartesianPoint; 3],
+    certificate: &Certificate,
+    bounds: IntervalAngleBounds,
+) -> Result<(), CertificateError> {
     for corner in 0..3 {
-        let a = IntervalPoint::exact(mesh.vertices()[corners[corner]]);
-        let b = IntervalPoint::exact(mesh.vertices()[corners[(corner + 1) % 3]]);
-        let c = IntervalPoint::exact(mesh.vertices()[corners[(corner + 2) % 3]]);
+        let a = IntervalPoint::exact(corners[corner]);
+        let b = IntervalPoint::exact(corners[(corner + 1) % 3]);
+        let c = IntervalPoint::exact(corners[(corner + 2) % 3]);
         let aa = a.dot(a);
         let tangent_b = b.scaled(aa).sub(a.scaled(a.dot(b)));
         let tangent_c = c.scaled(aa).sub(a.scaled(a.dot(c)));
@@ -1008,6 +1212,21 @@ impl std::fmt::Display for CertificateError {
 }
 impl std::error::Error for CertificateError {}
 
+struct FusedTriangleAuditChunk {
+    interval_err: Option<CertificateError>,
+    degenerate_err: Option<CertificateError>,
+    min_cos: f64,
+    max_cos: f64,
+    any_angle: bool,
+    orientation_predicate_err: Option<CertificateError>,
+    orientation_errors: usize,
+    faces: usize,
+    edges: usize,
+    open_edges: usize,
+    delaunay_predicate_err: Option<CertificateError>,
+    delaunay_violations: usize,
+}
+
 struct Topology {
     vertices: usize,
     edges: usize,
@@ -1040,6 +1259,7 @@ fn topology_error_count(topology: &Topology) -> usize {
 
 fn topology(mesh: &MeshState) -> Topology {
     let degrees: Vec<AtomicU32> = (0..mesh.vertices().len())
+        .into_par_iter()
         .map(|_| AtomicU32::new(0))
         .collect();
     let (faces, edge_count, open_edges) = mesh
@@ -1075,7 +1295,16 @@ fn topology(mesh: &MeshState) -> Topology {
             || (0usize, 0usize, 0usize),
             |acc, item| (acc.0 + item.0, acc.1 + item.1, acc.2 + item.2),
         );
+    topology_from_degrees(mesh, &degrees, faces, edge_count, open_edges)
+}
 
+fn topology_from_degrees(
+    mesh: &MeshState,
+    degrees: &[AtomicU32],
+    faces: usize,
+    edge_count: usize,
+    open_edges: usize,
+) -> Topology {
     let degree_chunks: Vec<(isize, Vec<(usize, usize)>)> = degrees
         .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
         .enumerate()
@@ -1144,21 +1373,33 @@ fn angle_summary_for_range(
     start: usize,
     len: usize,
 ) -> Result<AngleSummary, CertificateError> {
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
+    let mut min_cos = f64::INFINITY;
+    let mut max_cos = f64::NEG_INFINITY;
+    let mut any = false;
     for triangle in start..start + len {
         if !mesh.is_triangle_live(triangle) {
             continue;
         }
         let corners = mesh.triangles()[triangle];
-        let angles = spherical_triangle_angles(corners.map(|v| mesh.vertices()[v]))
+        let cosines = spherical_triangle_angle_cosines(corners.map(|v| mesh.vertices()[v]))
             .ok_or(CertificateError::DegenerateTriangle { triangle })?;
-        for angle in angles {
-            min = min.min(angle);
-            max = max.max(angle);
+        any = true;
+        for cos in cosines {
+            min_cos = min_cos.min(cos);
+            max_cos = max_cos.max(cos);
         }
     }
-    Ok(AngleSummary { min, max })
+    if any {
+        Ok(AngleSummary {
+            min: max_cos.acos().to_degrees(),
+            max: min_cos.acos().to_degrees(),
+        })
+    } else {
+        Ok(AngleSummary {
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+        })
+    }
 }
 
 fn angle_filter_for_triangles(
@@ -1383,6 +1624,7 @@ struct DualReport {
 
 fn verify_dual(mesh: &MeshState) -> Result<DualReport, CertificateError> {
     let seeds: Vec<AtomicUsize> = (0..mesh.vertices().len())
+        .into_par_iter()
         .map(|_| AtomicUsize::new(usize::MAX))
         .collect();
     mesh.triangles()
@@ -1401,6 +1643,95 @@ fn verify_dual(mesh: &MeshState) -> Result<DualReport, CertificateError> {
             }
         });
 
+    verify_dual_with_seeds(mesh, &seeds)
+}
+
+fn verify_dual_with_precomputed(
+    mesh: &MeshState,
+    seeds: &[AtomicUsize],
+    circumcentres: &[CartesianPoint],
+    circumcentre_status: &[u8],
+) -> Result<DualReport, CertificateError> {
+    let chunks: Vec<Result<DualReport, CertificateError>> = mesh
+        .vertices()
+        .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk, vertices)| {
+            let start = chunk * PARALLEL_AUDIT_CHUNK_SIZE;
+            let mut report = DualReport::default();
+            let mut cell = earthmesh_mesh::VoronoiCell {
+                site: 0,
+                triangles: Vec::with_capacity(8),
+                corners: Vec::with_capacity(8),
+            };
+            for (offset, seed) in seeds[start..start + vertices.len()].iter().enumerate() {
+                let site = start + offset;
+                if !mesh.is_vertex_live(site) {
+                    continue;
+                }
+                let seed = seed.load(Ordering::Relaxed);
+                if seed == usize::MAX {
+                    return Err(CertificateError::Dual(format!(
+                        "site {site} is in no triangle"
+                    )));
+                }
+                mesh.triangle_fan_into(site, seed, &mut cell.triangles)
+                    .map_err(|e| CertificateError::Dual(e.to_string()))?;
+                if let Some((min_pos, _)) =
+                    cell.triangles.iter().enumerate().min_by_key(|(_, &t)| t)
+                {
+                    cell.triangles.rotate_left(min_pos);
+                }
+                cell.site = site;
+                cell.corners.clear();
+                let mut reciprocal = 0usize;
+                for &triangle in &cell.triangles {
+                    if circumcentre_status[triangle] == 2 {
+                        return Err(CertificateError::Dual(
+                            earthmesh_mesh::VoronoiError::CircumcentreUndefined { triangle }
+                                .to_string(),
+                        ));
+                    }
+                    cell.corners.push(circumcentres[triangle]);
+                    if !mesh.triangles()[triangle].contains(&site) {
+                        reciprocal += 1;
+                    }
+                    if circumcentre_status[triangle] != 0 {
+                        reciprocal += 1;
+                    }
+                }
+                let invalid = usize::from(
+                    !(5..=7).contains(&cell.degree())
+                        || cell.area_on_unit_sphere().unwrap_or(0.0) <= 0.0
+                        || !voronoi_cell_is_convex_and_contains_site(mesh, &cell),
+                );
+                report.cells += 1;
+                report.invalid_cells += invalid;
+                report.reciprocal_errors += reciprocal;
+            }
+            Ok(report)
+        })
+        .collect();
+    let mut report = DualReport::default();
+    for chunk in chunks {
+        let chunk = chunk?;
+        report.cells += chunk.cells;
+        report.invalid_cells += chunk.invalid_cells;
+        report.reciprocal_errors += chunk.reciprocal_errors;
+    }
+    if report.invalid_cells != 0 || report.reciprocal_errors != 0 {
+        return Err(CertificateError::Dual(format!(
+            "invalid Voronoi cells={}, reciprocal errors={}",
+            report.invalid_cells, report.reciprocal_errors
+        )));
+    }
+    Ok(report)
+}
+
+fn verify_dual_with_seeds(
+    mesh: &MeshState,
+    seeds: &[AtomicUsize],
+) -> Result<DualReport, CertificateError> {
     let chunks: Vec<Result<DualReport, CertificateError>> = mesh
         .vertices()
         .par_chunks(PARALLEL_AUDIT_CHUNK_SIZE)
@@ -1408,7 +1739,7 @@ fn verify_dual(mesh: &MeshState) -> Result<DualReport, CertificateError> {
         .map(|(chunk, vertices)| {
             dual_report_for_range_atomic(
                 mesh,
-                &seeds,
+                seeds,
                 chunk * PARALLEL_AUDIT_CHUNK_SIZE,
                 vertices.len(),
             )
@@ -1592,6 +1923,14 @@ fn chord(a: earthmesh_mesh::CartesianPoint, b: earthmesh_mesh::CartesianPoint) -
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
 }
 
+fn spherical_triangle_angle_cosines(p: [earthmesh_mesh::CartesianPoint; 3]) -> Option<[f64; 3]> {
+    Some([
+        angle_cos_at(p[0], p[1], p[2])?,
+        angle_cos_at(p[1], p[2], p[0])?,
+        angle_cos_at(p[2], p[0], p[1])?,
+    ])
+}
+
 pub(crate) fn spherical_triangle_angles(
     p: [earthmesh_mesh::CartesianPoint; 3],
 ) -> Option<[f64; 3]> {
@@ -1602,15 +1941,22 @@ pub(crate) fn spherical_triangle_angles(
     ])
 }
 
-fn angle_at(
+fn angle_cos_at(
     a: earthmesh_mesh::CartesianPoint,
     b: earthmesh_mesh::CartesianPoint,
     c: earthmesh_mesh::CartesianPoint,
 ) -> Option<f64> {
     let ab = tangent(a, b)?;
     let ac = tangent(a, c)?;
-    let cos = (ab.x * ac.x + ab.y * ac.y + ab.z * ac.z).clamp(-1.0, 1.0);
-    Some(cos.acos().to_degrees())
+    Some((ab.x * ac.x + ab.y * ac.y + ab.z * ac.z).clamp(-1.0, 1.0))
+}
+
+fn angle_at(
+    a: earthmesh_mesh::CartesianPoint,
+    b: earthmesh_mesh::CartesianPoint,
+    c: earthmesh_mesh::CartesianPoint,
+) -> Option<f64> {
+    angle_cos_at(a, b, c).map(|cos| cos.acos().to_degrees())
 }
 
 fn tangent(
@@ -2225,5 +2571,68 @@ mod tests {
             .verify_geometry_pair(&tight_secondary, &whole.mesh, None)
             .unwrap_err();
         assert!(err.starts_with("final geometry: "), "{err}");
+    }
+
+    #[test]
+    fn fused_verify_geometry_matches_fast_angle_bits_and_error_precedence() {
+        let grid = MotherGrid::generate(5).unwrap();
+        let cert = Certificate::final_delivery();
+        let report = cert.verify_geometry(&grid.mesh).unwrap();
+        let ref_angles = fast_angle_filter(&grid.mesh).unwrap();
+        let ref_dual = verify_dual(&grid.mesh).unwrap();
+        assert_eq!(report.min_angle_degrees.to_bits(), ref_angles.min.to_bits());
+        assert_eq!(report.max_angle_degrees.to_bits(), ref_angles.max.to_bits());
+        assert_eq!(report.voronoi_cells, ref_dual.cells);
+        assert_eq!(report.voronoi_invalid_cells, ref_dual.invalid_cells);
+        assert_eq!(report.voronoi_reciprocal_errors, ref_dual.reciprocal_errors);
+
+        // Precomputed dual audit must agree with `verify_dual` even on a radial-perturbed site.
+        let mut radial_vertices = grid.mesh.vertices().to_vec();
+        radial_vertices[2].x *= 1.5;
+        radial_vertices[2].y *= 1.5;
+        radial_vertices[2].z *= 1.5;
+        let radial_mesh =
+            MeshState::from_parts(radial_vertices, grid.mesh.triangles().to_vec()).unwrap();
+        let seeds: Vec<AtomicUsize> = (0..radial_mesh.vertices().len())
+            .map(|_| AtomicUsize::new(usize::MAX))
+            .collect();
+        let mut circumcentres =
+            vec![CartesianPoint::new(0.0, 0.0, 0.0); radial_mesh.triangles().len()];
+        let mut status = vec![0u8; radial_mesh.triangles().len()];
+        for tri in radial_mesh.active_triangle_slots() {
+            let corners = radial_mesh.triangles()[tri];
+            for s in corners {
+                seeds[s].fetch_min(tri, Ordering::Relaxed);
+            }
+            let pts = corners.map(|s| radial_mesh.vertices()[s]);
+            let bary = CartesianPoint::new(
+                (pts[0].x + pts[1].x + pts[2].x) / 3.0,
+                (pts[0].y + pts[1].y + pts[2].y) / 3.0,
+                (pts[0].z + pts[1].z + pts[2].z) / 3.0,
+            );
+            if let Some(cc) = earthmesh_mesh::spherical_circumcenter_from_barycenter(bary, pts) {
+                circumcentres[tri] = cc;
+                status[tri] = u8::from(!circumcentre_is_equidistant(cc, pts));
+            } else {
+                status[tri] = 2;
+            }
+        }
+        assert_eq!(
+            verify_dual_with_precomputed(&radial_mesh, &seeds, &circumcentres, &status),
+            verify_dual(&radial_mesh)
+        );
+
+        // Error precedence: interval/out-of-range check must run before orientation/topology/delaunay.
+        let mut inverted_tris = grid.mesh.triangles().to_vec();
+        inverted_tris[2] = [
+            inverted_tris[2][0],
+            inverted_tris[2][2],
+            inverted_tris[2][1],
+        ];
+        let inverted = MeshState::from_parts(grid.mesh.vertices().to_vec(), inverted_tris).unwrap();
+        assert_eq!(
+            cert.verify_geometry(&inverted),
+            Err(CertificateError::GeometryGateResiduals(1))
+        );
     }
 }

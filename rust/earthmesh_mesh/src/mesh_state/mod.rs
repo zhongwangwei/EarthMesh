@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
@@ -160,22 +161,6 @@ struct EdgeClaim {
     corner: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct EdgeClaim32 {
-    edge: (u32, u32),
-    triangle: u32,
-    corner: u8,
-}
-
-#[inline]
-fn edge_key_u32(left: u32, right: u32) -> (u32, u32) {
-    if left <= right {
-        (left, right)
-    } else {
-        (right, left)
-    }
-}
-
 fn push_triangle_edge_claims(claims: &mut Vec<EdgeClaim>, triangle: usize, corners: [usize; 3]) {
     for corner in 0..3 {
         claims.push(EdgeClaim {
@@ -193,6 +178,217 @@ fn push_triangle_edge_keys(claims: &mut Vec<(usize, usize)>, corners: [usize; 3]
             corners[(corner + 2) % 3],
         ));
     }
+}
+
+fn build_neighbours_csr_u32(
+    vertices_len: usize,
+    triangles: &[[usize; 3]],
+) -> Result<Vec<[usize; 3]>, Vec<MeshStateError>> {
+    const CHUNK: usize = 65_536;
+    let active_tris = triangles.len().saturating_sub(MESH_STATE_FIRST_ID);
+    if active_tris == 0 {
+        return Ok(vec![[0usize; 3]; triangles.len()]);
+    }
+    let total_claims = active_tris * 3;
+    let tri_tail = &triangles[MESH_STATE_FIRST_ID..];
+
+    // Pass 1: count incident half-edges per smaller vertex `v0`.
+    let counts: Vec<AtomicU32> = if vertices_len > CHUNK {
+        (0..vertices_len)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(0))
+            .collect()
+    } else {
+        (0..vertices_len).map(|_| AtomicU32::new(0)).collect()
+    };
+    if active_tris > CHUNK {
+        tri_tail.par_chunks(CHUNK).for_each(|chunk| {
+            for &[a, b, c] in chunk {
+                counts[b.min(c)].fetch_add(1, Ordering::Relaxed);
+                counts[c.min(a)].fetch_add(1, Ordering::Relaxed);
+                counts[a.min(b)].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    } else {
+        for &[a, b, c] in tri_tail {
+            counts[b.min(c)].fetch_add(1, Ordering::Relaxed);
+            counts[c.min(a)].fetch_add(1, Ordering::Relaxed);
+            counts[a.min(b)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Pass 2: parallel chunked prefix sum -> `offsets` + reset `counts` to CSR write cursors.
+    let mut offsets = vec![0u32; vertices_len + 1];
+    if vertices_len > CHUNK {
+        let chunk_totals: Vec<u32> = counts
+            .par_chunks(CHUNK)
+            .map(|chunk| chunk.iter().map(|c| c.load(Ordering::Relaxed)).sum())
+            .collect();
+        let mut chunk_starts = Vec::with_capacity(chunk_totals.len());
+        let mut running = 0u32;
+        for total in chunk_totals {
+            chunk_starts.push(running);
+            running += total;
+        }
+        debug_assert_eq!(running as usize, total_claims);
+        offsets[..vertices_len]
+            .par_chunks_mut(CHUNK)
+            .zip(counts.par_chunks(CHUNK))
+            .enumerate()
+            .for_each(|(chunk_idx, (off_chunk, cursor_chunk))| {
+                let mut cur = chunk_starts[chunk_idx];
+                for (off_slot, cursor) in off_chunk.iter_mut().zip(cursor_chunk.iter()) {
+                    let deg = cursor.load(Ordering::Relaxed);
+                    *off_slot = cur;
+                    cursor.store(cur, Ordering::Relaxed);
+                    cur += deg;
+                }
+            });
+    } else {
+        let mut cur = 0u32;
+        for (off_slot, cursor) in offsets[..vertices_len].iter_mut().zip(counts.iter()) {
+            let deg = cursor.load(Ordering::Relaxed);
+            *off_slot = cur;
+            cursor.store(cur, Ordering::Relaxed);
+            cur += deg;
+        }
+        debug_assert_eq!(cur as usize, total_claims);
+    }
+    offsets[vertices_len] = total_claims as u32;
+
+    // Pass 3: parallel scatter `(v1 << 32) | (tri << 2) | corner` into CSR buckets.
+    let entries: Vec<AtomicU64> = if total_claims > CHUNK {
+        (0..total_claims)
+            .into_par_iter()
+            .map(|_| AtomicU64::new(0))
+            .collect()
+    } else {
+        (0..total_claims).map(|_| AtomicU64::new(0)).collect()
+    };
+    let scatter_chunk = |base_tri: usize, chunk: &[[usize; 3]]| {
+        for (offset, &[a, b, c]) in chunk.iter().enumerate() {
+            let tri = (base_tri + offset) as u32;
+            let tri_shifted = tri << 2;
+            for (u, v, corner) in [(b, c, 0u32), (c, a, 1u32), (a, b, 2u32)] {
+                let (v0, v1) = if u <= v { (u, v as u32) } else { (v, u as u32) };
+                let pos = counts[v0].fetch_add(1, Ordering::Relaxed) as usize;
+                let packed = (u64::from(v1) << 32) | u64::from(tri_shifted | corner);
+                entries[pos].store(packed, Ordering::Relaxed);
+            }
+        }
+    };
+    if active_tris > CHUNK {
+        tri_tail
+            .par_chunks(CHUNK)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                scatter_chunk(MESH_STATE_FIRST_ID + chunk_idx * CHUNK, chunk);
+            });
+    } else {
+        scatter_chunk(MESH_STATE_FIRST_ID, tri_tail);
+    }
+    drop(counts);
+
+    // Pass 4: parallel per-`v0` bucket sort, non-manifold check & direct atomic neighbour writes.
+    let total_slots = triangles.len() * 3;
+    let neighbours_flat: Vec<AtomicU32> = if total_slots > CHUNK {
+        (0..total_slots)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(0))
+            .collect()
+    } else {
+        (0..total_slots).map(|_| AtomicU32::new(0)).collect()
+    };
+
+    let pair_vertex_range = |start_v: usize, end_v: usize| -> Vec<MeshStateError> {
+        let mut local_errors = Vec::new();
+        let mut bucket: Vec<u64> = Vec::with_capacity(16);
+        for v0 in start_v..end_v {
+            let s = offsets[v0] as usize;
+            let e = offsets[v0 + 1] as usize;
+            if s == e {
+                continue;
+            }
+            bucket.clear();
+            bucket.extend(entries[s..e].iter().map(|x| x.load(Ordering::Relaxed)));
+            if bucket.len() > 1 {
+                bucket.sort_unstable();
+            }
+            let mut i = 0;
+            while i < bucket.len() {
+                let v1 = (bucket[i] >> 32) as u32;
+                let mut j = i + 1;
+                while j < bucket.len() && ((bucket[j] >> 32) as u32) == v1 {
+                    j += 1;
+                }
+                let run_len = j - i;
+                if run_len == 2 {
+                    let tc0 = (bucket[i] & 0xFFFF_FFFF) as usize;
+                    let tc1 = (bucket[i + 1] & 0xFFFF_FFFF) as usize;
+                    let t0 = tc0 >> 2;
+                    let c0 = tc0 & 3;
+                    let t1 = tc1 >> 2;
+                    let c1 = tc1 & 3;
+                    neighbours_flat[t0 * 3 + c0].store(t1 as u32, Ordering::Relaxed);
+                    neighbours_flat[t1 * 3 + c1].store(t0 as u32, Ordering::Relaxed);
+                } else if run_len > 2 {
+                    local_errors.push(MeshStateError::NonManifoldEdge {
+                        vertices: (v0, v1 as usize),
+                        triangles: run_len,
+                    });
+                }
+                i = j;
+            }
+        }
+        local_errors
+    };
+
+    let errors: Vec<MeshStateError> = if vertices_len > CHUNK {
+        let num_chunks = vertices_len.div_ceil(CHUNK);
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let start_v = chunk_idx * CHUNK;
+                let end_v = (start_v + CHUNK).min(vertices_len);
+                pair_vertex_range(start_v, end_v)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        pair_vertex_range(0, vertices_len)
+    };
+    drop(entries);
+    drop(offsets);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let neighbours: Vec<[usize; 3]> = if total_slots > CHUNK {
+        neighbours_flat
+            .par_chunks_exact(3)
+            .map(|c| {
+                [
+                    c[0].load(Ordering::Relaxed) as usize,
+                    c[1].load(Ordering::Relaxed) as usize,
+                    c[2].load(Ordering::Relaxed) as usize,
+                ]
+            })
+            .collect()
+    } else {
+        neighbours_flat
+            .chunks_exact(3)
+            .map(|c| {
+                [
+                    c[0].load(Ordering::Relaxed) as usize,
+                    c[1].load(Ordering::Relaxed) as usize,
+                    c[2].load(Ordering::Relaxed) as usize,
+                ]
+            })
+            .collect()
+    };
+    Ok(neighbours)
 }
 
 impl MeshState {
@@ -266,109 +462,15 @@ impl MeshState {
             return Err(errors);
         }
 
-        // One pass to collect who claims each edge, one sorted pass to write
-        // opposites. This keeps the BTreeMap ordering contract without paying
-        // tree allocation/lookup costs for every edge.
-        let mut neighbours = vec![[0usize; 3]; triangles.len()];
-        let use_u32 = vertices.len() <= u32::MAX as usize && triangles.len() <= u32::MAX as usize;
-        if use_u32 {
-            let mut claims = vec![
-                EdgeClaim32 {
-                    edge: (0, 0),
-                    triangle: 0,
-                    corner: 0,
-                };
-                active_tris * 3
-            ];
-            let tri_tail = triangles.get(MESH_STATE_FIRST_ID..).unwrap_or(&[]);
-            if active_tris > VALIDATE_CHUNK {
-                claims
-                    .par_chunks_mut(3)
-                    .zip(tri_tail.par_iter().enumerate())
-                    .for_each(|(out, (offset, corners))| {
-                        let triangle = (MESH_STATE_FIRST_ID + offset) as u32;
-                        let a = corners[0] as u32;
-                        let b = corners[1] as u32;
-                        let c = corners[2] as u32;
-                        out[0] = EdgeClaim32 {
-                            edge: edge_key_u32(b, c),
-                            triangle,
-                            corner: 0,
-                        };
-                        out[1] = EdgeClaim32 {
-                            edge: edge_key_u32(c, a),
-                            triangle,
-                            corner: 1,
-                        };
-                        out[2] = EdgeClaim32 {
-                            edge: edge_key_u32(a, b),
-                            triangle,
-                            corner: 2,
-                        };
-                    });
-            } else {
-                for (offset, corners) in tri_tail.iter().enumerate() {
-                    let triangle = (MESH_STATE_FIRST_ID + offset) as u32;
-                    let a = corners[0] as u32;
-                    let b = corners[1] as u32;
-                    let c = corners[2] as u32;
-                    let base = offset * 3;
-                    claims[base] = EdgeClaim32 {
-                        edge: edge_key_u32(b, c),
-                        triangle,
-                        corner: 0,
-                    };
-                    claims[base + 1] = EdgeClaim32 {
-                        edge: edge_key_u32(c, a),
-                        triangle,
-                        corner: 1,
-                    };
-                    claims[base + 2] = EdgeClaim32 {
-                        edge: edge_key_u32(a, b),
-                        triangle,
-                        corner: 2,
-                    };
-                }
-            }
-            if rayon::current_num_threads() > 1 {
-                claims.par_sort_unstable();
-            } else {
-                claims.sort_unstable();
-            }
-            let has_non_manifold = if claims.len() >= 3 {
-                let num_chunks = claims.len().div_ceil(VALIDATE_CHUNK);
-                (0..num_chunks).into_par_iter().any(|c| {
-                    let start = c * VALIDATE_CHUNK;
-                    let end = (start + VALIDATE_CHUNK + 2).min(claims.len());
-                    claims[start..end]
-                        .windows(3)
-                        .any(|w| w[0].edge == w[2].edge)
-                })
-            } else {
-                false
-            };
-            if has_non_manifold {
-                for group in claims.chunk_by(|left, right| left.edge == right.edge) {
-                    if group.len() > 2 {
-                        errors.push(MeshStateError::NonManifoldEdge {
-                            vertices: (group[0].edge.0 as usize, group[0].edge.1 as usize),
-                            triangles: group.len(),
-                        });
-                    }
-                }
-                return Err(errors);
-            }
-            for group in claims.chunk_by(|left, right| left.edge == right.edge) {
-                if group.len() == 2 {
-                    let t0 = group[0].triangle as usize;
-                    let c0 = group[0].corner as usize;
-                    let t1 = group[1].triangle as usize;
-                    let c1 = group[1].corner as usize;
-                    neighbours[t0][c0] = t1;
-                    neighbours[t1][c1] = t0;
-                }
-            }
+        let use_u32 = vertices.len() <= u32::MAX as usize
+            && triangles.len() <= (1usize << 30)
+            && active_tris
+                .checked_mul(3)
+                .is_some_and(|n| n <= u32::MAX as usize);
+        let neighbours = if use_u32 {
+            build_neighbours_csr_u32(vertices.len(), &triangles)?
         } else {
+            let mut neighbours = vec![[0usize; 3]; triangles.len()];
             let mut claims = Vec::with_capacity(active_tris * 3);
             for (triangle, corners) in triangles.iter().enumerate().skip(MESH_STATE_FIRST_ID) {
                 push_triangle_edge_claims(&mut claims, triangle, *corners);
@@ -395,7 +497,8 @@ impl MeshState {
                     neighbours[group[1].triangle][group[1].corner] = group[0].triangle;
                 }
             }
-        }
+            neighbours
+        };
 
         let vertex_generations = vec![0; vertices.len()];
         let triangle_generations = vec![0; triangles.len()];

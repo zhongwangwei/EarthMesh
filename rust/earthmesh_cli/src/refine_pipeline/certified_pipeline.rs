@@ -1956,22 +1956,53 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
     primal: &MeshState,
     pentagons: [usize; 12],
 ) -> io::Result<crate::UnstructuredMesh> {
-    let active_sites: Vec<usize> = primal.active_vertex_slots().collect();
-    let mut site_remap = vec![0usize; primal.vertices().len()];
-    for (compact, &site) in active_sites.iter().enumerate() {
-        site_remap[site] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
-    }
+    let first_id = earthmesh_mesh::MESH_STATE_FIRST_ID;
+    let total_sites = primal.vertices().len();
+    let is_dense_sites = total_sites >= first_id
+        && (first_id..total_sites)
+            .into_par_iter()
+            .all(|site| primal.is_vertex_live(site));
+    let (active_sites, site_remap): (Option<Vec<usize>>, Option<Vec<usize>>) = if is_dense_sites {
+        (None, None)
+    } else {
+        let sites: Vec<usize> = primal.active_vertex_slots().collect();
+        let mut remap = vec![0usize; total_sites];
+        for (compact, &site) in sites.iter().enumerate() {
+            remap[site] = compact + first_id;
+        }
+        (Some(sites), Some(remap))
+    };
+    let active_site_count = active_sites
+        .as_ref()
+        .map_or_else(|| total_sites.saturating_sub(first_id), Vec::len);
+    let site_at = |idx: usize| -> usize {
+        active_sites
+            .as_ref()
+            .map_or(first_id + idx, |sites| sites[idx])
+    };
+    let map_site = |site: usize| -> usize {
+        match &site_remap {
+            None => {
+                if (first_id..total_sites).contains(&site) {
+                    site
+                } else {
+                    0
+                }
+            }
+            Some(remap) => remap.get(site).copied().unwrap_or(0),
+        }
+    };
     for site in pentagons {
-        if site_remap.get(site).copied().unwrap_or(0) == 0 {
+        if map_site(site) == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("pentagon id {site} is not a site of this mesh"),
             ));
         }
     }
-    let earth_radius = active_sites
-        .iter()
-        .find_map(|&site| {
+    let earth_radius = (0..active_site_count)
+        .find_map(|idx| {
+            let site = site_at(idx);
             let radius = earthmesh_mesh::magnitude(primal.vertices()[site]);
             (radius.is_finite() && radius > 0.0).then_some(radius)
         })
@@ -1982,37 +2013,66 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
             )
         })?;
 
-    let active_faces: Vec<usize> = primal.active_triangle_slots().collect();
     let total_faces = primal.triangles().len();
-    let is_dense_faces = total_faces == active_faces.len() + earthmesh_mesh::MESH_STATE_FIRST_ID;
-    let face_remap: Vec<usize> = if is_dense_faces {
-        (0..total_faces)
+    let is_dense_faces = total_faces >= first_id
+        && (first_id..total_faces)
             .into_par_iter()
-            .map(|face| {
-                if face >= earthmesh_mesh::MESH_STATE_FIRST_ID {
+            .all(|face| primal.is_triangle_live(face));
+    let (active_faces, face_remap): (Option<Vec<usize>>, Option<Vec<usize>>) = if is_dense_faces {
+        (None, None)
+    } else {
+        let faces: Vec<usize> = primal.active_triangle_slots().collect();
+        let mut remap = vec![0usize; total_faces];
+        for (compact, &face) in faces.iter().enumerate() {
+            remap[face] = compact + first_id;
+        }
+        (Some(faces), Some(remap))
+    };
+    let active_face_count = active_faces
+        .as_ref()
+        .map_or_else(|| total_faces.saturating_sub(first_id), Vec::len);
+    let face_at = |idx: usize| -> usize {
+        active_faces
+            .as_ref()
+            .map_or(first_id + idx, |faces| faces[idx])
+    };
+    let map_face = |face: usize| -> usize {
+        match &face_remap {
+            None => {
+                if (first_id..total_faces).contains(&face) {
                     face
                 } else {
                     0
                 }
-            })
-            .collect()
-    } else {
-        let mut map = vec![0usize; total_faces];
-        for (compact, &face) in active_faces.iter().enumerate() {
-            map[face] = compact + earthmesh_mesh::MESH_STATE_FIRST_ID;
+            }
+            Some(remap) => remap.get(face).copied().unwrap_or(0),
         }
-        map
     };
-    let seed_by_site: Vec<std::sync::atomic::AtomicUsize> = (0..primal.vertices().len())
+
+    let seed_by_site: Vec<std::sync::atomic::AtomicUsize> = (0..total_sites)
+        .into_par_iter()
         .map(|_| std::sync::atomic::AtomicUsize::new(usize::MAX))
         .collect();
-    active_faces.par_chunks(65_536).for_each(|chunk| {
-        for &face in chunk {
-            for site in primal.triangles()[face] {
-                seed_by_site[site].fetch_min(face, std::sync::atomic::Ordering::Relaxed);
+    if let Some(faces) = active_faces.as_ref() {
+        faces.par_chunks(65_536).for_each(|chunk| {
+            for &face in chunk {
+                for site in primal.triangles()[face] {
+                    seed_by_site[site].fetch_min(face, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-        }
-    });
+        });
+    } else {
+        let num_chunks = active_face_count.div_ceil(65_536);
+        (0..num_chunks).into_par_iter().for_each(|chunk_idx| {
+            let start = first_id + chunk_idx * 65_536;
+            let end = (start + 65_536).min(total_faces);
+            for face in start..end {
+                for site in primal.triangles()[face] {
+                    seed_by_site[site].fetch_min(face, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
 
     let lon_lat = |point: earthmesh_mesh::CartesianPoint| {
         let degrees = earthmesh_mesh::xyz_to_lonlat_degrees(point);
@@ -2023,15 +2083,16 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
     };
     let placeholder = lon_lat(earthmesh_mesh::CartesianPoint::new(0.0, 0.0, 0.0));
 
-    let mut m_points = vec![placeholder; active_faces.len() + 1];
-    let mut m_to_w = vec![earthmesh_core::ItabM::default().iw; active_faces.len() + 1];
-    active_faces
-        .par_iter()
+    let mut m_points = vec![placeholder; active_face_count + 1];
+    let mut m_to_w = vec![earthmesh_core::ItabM::default().iw; active_face_count + 1];
+    (0..active_face_count)
+        .into_par_iter()
         .zip(m_points[1..].par_iter_mut())
         .zip(m_to_w[1..].par_iter_mut())
-        .try_for_each(|((&face, point_out), mw_out)| -> io::Result<()> {
+        .try_for_each(|((idx, point_out), mw_out)| -> io::Result<()> {
+            let face = face_at(idx);
             let corners = primal.triangles()[face];
-            let mapped = corners.map(|site| site_remap[site]);
+            let mapped = corners.map(&map_site);
             if mapped.contains(&0)
                 || mapped[0] == mapped[1]
                 || mapped[1] == mapped[2]
@@ -2095,63 +2156,70 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
         })?;
 
     let width = earthmesh_core::ItabW::default().im.len();
-    let mut w_points = vec![placeholder; active_sites.len() + 1];
-    let mut n_w_to_m = vec![1i32; active_sites.len() + 1];
+    let mut w_points = vec![placeholder; active_site_count + 1];
+    let mut n_w_to_m = vec![1i32; active_site_count + 1];
     let w_to_m = rayon::iter::once(Ok(earthmesh_core::ItabW::default().im.to_vec()))
         .chain(
-            active_sites
-                .par_iter()
+            (0..active_site_count)
+                .into_par_iter()
                 .zip(w_points[1..].par_iter_mut())
                 .zip(n_w_to_m[1..].par_iter_mut())
-                .map(|((&site, point_out), degree_out)| -> io::Result<Vec<i32>> {
-                    let seed = seed_by_site[site].load(std::sync::atomic::Ordering::Relaxed);
-                    if seed == usize::MAX {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("CMRC certified primal site {site} has no incident face"),
-                        ));
-                    }
-                    let cell = primal
-                        .voronoi_cell_from(site, seed)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                    let degree = cell.degree();
-                    if degree == 0 || degree > width {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "CMRC site {site} has Voronoi degree {degree}; gridfile holds 1..={width}"
-                            ),
-                        ));
-                    }
-                    *point_out = lon_lat(primal.vertices()[site]);
-                    *degree_out = i32::try_from(degree).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "CMRC degree exceeds i32")
-                    })?;
-                    let mut row = vec![1i32; width];
-                    for (slot, &face) in cell.triangles.iter().enumerate() {
-                        let mapped_face = face_remap[face];
-                        if mapped_face == 0 {
+                .map_init(
+                    || Vec::with_capacity(8),
+                    |fan, ((idx, point_out), degree_out)| -> io::Result<Vec<i32>> {
+                        let site = site_at(idx);
+                        let seed = seed_by_site[site].load(std::sync::atomic::Ordering::Relaxed);
+                        if seed == usize::MAX {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                format!("CMRC site {site} fan references inactive face {face}"),
+                                format!("CMRC certified primal site {site} has no incident face"),
                             ));
                         }
-                        row[slot] = i32::try_from(mapped_face).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "CMRC face id exceeds i32")
+                        primal
+                            .triangle_fan_into(site, seed, fan)
+                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                        if let Some((start, _)) = fan.iter().enumerate().min_by_key(|(_, &t)| t) {
+                            fan.rotate_left(start);
+                        }
+                        let degree = fan.len();
+                        if degree == 0 || degree > width {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "CMRC site {site} has Voronoi degree {degree}; gridfile holds 1..={width}"
+                                ),
+                            ));
+                        }
+                        *point_out = lon_lat(primal.vertices()[site]);
+                        *degree_out = i32::try_from(degree).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "CMRC degree exceeds i32")
                         })?;
-                    }
-                    Ok(row)
-                }),
+                        let mut row = vec![1i32; width];
+                        for (slot, &face) in fan.iter().enumerate() {
+                            let mapped_face = map_face(face);
+                            if mapped_face == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("CMRC site {site} fan references inactive face {face}"),
+                                ));
+                            }
+                            row[slot] = i32::try_from(mapped_face).map_err(|_| {
+                                io::Error::new(io::ErrorKind::InvalidData, "CMRC face id exceeds i32")
+                            })?;
+                        }
+                        Ok(row)
+                    },
+                ),
         )
         .collect::<io::Result<Vec<Vec<i32>>>>()?;
 
     let total_fan_entries: usize = n_w_to_m[1..].par_iter().map(|&deg| deg as usize).sum();
-    if total_fan_entries != active_faces.len() * 3 {
+    if total_fan_entries != active_face_count * 3 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "CMRC closed dual incidence mismatch: sum of vertex degrees {total_fan_entries} != 3 * faces ({})",
-                active_faces.len() * 3
+                active_face_count * 3
             ),
         ));
     }

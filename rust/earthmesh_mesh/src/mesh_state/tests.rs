@@ -592,6 +592,38 @@ fn from_parts_accepts_empty_and_placeholder_only_slices_without_panicking() {
 }
 
 #[test]
-fn edge_claim_32_fits_in_sixteen_bytes() {
-    assert_eq!(std::mem::size_of::<super::EdgeClaim32>(), 16);
+fn csr_from_parts_parallel_chunks_match_reference_on_manifold_and_errors() {
+    let (tetra_vertices, tetra_triangles) = tetrahedron();
+    let mut vertices = tetra_vertices[..MESH_STATE_FIRST_ID].to_vec();
+    let mut triangles = tetra_triangles[..MESH_STATE_FIRST_ID].to_vec();
+    for index in 0..18_000 {
+        vertices.extend_from_slice(&tetra_vertices[MESH_STATE_FIRST_ID..]);
+        triangles.extend(
+            tetra_triangles[MESH_STATE_FIRST_ID..]
+                .iter()
+                .map(|corners| corners.map(|vertex| vertex + index * 4)),
+        );
+    }
+    let state = MeshState::from_parts(vertices.clone(), triangles.clone()).unwrap();
+    assert_eq!(state.vertex_count(), 72_000);
+    assert_eq!(state.triangle_count(), 72_000);
+    assert_eq!(state.open_edge_count(), 0);
+    // Spot-check first and last chunked tetrahedra.
+    assert_eq!(state.neighbours[2], [5, 3, 4]);
+    let base_last = 2 + 17_999 * 4;
+    assert_eq!(
+        state.neighbours[base_last],
+        [base_last + 3, base_last + 1, base_last + 2]
+    );
+
+    // Non-manifold edge spanning above CHUNK boundary matches BTreeMap reference error order.
+    let mut nonmanifold = triangles;
+    nonmanifold.push(nonmanifold[2]);
+    nonmanifold.push(nonmanifold[base_last]);
+    let expected_errors =
+        ordered_map_from_parts_reference(vertices.clone(), nonmanifold.clone()).unwrap_err();
+    assert_eq!(
+        MeshState::from_parts(vertices, nonmanifold).unwrap_err(),
+        expected_errors
+    );
 }
