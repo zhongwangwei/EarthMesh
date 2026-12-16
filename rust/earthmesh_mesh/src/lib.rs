@@ -61,8 +61,9 @@ pub use edge_connectivity::{
 };
 mod edge_distance_angle;
 pub use edge_distance_angle::{
-    edge_distance_angle_from_lonlat_i32_one_based, edge_distance_angle_from_lonlat_one_based,
-    edge_distance_angle_one_based, plane_angle_signed, EdgeDistanceAngleOutput,
+    edge_dc_with_prepared_cells_i32_one_based, edge_distance_angle_from_lonlat_i32_one_based,
+    edge_distance_angle_from_lonlat_one_based, edge_distance_angle_one_based,
+    edge_dv_angle_from_lonlat_i32_one_based, plane_angle_signed, EdgeDistanceAngleOutput,
 };
 mod edge_id_sort;
 pub use edge_id_sort::{edge_id_sort_one_based, EdgeIdSortOutput};
@@ -159,18 +160,21 @@ pub use mesh_edge_production::{
 };
 mod mesh_area_primitives;
 pub use mesh_area_primitives::{
-    arc_length_unit_sphere, spherical_cell_area_from_vertices_unit, spherical_kite_area_unit,
-    spherical_polygon_signed_area_unit, spherical_triangle_area_unit,
+    arc_length_unit_sphere, prepare_arc_points, spherical_cell_area_from_vertices_unit,
+    spherical_kite_area_unit, spherical_polygon_signed_area_unit, spherical_triangle_area_unit,
+    PreparedArcPoint,
 };
 mod mesh_area;
 pub use mesh_area::{
-    get_area_unit_fixed10_one_based, get_area_unit_one_based, AreaTriangleReconstructionError,
+    get_area_unit_fixed10_i32_with_prepared_cells_one_based, get_area_unit_fixed10_one_based,
+    get_area_unit_one_based, AreaTriangleReconstructionError, GetAreaUnitFixed10I32Input,
     GetAreaUnitFixed10Input, GetAreaUnitInput, GetAreaUnitOutput,
 };
 mod mesh_area_production;
 pub use mesh_area_production::{
     area_triangle_reconstruction_error_one_based, get_area_production_fixed10_one_based,
-    get_area_production_one_based, validate_area_triangle_cells_one_based, GetAreaProductionOutput,
+    get_area_production_one_based, validate_area_triangle_cells_i32_one_based,
+    validate_area_triangle_cells_one_based, GetAreaProductionOutput,
 };
 mod mesh_metrics;
 pub use mesh_metrics::{

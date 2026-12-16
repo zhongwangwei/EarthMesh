@@ -224,8 +224,18 @@ impl Certificate {
                     if let Some(center) =
                         earthmesh_mesh::spherical_circumcenter_from_barycenter(barycentre, points)
                     {
-                        cc_chunk[offset] = center;
-                        st_chunk[offset] = u8::from(!circumcentre_is_equidistant(center, points));
+                        let equidistant_bad = !circumcentre_is_equidistant(center, points);
+                        let norm = magnitude(center);
+                        if norm > 0.0 {
+                            cc_chunk[offset] = CartesianPoint::new(
+                                center.x / norm,
+                                center.y / norm,
+                                center.z / norm,
+                            );
+                            st_chunk[offset] = u8::from(equidistant_bad);
+                        } else {
+                            st_chunk[offset] = if equidistant_bad { 4 } else { 3 };
+                        }
                     } else {
                         st_chunk[offset] = 2;
                     }
@@ -1659,11 +1669,8 @@ fn verify_dual_with_precomputed(
         .map(|(chunk, vertices)| {
             let start = chunk * PARALLEL_AUDIT_CHUNK_SIZE;
             let mut report = DualReport::default();
-            let mut cell = earthmesh_mesh::VoronoiCell {
-                site: 0,
-                triangles: Vec::with_capacity(8),
-                corners: Vec::with_capacity(8),
-            };
+            let mut triangles = Vec::with_capacity(8);
+            let mut unit_corners = Vec::with_capacity(8);
             for (offset, seed) in seeds[start..start + vertices.len()].iter().enumerate() {
                 let site = start + offset;
                 if !mesh.is_vertex_live(site) {
@@ -1675,35 +1682,47 @@ fn verify_dual_with_precomputed(
                         "site {site} is in no triangle"
                     )));
                 }
-                mesh.triangle_fan_into(site, seed, &mut cell.triangles)
+                mesh.triangle_fan_into(site, seed, &mut triangles)
                     .map_err(|e| CertificateError::Dual(e.to_string()))?;
-                if let Some((min_pos, _)) =
-                    cell.triangles.iter().enumerate().min_by_key(|(_, &t)| t)
-                {
-                    cell.triangles.rotate_left(min_pos);
+                if let Some((min_pos, _)) = triangles.iter().enumerate().min_by_key(|(_, &t)| t) {
+                    triangles.rotate_left(min_pos);
                 }
-                cell.site = site;
-                cell.corners.clear();
+                unit_corners.clear();
+                let mut any_zero_norm = false;
                 let mut reciprocal = 0usize;
-                for &triangle in &cell.triangles {
-                    if circumcentre_status[triangle] == 2 {
+                for &triangle in &triangles {
+                    let st = circumcentre_status[triangle];
+                    if st == 2 {
                         return Err(CertificateError::Dual(
                             earthmesh_mesh::VoronoiError::CircumcentreUndefined { triangle }
                                 .to_string(),
                         ));
                     }
-                    cell.corners.push(circumcentres[triangle]);
+                    if st == 3 || st == 4 {
+                        any_zero_norm = true;
+                    }
+                    unit_corners.push(circumcentres[triangle]);
                     if !mesh.triangles()[triangle].contains(&site) {
                         reciprocal += 1;
                     }
-                    if circumcentre_status[triangle] != 0 {
+                    if st == 1 || st == 4 {
                         reciprocal += 1;
                     }
                 }
+                let degree = triangles.len();
                 let invalid = usize::from(
-                    !(5..=7).contains(&cell.degree())
-                        || cell.area_on_unit_sphere().unwrap_or(0.0) <= 0.0
-                        || !voronoi_cell_is_convex_and_contains_site(mesh, &cell),
+                    !(5..=7).contains(&degree)
+                        || any_zero_norm
+                        || earthmesh_mesh::spherical_cell_area_from_vertices_unit(
+                            &unit_corners,
+                            degree,
+                        )
+                        .unwrap_or(0.0)
+                            <= 0.0
+                        || !voronoi_unit_corners_convex_and_contains_site(
+                            mesh.vertices()[site],
+                            &unit_corners,
+                        ),
                 );
                 report.cells += 1;
                 report.invalid_cells += invalid;
@@ -1857,6 +1876,40 @@ fn dual_report_for_range_opt(
         report.reciprocal_errors += reciprocal;
     }
     Ok(report)
+}
+
+fn voronoi_unit_corners_convex_and_contains_site(
+    site_point: CartesianPoint,
+    corners: &[CartesianPoint],
+) -> bool {
+    let norm = magnitude(site_point);
+    if norm <= 0.0 {
+        return false;
+    }
+    let site = CartesianPoint::new(
+        site_point.x / norm,
+        site_point.y / norm,
+        site_point.z / norm,
+    );
+    for index in 0..corners.len() {
+        let left = corners[index];
+        let right = corners[(index + 1) % corners.len()];
+        let normal = CartesianPoint::new(
+            left.y * right.z - left.z * right.y,
+            left.z * right.x - left.x * right.z,
+            left.x * right.y - left.y * right.x,
+        );
+        let side = normal.x * site.x + normal.y * site.y + normal.z * site.z;
+        if side.abs() <= 1.0e-14
+            || corners.iter().any(|corner| {
+                side.signum() * (normal.x * corner.x + normal.y * corner.y + normal.z * corner.z)
+                    < -1.0e-12
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn voronoi_cell_is_convex_and_contains_site(
@@ -2611,8 +2664,14 @@ mod tests {
                 (pts[0].z + pts[1].z + pts[2].z) / 3.0,
             );
             if let Some(cc) = earthmesh_mesh::spherical_circumcenter_from_barycenter(bary, pts) {
-                circumcentres[tri] = cc;
-                status[tri] = u8::from(!circumcentre_is_equidistant(cc, pts));
+                let eq_bad = !circumcentre_is_equidistant(cc, pts);
+                let norm = magnitude(cc);
+                if norm > 0.0 {
+                    circumcentres[tri] = CartesianPoint::new(cc.x / norm, cc.y / norm, cc.z / norm);
+                    status[tri] = u8::from(eq_bad);
+                } else {
+                    status[tri] = if eq_bad { 4 } else { 3 };
+                }
             } else {
                 status[tri] = 2;
             }

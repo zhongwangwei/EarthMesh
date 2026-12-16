@@ -1,25 +1,24 @@
 use crate::CartesianPoint;
+use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PreparedArcPoint {
+pub struct PreparedArcPoint {
     r: f64,
     lon: f64,
     lat: f64,
     cos_lat: f64,
-    valid: bool,
 }
 
 impl PreparedArcPoint {
     #[inline]
-    pub(crate) fn from_cartesian(a: CartesianPoint) -> Self {
+    pub fn from_cartesian(a: CartesianPoint) -> Self {
         let r = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt();
         if !r.is_finite() || r <= f64::EPSILON {
             return Self {
-                r,
+                r: -1.0,
                 lon: 0.0,
                 lat: 0.0,
                 cos_lat: 0.0,
-                valid: false,
             };
         }
         let lon = a.y.atan2(a.x);
@@ -30,7 +29,6 @@ impl PreparedArcPoint {
             lon,
             lat,
             cos_lat,
-            valid: true,
         }
     }
 
@@ -41,13 +39,31 @@ impl PreparedArcPoint {
 
     #[inline]
     pub(crate) fn is_valid(self) -> bool {
-        self.valid
+        self.r > 0.0
+    }
+}
+
+/// Precompute compact spherical `(r, lon, lat, cos_lat)` coordinates for a
+/// slice of Cartesian points so downstream arc-length kernels avoid repeated trig.
+pub fn prepare_arc_points(points: &[CartesianPoint]) -> Vec<PreparedArcPoint> {
+    if points.len() > 65_536 {
+        points
+            .par_iter()
+            .copied()
+            .map(PreparedArcPoint::from_cartesian)
+            .collect()
+    } else {
+        points
+            .iter()
+            .copied()
+            .map(PreparedArcPoint::from_cartesian)
+            .collect()
     }
 }
 
 #[inline]
 pub(crate) fn arc_unit_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f64 {
-    if !a.valid || !b.valid {
+    if !a.is_valid() || !b.is_valid() {
         return 0.0;
     }
 
@@ -65,7 +81,7 @@ pub(crate) fn arc_unit_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f64
 
 #[inline]
 pub(crate) fn arc_length_prepared(a: PreparedArcPoint, b: PreparedArcPoint) -> f64 {
-    if !a.valid || !b.valid {
+    if !a.is_valid() || !b.is_valid() {
         return 0.0;
     }
     a.r * arc_unit_prepared(a, b)
@@ -207,6 +223,11 @@ mod tests {
             "expected positive CCW area at 1cm scale, got {ccw}"
         );
         assert!(cw < 0.0, "expected negative CW area at 1cm scale, got {cw}");
+    }
+
+    #[test]
+    fn prepared_arc_point_fits_in_thirty_two_bytes() {
+        assert_eq!(std::mem::size_of::<PreparedArcPoint>(), 32);
     }
 
     #[test]

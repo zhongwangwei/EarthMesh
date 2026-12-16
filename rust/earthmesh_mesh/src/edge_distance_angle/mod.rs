@@ -2,6 +2,7 @@ use earthmesh_core::deg_to_rad;
 use rayon::prelude::*;
 
 use crate::coordinates::{cross, dot, magnitude, vector_between};
+use crate::mesh_area_primitives::{arc_length_prepared, PreparedArcPoint};
 use crate::{arc_length_unit_sphere, CartesianPoint, LonLatDegrees};
 
 /// Port of `MOD_grid_preprocess:planeAngle`.
@@ -171,36 +172,122 @@ pub fn edge_distance_angle_from_lonlat_i32_one_based(
     })
 }
 
+#[inline]
+fn decode_compact_i32_id(id: i32) -> Option<usize> {
+    if id == 0 {
+        Some(0)
+    } else {
+        usize::try_from(id).ok().map(|v| v + 1)
+    }
+}
+
+/// Compute MPAS `dcEdge` from compact `i32` `cellsOnEdge` and precomputed cell
+/// [`PreparedArcPoint`] coordinates (bit-exact with [`arc_length_unit_sphere`]).
+pub fn edge_dc_with_prepared_cells_i32_one_based(
+    prepared_cells: &[PreparedArcPoint],
+    cells_on_edge: &[[i32; 2]],
+    trim_edge_rows: usize,
+) -> Option<Vec<f64>> {
+    let out_len = cells_on_edge.len();
+    let mut dc_edge = vec![0.0; out_len];
+    let start = 2usize.saturating_sub(trim_edge_rows);
+    if out_len > start {
+        dc_edge[start..].par_iter_mut().enumerate().try_for_each(
+            |(idx, dc_slot)| -> Option<()> {
+                let out_idx = idx + start;
+                let [c0_i32, c1_i32] = cells_on_edge[out_idx];
+                let c0 = decode_compact_i32_id(c0_i32)?;
+                let c1 = decode_compact_i32_id(c1_i32)?;
+                let cell1 = *prepared_cells.get(c0)?;
+                let cell2 = *prepared_cells.get(c1)?;
+                *dc_slot = arc_length_prepared(cell1, cell2);
+                Some(())
+            },
+        )?;
+    }
+    Some(dc_edge)
+}
+
+/// Compute MPAS `dvEdge` and `angleEdge` from compact `i32` `verticesOnEdge`
+/// and vertex/edge lon-lat tables.
+#[allow(clippy::too_many_arguments)]
+pub fn edge_dv_angle_from_lonlat_i32_one_based(
+    vertices: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    vertices_on_edge: &[[i32; 2]],
+    vertex_lonlat: &[LonLatDegrees],
+    edge_lonlat: &[LonLatDegrees],
+    trim_edge_rows: usize,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    if vertex_lonlat.len() < vertices.len()
+        || edge_points.len() < vertices_on_edge.len() + trim_edge_rows
+        || edge_lonlat.len() < vertices_on_edge.len() + trim_edge_rows
+    {
+        return None;
+    }
+
+    let out_len = vertices_on_edge.len();
+    let mut dv_edge = vec![0.0; out_len];
+    let mut angle_edge = vec![0.0; out_len];
+    let start = 2usize.saturating_sub(trim_edge_rows);
+    if out_len > start {
+        dv_edge[start..]
+            .par_iter_mut()
+            .zip(&mut angle_edge[start..])
+            .enumerate()
+            .try_for_each(|(idx, (dv_slot, angle_slot))| -> Option<()> {
+                let out_idx = idx + start;
+                let edge_id = out_idx + trim_edge_rows;
+                let [v0_i32, v1_i32] = vertices_on_edge[out_idx];
+                let v0 = decode_compact_i32_id(v0_i32)?;
+                let v1 = decode_compact_i32_id(v1_i32)?;
+                let vertex1 = *vertices.get(v0)?;
+                let vertex2 = *vertices.get(v1)?;
+                let lat_v0_deg = vertex_lonlat.get(v0)?.lat_degrees;
+                let lat_v1_deg = vertex_lonlat.get(v1)?.lat_degrees;
+                let edge_point = *edge_points.get(edge_id)?;
+                let edge_ll = edge_lonlat.get(edge_id)?;
+                let (dv, angle) = compute_edge_dv_and_angle(
+                    vertex1,
+                    vertex2,
+                    [v0, v1],
+                    vertices.len(),
+                    edge_point,
+                    lat_v0_deg,
+                    lat_v1_deg,
+                    edge_ll.lon_degrees,
+                    edge_ll.lat_degrees,
+                )?;
+                *dv_slot = dv;
+                *angle_slot = angle;
+                Some(())
+            })?;
+    }
+    Some((dv_edge, angle_edge))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn compute_edge_distance_angle_entry(
-    vertices: &[CartesianPoint],
-    cells: &[CartesianPoint],
-    edge_points: &[CartesianPoint],
+fn compute_edge_dv_and_angle(
+    vertex1: CartesianPoint,
+    vertex2: CartesianPoint,
     vertex_ids: [usize; 2],
-    cell_ids: [usize; 2],
-    edge_id: usize,
+    vertices_len: usize,
+    edge_point: CartesianPoint,
     lat_v0_deg: f64,
     lat_v1_deg: f64,
     lon_edge_deg: f64,
     lat_edge_deg: f64,
-) -> Option<(f64, f64, f64)> {
+) -> Option<(f64, f64)> {
     let pi = std::f64::consts::PI;
-    let vertex1 = *vertices.get(vertex_ids[0])?;
-    let vertex2 = *vertices.get(vertex_ids[1])?;
-    let cell1 = *cells.get(cell_ids[0])?;
-    let cell2 = *cells.get(cell_ids[1])?;
-
     let dv = arc_length_unit_sphere(vertex1, vertex2);
-    let dc = arc_length_unit_sphere(cell1, cell2);
-    if dv == 0.0 || vertex_ids[0] >= vertices.len() || vertex_ids[1] >= vertices.len() {
+    if dv == 0.0 || vertex_ids[0] >= vertices_len || vertex_ids[1] >= vertices_len {
         return None;
     }
 
     let mut angle = (deg_to_rad(lat_v1_deg) - deg_to_rad(lat_v0_deg)) / dv;
     angle = angle.clamp(-1.0, 1.0).acos();
 
-    let edge_point = *edge_points.get(edge_id)?;
     let r_xy_sq = edge_point.x * edge_point.x + edge_point.y * edge_point.y;
     let mut fast_sign = None;
     if r_xy_sq > 1.0e-5 {
@@ -250,6 +337,40 @@ fn compute_edge_distance_angle_entry(
     if angle < -pi {
         angle += 2.0 * pi;
     }
+    Some((dv, angle))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn compute_edge_distance_angle_entry(
+    vertices: &[CartesianPoint],
+    cells: &[CartesianPoint],
+    edge_points: &[CartesianPoint],
+    vertex_ids: [usize; 2],
+    cell_ids: [usize; 2],
+    edge_id: usize,
+    lat_v0_deg: f64,
+    lat_v1_deg: f64,
+    lon_edge_deg: f64,
+    lat_edge_deg: f64,
+) -> Option<(f64, f64, f64)> {
+    let vertex1 = *vertices.get(vertex_ids[0])?;
+    let vertex2 = *vertices.get(vertex_ids[1])?;
+    let cell1 = *cells.get(cell_ids[0])?;
+    let cell2 = *cells.get(cell_ids[1])?;
+    let dc = arc_length_unit_sphere(cell1, cell2);
+    let edge_point = *edge_points.get(edge_id)?;
+    let (dv, angle) = compute_edge_dv_and_angle(
+        vertex1,
+        vertex2,
+        vertex_ids,
+        vertices.len(),
+        edge_point,
+        lat_v0_deg,
+        lat_v1_deg,
+        lon_edge_deg,
+        lat_edge_deg,
+    )?;
     Some((dc, dv, angle))
 }
 
@@ -561,6 +682,40 @@ mod tests {
             assert_eq!(out.dc_edge[eid].to_bits(), dc.to_bits());
             assert_eq!(out.dv_edge[eid].to_bits(), dv.to_bits());
             assert_eq!(out.angle_edge[eid].to_bits(), angle.to_bits());
+        }
+
+        let prep_cells = crate::prepare_arc_points(&cells);
+        let to_i32 = |v: usize| if v == 0 { 0 } else { (v - 1) as i32 };
+        let voe_i32: Vec<[i32; 2]> = voe.iter().map(|r| r.map(to_i32)).collect();
+        let coe_i32: Vec<[i32; 2]> = coe.iter().map(|r| r.map(to_i32)).collect();
+        for trim in [0usize, 1] {
+            let ref_i32 = edge_distance_angle_from_lonlat_i32_one_based(
+                &verts,
+                &cells,
+                &edges,
+                &voe_i32[trim..],
+                &coe_i32[trim..],
+                &vertex_ll,
+                &edge_ll,
+                trim,
+            )
+            .unwrap();
+            let dc = edge_dc_with_prepared_cells_i32_one_based(&prep_cells, &coe_i32[trim..], trim)
+                .unwrap();
+            let (dv, ang) = edge_dv_angle_from_lonlat_i32_one_based(
+                &verts,
+                &edges,
+                &voe_i32[trim..],
+                &vertex_ll,
+                &edge_ll,
+                trim,
+            )
+            .unwrap();
+            for i in 0..ref_i32.dc_edge.len() {
+                assert_eq!(dc[i].to_bits(), ref_i32.dc_edge[i].to_bits());
+                assert_eq!(dv[i].to_bits(), ref_i32.dv_edge[i].to_bits());
+                assert_eq!(ang[i].to_bits(), ref_i32.angle_edge[i].to_bits());
+            }
         }
     }
 }

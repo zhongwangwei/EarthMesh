@@ -2115,12 +2115,13 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
                 })?,
             ];
             let points = corners.map(|site| primal.vertices()[site]);
+            let bary_raw = earthmesh_mesh::CartesianPoint::new(
+                (points[0].x + points[1].x + points[2].x) / 3.0,
+                (points[0].y + points[1].y + points[2].y) / 3.0,
+                (points[0].z + points[1].z + points[2].z) / 3.0,
+            );
             let barycenter = earthmesh_mesh::normalize_cartesian_to_radius(
-                earthmesh_mesh::CartesianPoint::new(
-                    (points[0].x + points[1].x + points[2].x) / 3.0,
-                    (points[0].y + points[1].y + points[2].y) / 3.0,
-                    (points[0].z + points[1].z + points[2].z) / 3.0,
-                ),
+                bary_raw,
                 earthmesh_core::EARTH_RADIUS_METERS,
             )?;
             let circumcenter = earthmesh_mesh::spherical_circumcenter_from_barycenter_with_radius(
@@ -2140,9 +2141,13 @@ pub(super) fn build_certified_cmrc_gridfile_direct(
                     format!("CMRC face {face} has a non-local spherical circumcenter"),
                 ));
             }
-            let expected = primal
-                .circumcentre(face)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let expected = earthmesh_mesh::spherical_circumcenter_from_barycenter(bary_raw, points)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        earthmesh_mesh::VoronoiError::CircumcentreUndefined { triangle: face },
+                    )
+                })?;
             if !same_unit_direction(expected, circumcenter) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

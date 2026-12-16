@@ -19,10 +19,11 @@ use crate::MpasMesh;
 use crate::UnstructuredMesh;
 use earthmesh_mesh::connect_on_cell_compact_i32_one_based;
 use earthmesh_mesh::connect_on_cell_one_based;
-use earthmesh_mesh::edge_distance_angle_from_lonlat_i32_one_based;
+use earthmesh_mesh::edge_dc_with_prepared_cells_i32_one_based;
 use earthmesh_mesh::edge_distance_angle_one_based;
+use earthmesh_mesh::edge_dv_angle_from_lonlat_i32_one_based;
 use earthmesh_mesh::get_area_production_one_based;
-use earthmesh_mesh::get_area_unit_fixed10_one_based;
+use earthmesh_mesh::get_area_unit_fixed10_i32_with_prepared_cells_one_based;
 use earthmesh_mesh::get_area_unit_one_based;
 use earthmesh_mesh::get_edge_production_with_cell_xyz_one_based;
 use earthmesh_mesh::get_edge_production_with_unit_xyz_one_based;
@@ -31,13 +32,14 @@ use earthmesh_mesh::order_vertices_on_cell_by_shared_edges_in_place_fixed10_one_
 use earthmesh_mesh::order_vertices_on_cell_by_shared_edges_one_based;
 use earthmesh_mesh::order_vertices_on_cell_in_place_fixed10_one_based;
 use earthmesh_mesh::order_vertices_on_cell_one_based;
+use earthmesh_mesh::prepare_arc_points;
 use earthmesh_mesh::set_weights_on_edge_one_based;
 use earthmesh_mesh::standardize_vertices_on_cell_rotation_in_place_fixed10_one_based;
 use earthmesh_mesh::standardize_vertices_on_cell_rotation_in_place_one_based;
 use earthmesh_mesh::triangle_neighbors_from_cell_membership_fixed10_one_based;
 use earthmesh_mesh::triangle_neighbors_from_cell_membership_one_based;
-use earthmesh_mesh::validate_area_triangle_cells_one_based;
-use earthmesh_mesh::GetAreaUnitFixed10Input;
+use earthmesh_mesh::validate_area_triangle_cells_i32_one_based;
+use earthmesh_mesh::GetAreaUnitFixed10I32Input;
 use earthmesh_mesh::GetAreaUnitInput;
 use earthmesh_mesh::{
     CartesianPoint, CellConnectivityOnCell, EdgeDistanceAngleOutput, GetAreaUnitOutput,
@@ -664,37 +666,6 @@ fn build_compact_mpas_mesh(
     let vertices_on_edge =
         zero_based_pair_rows("vertices_on_edge", &edge_output.vertices_on_edge[trim_e..])?;
     edge_output.vertices_on_edge = Vec::new();
-
-    let area_input = GetAreaUnitFixed10Input {
-        vertices: &vertices,
-        edge_points: &edge_points,
-        cell_points: &cells,
-        cells_on_vertex: &cells_on_triangle,
-        edges_on_vertex: &edge_output.edges_on_vertex,
-        cells_on_edge: &edge_output.cells_on_edge,
-        vertices_on_cell: &vertices_on_cell,
-        n_edges_on_cell: &n_edges_on_cell,
-    };
-    let mut area = get_area_unit_fixed10_one_based(area_input).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "failed to compute MPAS area payload from unstructured mesh",
-        )
-    })?;
-    if !open {
-        validate_area_triangle_cells_one_based(&area.area_triangle, &cells, &cells_on_triangle)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "failed to validate MPAS area triangle reconstruction cells",
-                )
-            })?;
-    }
-    log_cmrc_phase(timing_enabled, "mpas_build_area", &mut phase_started);
-
-    let vertices_on_cell_i32 =
-        zero_based_fixed_u32_rows("vertices_on_cell", &vertices_on_cell[trim_c..])?;
-    drop(vertices_on_cell);
     let edges_on_vertex =
         zero_based_fixed_triplets("edges_on_vertex", &edge_output.edges_on_vertex[trim_v..])?;
     edge_output.edges_on_vertex = Vec::new();
@@ -708,12 +679,59 @@ fn build_compact_mpas_mesh(
         zero_based_pair_rows("cells_on_edge", &edge_output.cells_on_edge[trim_e..])?;
     edge_output.cells_on_edge = Vec::new();
 
-    let edge_metrics = edge_distance_angle_from_lonlat_i32_one_based(
+    let prepared_cells = prepare_arc_points(&cells);
+    let area_input = GetAreaUnitFixed10I32Input {
+        vertices: &vertices,
+        edge_points: &edge_points,
+        prepared_cells: &prepared_cells,
+        cells_on_vertex: &kite_cells_on_vertex,
+        edges_on_vertex: &edges_on_vertex,
+        cells_on_edge: &cells_on_edge,
+        vertices_on_cell: &vertices_on_cell,
+        n_edges_on_cell: &n_edges_on_cell_i32,
+        trim_c,
+        trim_v,
+        trim_e,
+    };
+    let mut area =
+        get_area_unit_fixed10_i32_with_prepared_cells_one_based(area_input).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "failed to compute MPAS area payload from unstructured mesh",
+            )
+        })?;
+    if !open {
+        validate_area_triangle_cells_i32_one_based(
+            &area.area_triangle,
+            &cells,
+            &kite_cells_on_vertex,
+            trim_v,
+        )
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "failed to validate MPAS area triangle reconstruction cells",
+            )
+        })?;
+    }
+    let vertices_on_cell_i32 =
+        zero_based_fixed_u32_rows("vertices_on_cell", &vertices_on_cell[trim_c..])?;
+    drop(vertices_on_cell);
+    log_cmrc_phase(timing_enabled, "mpas_build_area", &mut phase_started);
+
+    let dc_edge =
+        edge_dc_with_prepared_cells_i32_one_based(&prepared_cells, &cells_on_edge, trim_e)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to compute MPAS dcEdge payload from prepared cells",
+                )
+            })?;
+    drop(prepared_cells);
+    let (dv_edge, angle_edge) = edge_dv_angle_from_lonlat_i32_one_based(
         &vertices,
-        &cells,
         &edge_points,
         &vertices_on_edge,
-        &cells_on_edge,
         &triangle_lonlat,
         &edge_output.edge_points,
         trim_e,
@@ -724,6 +742,11 @@ fn build_compact_mpas_mesh(
             "failed to compute MPAS edge distance/angle payload",
         )
     })?;
+    let edge_metrics = EdgeDistanceAngleOutput {
+        dc_edge,
+        dv_edge,
+        angle_edge,
+    };
     log_cmrc_phase(timing_enabled, "mpas_build_edge_angle", &mut phase_started);
 
     if trim_c > 0 || trim_v > 0 || trim_e > 0 {

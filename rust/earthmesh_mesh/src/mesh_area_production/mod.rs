@@ -113,46 +113,77 @@ pub fn validate_area_triangle_cells_one_based(
     (2..area_triangle.len())
         .into_par_iter()
         .try_for_each(|vertex_id| -> Option<()> {
-            let cell_ids = cells_on_vertex[vertex_id];
-            if cell_ids.contains(&0) {
-                return None;
-            }
-            let c0 = *cell_points.get(cell_ids[0])?;
-            let c1 = *cell_points.get(cell_ids[1])?;
-            let c2 = *cell_points.get(cell_ids[2])?;
-            let ux = c1.x - c0.x;
-            let uy = c1.y - c0.y;
-            let uz = c1.z - c0.z;
-            let vx = c2.x - c0.x;
-            let vy = c2.y - c0.y;
-            let vz = c2.z - c0.z;
-            let cx = uy * vz - uz * vy;
-            let cy = uz * vx - ux * vz;
-            let cz = ux * vy - uy * vx;
-            let cross_sq = cx * cx + cy * cy + cz * cz;
-            if cross_sq > 1.0e-24
-                && c0.x.is_finite()
-                && c0.y.is_finite()
-                && c0.z.is_finite()
-                && c1.x.is_finite()
-                && c1.y.is_finite()
-                && c1.z.is_finite()
-                && c2.x.is_finite()
-                && c2.y.is_finite()
-                && c2.z.is_finite()
-            {
-                return Some(());
-            }
-            let p0 = PreparedArcPoint::from_cartesian(c0);
-            let p1 = PreparedArcPoint::from_cartesian(c1);
-            let p2 = PreparedArcPoint::from_cartesian(c2);
-            let exact = spherical_triangle_area_from_edges(
-                arc_length_prepared(p2, p1),
-                arc_length_prepared(p2, p0),
-                arc_length_prepared(p0, p1),
-            );
-            (exact != 0.0).then_some(())
+            validate_cell_triplet(cells_on_vertex[vertex_id], cell_points)
         })
+}
+
+/// Compact `i32` file-indexed companion to [`validate_area_triangle_cells_one_based`]
+/// (`0` = missing, positive `id` decoded as `id as usize + 1`, row offset by `trim_v`).
+pub fn validate_area_triangle_cells_i32_one_based(
+    area_triangle: &[f64],
+    cell_points: &[CartesianPoint],
+    cells_on_vertex: &[[i32; 3]],
+    trim_v: usize,
+) -> Option<()> {
+    if area_triangle.len() < 3 || cells_on_vertex.len() + trim_v < area_triangle.len() {
+        return None;
+    }
+
+    (2..area_triangle.len())
+        .into_par_iter()
+        .try_for_each(|vertex_id| -> Option<()> {
+            let row = cells_on_vertex[vertex_id.checked_sub(trim_v)?];
+            let mut ids = [0usize; 3];
+            for (slot, &raw) in row.iter().enumerate() {
+                ids[slot] = usize::try_from(raw)
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .map_or(0, |v| v + 1);
+            }
+            validate_cell_triplet(ids, cell_points)
+        })
+}
+
+#[inline]
+fn validate_cell_triplet(cell_ids: [usize; 3], cell_points: &[CartesianPoint]) -> Option<()> {
+    if cell_ids.contains(&0) {
+        return None;
+    }
+    let c0 = *cell_points.get(cell_ids[0])?;
+    let c1 = *cell_points.get(cell_ids[1])?;
+    let c2 = *cell_points.get(cell_ids[2])?;
+    let ux = c1.x - c0.x;
+    let uy = c1.y - c0.y;
+    let uz = c1.z - c0.z;
+    let vx = c2.x - c0.x;
+    let vy = c2.y - c0.y;
+    let vz = c2.z - c0.z;
+    let cx = uy * vz - uz * vy;
+    let cy = uz * vx - ux * vz;
+    let cz = ux * vy - uy * vx;
+    let cross_sq = cx * cx + cy * cy + cz * cz;
+    if cross_sq > 1.0e-24
+        && c0.x.is_finite()
+        && c0.y.is_finite()
+        && c0.z.is_finite()
+        && c1.x.is_finite()
+        && c1.y.is_finite()
+        && c1.z.is_finite()
+        && c2.x.is_finite()
+        && c2.y.is_finite()
+        && c2.z.is_finite()
+    {
+        return Some(());
+    }
+    let p0 = PreparedArcPoint::from_cartesian(c0);
+    let p1 = PreparedArcPoint::from_cartesian(c1);
+    let p2 = PreparedArcPoint::from_cartesian(c2);
+    let exact = spherical_triangle_area_from_edges(
+        arc_length_prepared(p2, p1),
+        arc_length_prepared(p2, p0),
+        arc_length_prepared(p0, p1),
+    );
+    (exact != 0.0).then_some(())
 }
 
 #[cfg(test)]
@@ -200,5 +231,17 @@ mod tests {
             &[[0; 3], [0; 3], [2, 2, 3]],
         )
         .is_none());
+
+        for trim_v in [0usize, 1] {
+            let cov_i32: [[i32; 3]; 3] =
+                [[0; 3], [0; 3], [2i32, 3, 4]].map(|r| r.map(|v| if v == 0 { 0 } else { v - 1 }));
+            assert!(validate_area_triangle_cells_i32_one_based(
+                &area_triangle,
+                &cell_points,
+                &cov_i32[trim_v..],
+                trim_v,
+            )
+            .is_some());
+        }
     }
 }
