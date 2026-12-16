@@ -378,7 +378,9 @@ fn build_neighbours_csr_u32(
             .collect()
     } else {
         neighbours_flat
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| {
                 [
                     c[0].load(Ordering::Relaxed) as usize,
