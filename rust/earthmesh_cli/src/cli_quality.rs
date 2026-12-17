@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::cli_args::usage;
 
-/// `--mesh-quality <gridfile.nc4> [out_dir] [quality.nml] [--kind tri|hex]`:
+/// `--mesh-quality <gridfile.nc4> [out_dir] [quality.nml] [--kind tri|hex] [--land-surface]`:
 /// read a gridfile, build the selected cell-view quality input, and write
 /// quality_summary.json /.csv, worst_cells.geojson and quality_report.md. The
 /// optional third arg is a namelist whose `&quality` block configures the gate
@@ -16,6 +16,7 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
     // triangles. Default tri for backward compatibility. The rest stays positional:
     // <gridfile> [out_dir] [quality.nml].
     let mut kind = String::from("tri");
+    let mut land_surface = false;
     let mut positional: Vec<String> = Vec::new();
     let mut args = args;
     while let Some(a) = args.next() {
@@ -23,6 +24,8 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
             kind = args
                 .next()
                 .ok_or_else(|| usage("--kind needs a value (tri|hex)"))?;
+        } else if a == "--land-surface" {
+            land_surface = true;
         } else if a.starts_with('-') {
             return Err(usage(&format!("unknown --mesh-quality option `{a}`")));
         } else {
@@ -84,6 +87,9 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
     }
 
     let mut report = earthmesh_quality::compute(&input, &thresholds);
+    if land_surface {
+        apply_land_surface_island_policy(&mut report);
+    }
     report.mesh_name = gridfile.display().to_string();
     report.cell_view = kind.to_string();
     if let Some(text) = &quality_cfg_text {
@@ -118,6 +124,9 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
     let written = earthmesh_quality::io::write_all(&report, &out_dir)
         .map_err(|e| format!("write quality report to {}: {e}", out_dir.display()))?;
     println!("mesh_quality_kind={kind}");
+    if land_surface {
+        println!("mesh_quality_land_surface=1");
+    }
     println!("mesh_quality_verdict={}", report.verdict.as_str());
     println!("mesh_quality_cells={}", report.geometry.cell_count);
     println!(
@@ -170,4 +179,43 @@ fn parse_quality_kind(kind: &str) -> Result<&'static str, String> {
             "--kind must be `tri` or `hex`, got `{other}`"
         ))),
     }
+}
+
+fn apply_land_surface_island_policy(report: &mut earthmesh_quality::MeshQualityReport) {
+    use earthmesh_quality::{
+        topology::{Severity, TopologyIssueType},
+        QualityLevel,
+    };
+    report.topology_issues.retain(|issue| {
+        !matches!(
+            issue.issue_type,
+            TopologyIssueType::DisconnectedMesh | TopologyIssueType::OrphanCell
+        )
+    });
+    for gate in &mut report.gates {
+        if gate.metric == "orphan_cell_count" && gate.value > 0.0 {
+            gate.level = QualityLevel::Pass;
+            gate.detail = "isolated cells of a land mesh are islands".to_string();
+        }
+    }
+    report.verdict = report
+        .gates
+        .iter()
+        .map(|gate| gate.level)
+        .chain(
+            report
+                .topology_issues
+                .iter()
+                .map(|issue| match issue.severity {
+                    Severity::Fail => QualityLevel::Fail,
+                    Severity::Warn => QualityLevel::Warn,
+                }),
+        )
+        .fold(QualityLevel::Pass, |worst, level| {
+            if level.is_worse_than(worst) {
+                level
+            } else {
+                worst
+            }
+        });
 }

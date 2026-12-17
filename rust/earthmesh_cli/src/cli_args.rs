@@ -111,7 +111,7 @@ pub(crate) fn usage(message: &str) -> String {
        earthmesh_cli --hydro-composite-close-mask-nmls <recipe.json> <output_prefix> [--summary-json PATH]
        earthmesh_cli --colm-mesh-from-gridfile <native_grid.nc4> <colm_mesh.nc> --pixels-per-degree N [--kind tri|hex]
        earthmesh_cli --colm-coupling-csv-to-netcdf <colm_coupling_cells.csv> <colm_coupling_cells.nc> [--case-name NAME] [--delivery-manifest PATH] [--restart-template-netcdf PATH] [--forcing-template-netcdf PATH]
-       earthmesh_cli --mesh-quality <gridfile.nc4> [out_dir] [quality.nml] [--kind tri|hex]
+       earthmesh_cli --mesh-quality <gridfile.nc4> [out_dir] [quality.nml] [--kind tri|hex] [--land-surface]
        earthmesh_cli --project-quality <project.yaml|json> <gridfile.nc4> <out_dir>
        earthmesh_cli --cmrc-merge-preview <project.yaml|json|mkgrd.nml>
        earthmesh_cli --project-hydro-postprocess <project.yaml|json> <gridfile.nc4> <out_dir> [compiled.nml] [unmasked_parent.nc4]

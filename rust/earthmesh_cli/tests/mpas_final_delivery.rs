@@ -1666,3 +1666,36 @@ fn method_c_adaptive_region_pipeline_delivers_global_and_regional_mpas() {
 fn redgreen_adaptive_region_pipeline_delivers_global_and_regional_mpas() {
     adaptive_region_pipeline_delivery("red_green");
 }
+
+#[test]
+fn method_c_expanded_nxp48_global_hex_delivers_mpas_without_misoriented_edges() {
+    let root = temp_root("method_c_nxp48_ccw");
+    let state = earthmesh_mesh::gridinit_voronoi_state_canonical(48, 0, 1.0, 0.25, 100_000)
+        .expect("NXP=48 expanded Voronoi state");
+    let mesh = earthmesh_cli::mesh_conversion_gridfile_state::gridfile_mesh_from_one_based_state(
+        &state.grid,
+        &state.tabs,
+    )
+    .expect("convert one-based Voronoi state to UnstructuredMesh");
+    let context = MpasGridfileContext {
+        cellwidth_km: vec![120.0; mesh.w_points.len()],
+        base_nxp: 48,
+        step: 1,
+        density_reference_width_km: 120.0,
+        source: "method_c-gridinit-nxp48".into(),
+    };
+    let gridfile = root.join("gridfile_NXP0048_01_hex.nc4");
+    write_gridfile(&gridfile, &mesh, Some(&context));
+
+    let out_dir = root.join("mpas_out");
+    let (mesh_nc, graph) = earthmesh_cli::mpas_gridfile_writers::write_mpas_from_final_gridfile(
+        &gridfile,
+        &out_dir,
+        ModelFormat::Mpas,
+    )
+    .expect("expanded Method-C NXP=48 hex mesh must deliver MPAS without misoriented edges");
+    assert!(mesh_nc.is_file());
+    assert!(graph.expect("graph.info").is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}

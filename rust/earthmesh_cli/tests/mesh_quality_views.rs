@@ -489,3 +489,89 @@ fn mesh_quality_cli_fails_loudly_when_hfield_regions_are_missing() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mesh_quality_cli_land_surface_flag_permits_isolated_land_islands() {
+    let _guard = MESH_QUALITY_TEST_LOCK
+        .lock()
+        .expect("mesh quality test lock");
+    let root = std::env::temp_dir().join(format!(
+        "earthmesh_quality_land_surface_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create temp root");
+
+    let ring = |cx: f64, cy: f64| -> Vec<LonLatPoint> {
+        (0..5)
+            .map(|k| {
+                let theta = 2.0 * std::f64::consts::PI * (k as f64) / 5.0;
+                LonLatPoint {
+                    lon: cx + theta.cos(),
+                    lat: cy + theta.sin(),
+                }
+            })
+            .collect()
+    };
+    let mut m_points = ring(0.0, 0.0);
+    m_points.extend(ring(25.0, 0.0));
+    let mesh = UnstructuredMesh {
+        m_points,
+        w_points: vec![
+            LonLatPoint { lon: 0.0, lat: 0.0 },
+            LonLatPoint {
+                lon: 25.0,
+                lat: 0.0,
+            },
+        ],
+        m_to_w: [vec![[1, 1, 1]; 5], vec![[2, 2, 2]; 5]].concat(),
+        w_to_m: vec![vec![1, 2, 3, 4, 5], vec![6, 7, 8, 9, 10]],
+        n_w_to_m: vec![5, 5],
+    };
+    let gridfile = root.join("gridfile.nc4");
+    write_unstructured_mesh_netcdf(&gridfile, &mesh).expect("write island hex gridfile");
+
+    let out_strict = root.join("strict");
+    let strict = support::output(
+        Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
+            .arg("--mesh-quality")
+            .arg(&gridfile)
+            .arg(&out_strict)
+            .args(["--kind", "hex"]),
+    )
+    .expect("run strict --mesh-quality");
+    assert!(strict.status.success(), "{strict:?}");
+    let strict_json = fs::read_to_string(out_strict.join("quality_summary.json")).unwrap();
+    assert!(
+        strict_json.contains("\"verdict\": \"fail\""),
+        "{strict_json}"
+    );
+    assert!(
+        strict_json
+            .contains("\"metric\": \"orphan_cell_count\", \"value\": 2, \"level\": \"fail\""),
+        "{strict_json}"
+    );
+
+    let out_land = root.join("land_surface");
+    let land = support::output(
+        Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
+            .arg("--mesh-quality")
+            .arg(&gridfile)
+            .arg(&out_land)
+            .args(["--kind", "hex", "--land-surface"]),
+    )
+    .expect("run --mesh-quality --land-surface");
+    assert!(land.status.success(), "{land:?}");
+    let stdout = String::from_utf8(land.stdout).expect("stdout utf8");
+    assert!(stdout.contains("mesh_quality_land_surface=1"), "{stdout}");
+    assert!(stdout.contains("mesh_quality_verdict=pass"), "{stdout}");
+
+    let land_json = fs::read_to_string(out_land.join("quality_summary.json")).unwrap();
+    assert!(land_json.contains("\"verdict\": \"pass\""), "{land_json}");
+    assert!(
+        land_json.contains("isolated cells of a land mesh are islands"),
+        "{land_json}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

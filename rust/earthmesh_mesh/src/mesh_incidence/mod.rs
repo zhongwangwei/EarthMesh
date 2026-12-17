@@ -29,6 +29,7 @@ fn dedup_tri_vertices(im: [usize; 3]) -> ([usize; 3], usize) {
 
 pub(crate) fn derive_method_c_m_neighbors_from_incidence(
     nmd: usize,
+    m_points: &[CartesianPoint],
     u_edges: &[IcosahedronUEdge],
     w_faces: &[IcosahedronWFace],
 ) -> io::Result<Vec<IcosahedronMPointNeighbors>> {
@@ -66,6 +67,7 @@ pub(crate) fn derive_method_c_m_neighbors_from_incidence(
         }
     }
 
+    let is_planar = m_points.iter().skip(2).all(|pt| pt.z.abs() <= 1e-12);
     let mut m_neighbors = vec![IcosahedronMPointNeighbors::default(); nmd + 1];
     if nmd >= 2 {
         m_neighbors[2..=nmd]
@@ -227,8 +229,9 @@ pub(crate) fn derive_method_c_m_neighbors_from_incidence(
                     ));
                 }
 
-                let (ordered_u, ordered_w) =
+                let (mut ordered_u, mut ordered_w) =
                     order_method_c_m_ring_from_incidence(im, u_list, valid_w_list, u_edges, w_faces)?;
+                ensure_ccw_ring_order(im, m_points, w_faces, is_planar, &mut ordered_u, &mut ordered_w);
                 let mut neighbor = IcosahedronMPointNeighbors {
                     npoly: ordered_u.len(),
                     ..IcosahedronMPointNeighbors::default()
@@ -243,4 +246,65 @@ pub(crate) fn derive_method_c_m_neighbors_from_incidence(
     }
 
     Ok(m_neighbors)
+}
+
+/// Ensure each vertex's dual W-cell ring `(ordered_u, ordered_w)` winds
+/// counter-clockwise viewed from outside the sphere (or `+Z` for planar meshes)
+/// so adjacent cells traverse shared dual edges in opposite directions.
+fn ensure_ccw_ring_order(
+    im: usize,
+    m_points: &[CartesianPoint],
+    w_faces: &[IcosahedronWFace],
+    is_planar: bool,
+    ordered_u: &mut [usize],
+    ordered_w: &mut [usize],
+) {
+    let n = ordered_w.len();
+    if n < 3 || im >= m_points.len() {
+        return;
+    }
+    let p = m_points[im];
+    let n_out = if is_planar {
+        [0.0, 0.0, 1.0]
+    } else {
+        [p.x, p.y, p.z]
+    };
+
+    let mut centroids = Vec::with_capacity(n);
+    for &iw in ordered_w.iter() {
+        let Some(face) = w_faces.get(iw) else {
+            return;
+        };
+        let [a, b, c] = face.im;
+        if a >= m_points.len() || b >= m_points.len() || c >= m_points.len() {
+            return;
+        }
+        let pa = m_points[a];
+        let pb = m_points[b];
+        let pc = m_points[c];
+        centroids.push([
+            (pa.x + pb.x + pc.x) / 3.0 - p.x,
+            (pa.y + pb.y + pc.y) / 3.0 - p.y,
+            (pa.z + pb.z + pc.z) / 3.0 - p.z,
+        ]);
+    }
+
+    let mut signed_sum = 0.0_f64;
+    for k in 0..n {
+        let u = centroids[k];
+        let v = centroids[(k + 1) % n];
+        let cross = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        signed_sum += n_out[0] * cross[0] + n_out[1] * cross[1] + n_out[2] * cross[2];
+    }
+
+    if signed_sum < 0.0 {
+        ordered_w.reverse();
+        if ordered_u.len() > 1 {
+            ordered_u[1..].reverse();
+        }
+    }
 }

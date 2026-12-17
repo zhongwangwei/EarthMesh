@@ -237,3 +237,127 @@ fn gridinit_voronoi_state_uses_method_c_factor2_expansion_when_selected() {
         1.0e-6,
     );
 }
+
+#[test]
+fn method_c_expanded_dual_rings_have_uniform_ccw_winding_and_no_misoriented_shared_edges() {
+    use std::collections::HashMap;
+
+    fn assert_ccw_state(
+        label: &str,
+        w_npoly: &[i32],
+        w_im: &[[i32; 7]],
+        w_xyz: &[CartesianPoint],
+        m_xyz: &[CartesianPoint],
+    ) {
+        let mut directed_edges: HashMap<(i32, i32), usize> = HashMap::new();
+        for wi in 2..w_npoly.len() {
+            let n = w_npoly[wi] as usize;
+            assert!(
+                (5..=7).contains(&n),
+                "{label}: invalid npoly {n} at W cell {wi}"
+            );
+            let p = w_xyz[wi];
+            let mut sum = 0.0_f64;
+            for k in 0..n {
+                let m0 = w_im[wi][k];
+                let m1 = w_im[wi][(k + 1) % n];
+                let count = directed_edges.entry((m0, m1)).or_insert(0);
+                *count += 1;
+                assert_eq!(
+                    *count, 1,
+                    "{label}: misoriented/duplicate directed dual edge ({m0}, {m1}) at W cell {wi}"
+                );
+                let c0 = m_xyz[m0 as usize];
+                let c1 = m_xyz[m1 as usize];
+                let u = [c0.x - p.x, c0.y - p.y, c0.z - p.z];
+                let v = [c1.x - p.x, c1.y - p.y, c1.z - p.z];
+                let cross = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                sum += p.x * cross[0] + p.y * cross[1] + p.z * cross[2];
+            }
+            assert!(
+                sum > 0.0,
+                "{label}: W cell {wi} ring signed area {sum} must be strictly positive (CCW)"
+            );
+        }
+        for (&(a, b), &c) in &directed_edges {
+            assert_eq!(c, 1);
+            assert_eq!(
+                directed_edges.get(&(b, a)).copied().unwrap_or(0),
+                1,
+                "{label}: missing opposite directed edge ({b}, {a})"
+            );
+        }
+    }
+
+    // Check NXP=48 (base 24 * expansion_factor 2) via gridinit_voronoi_state_canonical.
+    let state48 = gridinit_voronoi_state_canonical(48, 0, 1.0, 0.25, 100_000)
+        .expect("NXP=48 expanded Voronoi state");
+    let w_npoly48: Vec<i32> = state48.tabs.w.iter().map(|t| t.npoly).collect();
+    let w_im48: Vec<[i32; 7]> = state48.tabs.w.iter().map(|t| t.im).collect();
+    let w_xyz48: Vec<CartesianPoint> = (0..=state48.grid.nwa)
+        .map(|i| {
+            CartesianPoint::new(
+                state48.grid.xew[i],
+                state48.grid.yew[i],
+                state48.grid.zew[i],
+            )
+        })
+        .collect();
+    let m_xyz48: Vec<CartesianPoint> = (0..=state48.grid.nma)
+        .map(|i| {
+            CartesianPoint::new(
+                state48.grid.xem[i],
+                state48.grid.yem[i],
+                state48.grid.zem[i],
+            )
+        })
+        .collect();
+    assert_ccw_state("nxp48_factor2", &w_npoly48, &w_im48, &w_xyz48, &m_xyz48);
+
+    // Check factor-3 expansion as well.
+    let exp3 = TriangularMesh::from_icosahedron(4, 0, 1.0, 0.25)
+        .expect("base NXP=4")
+        .expand_by_factor(3)
+        .expect("factor-3 expansion");
+    exp3.validate_topology()
+        .expect("expanded topology must pass");
+    let state_exp3 =
+        voronoi_grid_from_triangular_mesh(&exp3, METHOD_C_CANONICAL_EARTH_RADIUS_METERS)
+            .expect("factor-3 Voronoi state");
+    let w_npoly3: Vec<i32> = state_exp3.tabs.w.iter().map(|t| t.npoly).collect();
+    let w_im3: Vec<[i32; 7]> = state_exp3.tabs.w.iter().map(|t| t.im).collect();
+    let w_xyz3: Vec<CartesianPoint> = (0..=state_exp3.grid.nwa)
+        .map(|i| {
+            CartesianPoint::new(
+                state_exp3.grid.xew[i],
+                state_exp3.grid.yew[i],
+                state_exp3.grid.zew[i],
+            )
+        })
+        .collect();
+    let m_xyz3: Vec<CartesianPoint> = (0..=state_exp3.grid.nma)
+        .map(|i| {
+            CartesianPoint::new(
+                state_exp3.grid.xem[i],
+                state_exp3.grid.yem[i],
+                state_exp3.grid.zem[i],
+            )
+        })
+        .collect();
+    assert_ccw_state("nxp4_factor3", &w_npoly3, &w_im3, &w_xyz3, &m_xyz3);
+    for wi in 2..=exp3.nmd {
+        let nb = &exp3.m_neighbors[wi];
+        for k in 0..nb.npoly {
+            let edge = exp3.u_edges[nb.iu[k]];
+            let next_edge = exp3.u_edges[nb.iu[(k + 1) % nb.npoly]];
+            let face = exp3.w_faces[nb.iw[k]];
+            assert!(face.iu.contains(&nb.iu[k]));
+            assert!(face.iu.contains(&nb.iu[(k + 1) % nb.npoly]));
+            assert!(edge.im.contains(&wi) && next_edge.im.contains(&wi));
+        }
+    }
+}

@@ -224,6 +224,7 @@ pub(crate) fn method_c_mesh_from_triangle_seeds(
     })?;
     let m_neighbors = derive_method_c_m_neighbors_from_incidence(
         nmd,
+        &m_points,
         &connectivity.u_edges,
         &connectivity.w_faces,
     )?;
