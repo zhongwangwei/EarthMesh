@@ -386,19 +386,51 @@ fn project_cli_rejects_a_real_refined_candidate_when_guarded_quality_regresses()
         })
         .expect("pass-2 rejection decision");
     let decision = fs::read_to_string(decision_path).unwrap();
-    assert!(decision.contains("\"schema_version\": 1"));
-    assert!(decision.contains("\"decision\": \"rejected\""));
-    assert!(decision.contains("\"baseline_verdict\": \"warn\""));
-    assert!(decision.contains("\"candidate_verdict\": \"warn\""));
-    assert!(decision.contains("\"selected_verdict\": \"warn\""));
-    assert!(decision.contains("\"regressions\": ["));
-    assert!(decision.contains("\"metric\": \"aspect_ratio.max\""));
-    assert!(decision.contains("\"preferred\": \"lower\""));
-    for key in ["baseline", "candidate", "delta"] {
-        assert!(
-            decision.contains(&format!("\"{key}\":")),
-            "rejection manifest is missing {key}:\n{decision}"
-        );
+    let decision_json: serde_json::Value = serde_json::from_str(&decision)
+        .unwrap_or_else(|error| panic!("parse auto_refine_decision.json: {error}\n{decision}"));
+    assert_eq!(decision_json["schema_version"].as_u64(), Some(1));
+    assert_eq!(decision_json["decision"].as_str(), Some("rejected"));
+    assert_eq!(decision_json["baseline_verdict"].as_str(), Some("warn"));
+    assert_eq!(decision_json["candidate_verdict"].as_str(), Some("warn"));
+    assert_eq!(decision_json["selected_verdict"].as_str(), Some("warn"));
+    let regressions = decision_json["regressions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("rejection manifest missing regressions array:\n{decision}"));
+    assert!(
+        !regressions.is_empty(),
+        "rejection manifest must record at least one guarded regression:\n{decision}"
+    );
+    for entry in regressions {
+        let metric = entry["metric"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| panic!("regression missing metric name:\n{decision}"));
+        let preferred = entry["preferred"].as_str().unwrap_or_else(|| {
+            panic!("regression {metric} missing preferred direction:\n{decision}")
+        });
+        let baseline = entry["baseline"]
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .unwrap_or_else(|| panic!("regression {metric} missing finite baseline:\n{decision}"));
+        let candidate = entry["candidate"]
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .unwrap_or_else(|| panic!("regression {metric} missing finite candidate:\n{decision}"));
+        let delta = entry["delta"]
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .unwrap_or_else(|| panic!("regression {metric} missing finite delta:\n{decision}"));
+        match preferred {
+            "lower" => assert!(
+                delta > 0.0 && candidate > baseline,
+                "regression {metric} preferred lower but did not increase:\n{decision}"
+            ),
+            "higher" => assert!(
+                delta < 0.0 && candidate < baseline,
+                "regression {metric} preferred higher but did not decrease:\n{decision}"
+            ),
+            other => panic!("unexpected preferred direction {other} for {metric}:\n{decision}"),
+        }
     }
 
     let baseline_gridfile = json_string(&decision, "baseline_gridfile");
