@@ -1105,8 +1105,23 @@ fn earthmesh_cli_binary_regional_base_landtype_carve_publishes_and_empty_rejects
         "{}",
         String::from_utf8_lossy(&ocean_run.stderr)
     );
-    let ocean_grid = stdout_field(&String::from_utf8_lossy(&ocean_run.stdout), "gridfile=");
-    assert_native_delivery_record(&ocean_grid);
+    let ocean_stdout = String::from_utf8_lossy(&ocean_run.stdout);
+    assert!(ocean_stdout.contains("fvcom_2dm="), "stdout={ocean_stdout}");
+    let ocean_grid = stdout_field(&ocean_stdout, "gridfile=");
+    let ocean_record = delivery_record(&ocean_grid);
+    assert_eq!(ocean_record["model_delivery_status"], "model_delivered");
+    let fvcom = artifact_path(&ocean_record, "model_artifacts", "fvcom_2dm");
+    assert!(fvcom.is_file(), "missing fvcom_2dm: {}", fvcom.display());
+    assert!(
+        fs::read_to_string(&fvcom).unwrap().starts_with("MESH2D"),
+        "invalid 2dm header"
+    );
+    for key in ["raw_parent", "obc", "obcv2"] {
+        assert!(
+            artifact_path(&ocean_record, "auxiliary_artifacts", key).is_file(),
+            "missing {key} in {ocean_record}"
+        );
+    }
     assert_regional_quality_not_closed_sphere(&ocean_grid);
     let ocean_raw = raw_parent_from_delivery_record(&ocean_grid);
     let mother =
@@ -1259,12 +1274,12 @@ fn earthmesh_cli_binary_clean_ocean_non_model_exports_keep_native_auxiliary_only
             vec!["raw_parent", "obc", "obcv2"],
         ),
         (
-            "fvcom_enclosing_cap",
-            "FVCOM",
+            "colm_enclosing_cap",
+            "CoLM",
             false,
             Some("enclosing_cap:margin_km=10,max_radius_deg=80,max_segment_angle_deg=0.25"),
             "no specialized model adapter",
-            vec!["raw_parent"],
+            vec!["raw_parent", "obc", "obcv2"],
         ),
     ] {
         let root = gridinit_temp_root(&format!("binary_clean_ocean_native_only_{case_suffix}"));
