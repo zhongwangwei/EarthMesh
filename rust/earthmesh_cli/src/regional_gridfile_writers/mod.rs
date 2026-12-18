@@ -4,7 +4,10 @@ mod landtype;
 use earthmesh_delivery::gridfile_levels as levels;
 mod regional;
 
-pub use clean_ocean::{write_clean_regional_ocean_fvcom, write_clean_regional_ocean_gridfile};
+pub use clean_ocean::{
+    write_clean_regional_ocean_fvcom, write_clean_regional_ocean_gridfile,
+    write_clean_regional_ocean_gridfile_for_region,
+};
 pub use landtype::{
     write_landtype_masked_gridfile, write_landtype_masked_gridfile_with_refine_levels,
 };

@@ -148,7 +148,7 @@ fn assert_regional_triangles_are_whole_global_subset(
     assert_eq!(checked, regional.m_to_w.len() - first_m);
 }
 
-const CMRC_REGIONAL_SUPPORT_ERROR: &str = "CMRC regional publication supports {earthmesh,atmos,atmosmesh,landmesh}/{hex,tri} with bbox, circle or close regions, or oceanmesh/tri with a single close polygon only";
+const CMRC_REGIONAL_SUPPORT_ERROR: &str = "CMRC regional publication supports {earthmesh,atmos,atmosmesh,landmesh}/{hex,tri} with bbox, circle or close regions, or oceanmesh/tri with a single bbox, circle or close region only";
 
 fn regional_land_namelist(
     root: &std::path::Path,
@@ -3417,8 +3417,8 @@ fn certified_regional_unimplemented_views_and_boundaries_fail_closed() {
     for (case, view, kind, source) in [
         ("hex_close", "hex", "close", close.display().to_string()),
         (
-            "tri_bbox",
-            "tri",
+            "hex_bbox",
+            "hex",
             "bbox",
             "inline:bbox:w=100,e=160,s=0,n=50".to_string(),
         ),

@@ -29,7 +29,7 @@ use std::time::Instant;
 use earthmesh_core::{EarthmeshConfig, RefineConfig};
 use earthmesh_mesh::{MeshState, RefinementRegion};
 
-use crate::write_clean_regional_ocean_gridfile;
+use crate::write_clean_regional_ocean_gridfile_for_region;
 use earthmesh_refine_certified::construction::{
     build_certified_construction, certified_outcome_error, cmrc_timing_enabled, log_cmrc_phase,
     CertifiedConstruction, LocalUpdateDecision, RegionPublication,
@@ -279,15 +279,15 @@ pub(super) fn publish_certified_domain_gridfile(
                 workdir,
             );
         }
-        let clean_close = match (domain_region, mesh_type, mode_grid) {
-            (Some(GridRegion::Close { points }), "oceanmesh", "tri") => Some(points.as_slice()),
+        let clean_region = match (domain_region, mesh_type, mode_grid) {
+            (Some(region), "oceanmesh", "tri") => Some(region),
             _ => None,
         };
 
-        if let Some(close_points) = clean_close {
-            let plan = write_clean_regional_ocean_gridfile(
+        if let Some(region) = clean_region {
+            let plan = write_clean_regional_ocean_gridfile_for_region(
                 source_gridfile,
-                close_points,
+                region,
                 Path::new(config.landtype_file.trim()),
                 base_nxp,
                 gridnum_perdegree,
@@ -633,11 +633,17 @@ pub(super) fn refine_with_certified(
                 config.mode_grid.trim(),
                 regional_domain.as_ref()
             ),
-            ("oceanmesh", "tri", Some(GridRegion::Close { .. }))
+            (
+                "oceanmesh",
+                "tri",
+                Some(
+                    GridRegion::Close { .. } | GridRegion::Bbox { .. } | GridRegion::Circle { .. }
+                )
+            )
         )
     {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
-            "CMRC regional publication supports {earthmesh,atmos,atmosmesh,landmesh}/{hex,tri} with bbox, circle or close regions, or oceanmesh/tri with a single close polygon only"));
+            "CMRC regional publication supports {earthmesh,atmos,atmosmesh,landmesh}/{hex,tri} with bbox, circle or close regions, or oceanmesh/tri with a single bbox, circle or close region only"));
     }
     if is_surface_masked
         && !(crate::namelist_sets_landtype_file(contents)

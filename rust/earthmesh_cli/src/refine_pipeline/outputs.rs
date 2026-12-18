@@ -3,7 +3,7 @@ use crate::namelist_sets_landtype_file;
 use crate::read_unstructured_mesh_netcdf;
 use crate::unstructured_dimc;
 use crate::unstructured_mesh_write_report_from_file;
-use crate::write_clean_regional_ocean_gridfile;
+use crate::write_clean_regional_ocean_gridfile_for_region;
 use crate::write_colm_coupling_csv_from_mesh_with_options;
 use crate::write_colm_coupling_netcdf_from_csv;
 use crate::write_colm_package_delivery_manifest_with_quality;
@@ -158,10 +158,10 @@ pub(super) fn write_refined_outputs(
         let raw_output =
             crate::write_unstructured_mesh_netcdf_with_metadata(&raw_path, output_mesh, metadata)?;
         if config.mesh_type.trim() == "oceanmesh" && config.mode_grid.trim() == "tri" {
-            if let Some(GridRegion::Close { points }) = domain_region {
-                let plan = write_clean_regional_ocean_gridfile(
+            if let Some(region) = domain_region {
+                let plan = write_clean_regional_ocean_gridfile_for_region(
                     &raw_output.output,
-                    points,
+                    region,
                     Path::new(&config.landtype_file),
                     nxp,
                     gridnum_perdegree,

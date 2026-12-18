@@ -403,3 +403,88 @@ fn project_delivery_outcome_distinguishes_model_artifacts_from_native_only() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn project_regional_bbox_ocean_redgreen_and_cmrc_deliver_fvcom_with_obc() {
+    let root = root("regional_bbox_fvcom");
+    let landtype = root.join("landtype.nc4");
+    let mut f = earthmesh_cli::create_netcdf_quiet(&landtype).unwrap();
+    f.add_dimension("longitude", 43_200).unwrap();
+    f.add_dimension("latitude", 21_600).unwrap();
+    let mut land = f
+        .add_variable::<i8>("landtype", &["longitude", "latitude"])
+        .unwrap();
+    land.set_chunking(&[360, 180]).unwrap();
+    land.set_compression(1, true).unwrap();
+    let stripe = vec![0_i8; 360 * 21_600];
+    for lon in (0..43_200).step_by(360) {
+        land.put_values(&stripe, (lon..lon + 360, ..)).unwrap();
+    }
+    f.close().unwrap();
+
+    for (label, backend, refine) in [
+        ("redgreen_refined", RefinementBackend::RedGreen, true),
+        ("cmrc_base", RefinementBackend::Certified, false),
+        ("method_c_base", RefinementBackend::MethodC, false),
+    ] {
+        let case = root.join(label);
+        fs::create_dir(&case).unwrap();
+        let mut p = project();
+        p.target.kind = MeshDomainKind::Ocean;
+        p.target.cell = MeshCellKind::Tri;
+        p.target.resolution = ResolutionSpec::Nxp(10);
+        p.target.model_format = ModelFormat::Fvcom;
+        p.refinement.backend = backend;
+        p.refinement.enabled = refine;
+        if refine {
+            p.refinement.max_passes = 1;
+            p.refinement.specified_circle =
+                Some(earthmesh_project::SpecifiedCircleRefinements::One(
+                    earthmesh_project::SpecifiedCircleRefinement {
+                        lon: 130.0,
+                        lat: 25.0,
+                        radius_km: 600.0,
+                    },
+                ));
+            p.expert.niter_refine = Some(1);
+        }
+        p.domain = DomainConfig::Regional {
+            shape: RegionShape::Bbox {
+                w: 100.0,
+                e: 160.0,
+                s: 0.0,
+                n: 50.0,
+            },
+            sea_ratio: None,
+        };
+        p.data_layers = vec![ProjectDataLayer {
+            id: "landtype".into(),
+            role: ProjectLayerRole::LandType,
+            path: landtype.display().to_string(),
+            enabled: true,
+            threshold_value: None,
+        }];
+        let output = run(&case, &p);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{label}: {stdout}\n{stderr}");
+        let delivered = Path::new(field(&stdout, "fvcom_mesh_input="));
+        assert!(
+            delivered.is_file(),
+            "{label}: missing {}",
+            delivered.display()
+        );
+        let text = fs::read_to_string(delivered).unwrap();
+        assert!(text.starts_with("MESH2D"), "{label}: invalid 2dm header");
+        let native_quality: serde_json::Value =
+            serde_json::from_slice(&fs::read(field(&stdout, "project_final_quality=")).unwrap())
+                .unwrap();
+        let native = Path::new(native_quality["mesh_name"].as_str().unwrap());
+        let obc = earthmesh_cli::obc_boundary_io::read_gridfile_obc_order(native).unwrap();
+        assert!(
+            obc.is_some(),
+            "{label}: regional Bbox ocean native gridfile missing OBC"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}

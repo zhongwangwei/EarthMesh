@@ -10,9 +10,11 @@ use crate::AreaJudgeGridPayload;
 use crate::CloseMask;
 use crate::GetContainMeshKind;
 use crate::GetContainRefineFileRunConfig;
+use crate::GridRegion;
 use crate::LonLatPoint;
 use crate::MaskPostprocDomainIoPlan;
 use crate::MaskPostprocOceanRunOptions;
+use earthmesh_mesh::{area_judge_minmax_range_make_one_based, AreaJudgeSourceBounds};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -59,6 +61,31 @@ pub fn write_clean_regional_ocean_gridfile(
     mask_sea_ratio: f64,
     work_dir: &Path,
 ) -> io::Result<MaskPostprocDomainIoPlan> {
+    write_clean_regional_ocean_gridfile_for_region(
+        global_gridfile,
+        &GridRegion::Close {
+            points: close_points.to_vec(),
+        },
+        landtype_file,
+        nxp,
+        gridnum_perdegree,
+        mask_sea_ratio,
+        work_dir,
+    )
+}
+
+/// Carve a clean regional ocean (FVCOM-ready) TRI gridfile for any
+/// [`GridRegion`] shape (`Close`, `Bbox`, `Circle`, or `Any`), embedding the
+/// classified open-boundary node order (`obc_order`) in the output gridfile.
+pub fn write_clean_regional_ocean_gridfile_for_region(
+    global_gridfile: &Path,
+    region: &GridRegion,
+    landtype_file: &Path,
+    nxp: usize,
+    gridnum_perdegree: usize,
+    mask_sea_ratio: f64,
+    work_dir: &Path,
+) -> io::Result<MaskPostprocDomainIoPlan> {
     let nlons_source = gridnum_perdegree.checked_mul(360).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -72,26 +99,14 @@ pub fn write_clean_regional_ocean_gridfile(
         )
     })?;
     let axes = build_global_source_axes_one_based(gridnum_perdegree, nlons_source, nlats_source)?;
-
-    let close_path = work_dir.join("tmpfile").join("mask_domain_close_0_001.nc4");
-    crate::ensure_parent_dir(&close_path)?;
-    write_close_mask_netcdf(
-        &close_path,
-        &CloseMask {
-            refine_degree: 0,
-            points: close_points.to_vec(),
-        },
-    )?;
-
-    let domain = build_area_judge_close_area_source_cells_one_based(
-        &close_path,
-        &axes.lon_vertex,
-        &axes.lat_vertex,
+    let (bounds, is_in_area_select) = build_clean_ocean_domain_mask(
+        region,
+        &axes,
         gridnum_perdegree,
         nlons_source,
         nlats_source,
+        work_dir,
     )?;
-    let bounds = domain.bounds;
     let nlons_select = bounds.maxlon_source - bounds.minlon_source + 1;
     let nlats_select = bounds.minlat_source - bounds.maxlat_source + 1;
     let landtype = crate::mkgrd_data_preprocess_source::read_landtype_bbox_window_one_based(
@@ -99,17 +114,6 @@ pub fn write_clean_regional_ocean_gridfile(
         gridnum_perdegree,
         bounds,
     )?;
-    let mut is_in_area_select = vec![vec![0_i32; nlats_select]; nlons_select];
-    for (lon_index, lat_index) in domain.cells {
-        if lon_index >= bounds.minlon_source
-            && lon_index <= bounds.maxlon_source
-            && lat_index >= bounds.maxlat_source
-            && lat_index <= bounds.minlat_source
-        {
-            is_in_area_select[lon_index - bounds.minlon_source][lat_index - bounds.maxlat_source] =
-                1;
-        }
-    }
     let mut seaorland = vec![vec![false; nlats_select + 1]; nlons_select + 1];
     for lon_offset in 0..nlons_select {
         for lat_offset in 0..nlats_select {
@@ -218,6 +222,109 @@ pub fn write_clean_regional_ocean_gridfile(
     })?;
     crate::obc_boundary_io::write_gridfile_obc_order(&plan.result_gridfile, &orders.obc_order)?;
     Ok(plan)
+}
+
+fn build_clean_ocean_domain_mask(
+    region: &GridRegion,
+    axes: &crate::global_source_axes::GlobalSourceAxes,
+    gridnum_perdegree: usize,
+    nlons_source: usize,
+    nlats_source: usize,
+    work_dir: &Path,
+) -> io::Result<(AreaJudgeSourceBounds, Vec<Vec<i32>>)> {
+    if let GridRegion::Close { points } = region {
+        let close_path = work_dir.join("tmpfile").join("mask_domain_close_0_001.nc4");
+        crate::ensure_parent_dir(&close_path)?;
+        write_close_mask_netcdf(
+            &close_path,
+            &CloseMask {
+                refine_degree: 0,
+                points: points.to_vec(),
+            },
+        )?;
+        let domain = build_area_judge_close_area_source_cells_one_based(
+            &close_path,
+            &axes.lon_vertex,
+            &axes.lat_vertex,
+            gridnum_perdegree,
+            nlons_source,
+            nlats_source,
+        )?;
+        let bounds = domain.bounds;
+        let nlons_select = bounds.maxlon_source - bounds.minlon_source + 1;
+        let nlats_select = bounds.minlat_source - bounds.maxlat_source + 1;
+        let mut is_in_area_select = vec![vec![0_i32; nlats_select]; nlons_select];
+        for (lon_index, lat_index) in domain.cells {
+            if lon_index >= bounds.minlon_source
+                && lon_index <= bounds.maxlon_source
+                && lat_index >= bounds.maxlat_source
+                && lat_index <= bounds.minlat_source
+            {
+                is_in_area_select[lon_index - bounds.minlon_source]
+                    [lat_index - bounds.maxlat_source] = 1;
+            }
+        }
+        return Ok((bounds, is_in_area_select));
+    }
+
+    let geo_bounds = region.lonlat_bounds().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "clean ocean domain region has invalid geographic bounds",
+        )
+    })?;
+    let south = geo_bounds.south.clamp(-90.0, 90.0);
+    let north = geo_bounds.north.clamp(-90.0, 90.0);
+    let (west, east) = if geo_bounds.width >= 360.0 - 1.0e-12
+        || geo_bounds.west + geo_bounds.width > 180.0 + 1.0e-12
+    {
+        (-180.0, 180.0)
+    } else {
+        (
+            geo_bounds.west.clamp(-180.0, 180.0),
+            (geo_bounds.west + geo_bounds.width).clamp(-180.0, 180.0),
+        )
+    };
+    let bounds = area_judge_minmax_range_make_one_based(
+        west,
+        east,
+        north,
+        south,
+        &axes.lon_vertex,
+        &axes.lat_vertex,
+        gridnum_perdegree,
+        nlons_source,
+        nlats_source,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "clean ocean domain region covers no source grid bounds",
+        )
+    })?;
+
+    let nlons_select = bounds.maxlon_source - bounds.minlon_source + 1;
+    let nlats_select = bounds.minlat_source - bounds.maxlat_source + 1;
+    let mut is_in_area_select = vec![vec![0_i32; nlats_select]; nlons_select];
+    let prepared = region.prepared();
+    let mut selected_cells = 0usize;
+    for lon_offset in 0..nlons_select {
+        let lon = axes.lon_i[bounds.minlon_source + lon_offset];
+        for lat_offset in 0..nlats_select {
+            let lat = axes.lat_i[bounds.maxlat_source + lat_offset];
+            if prepared.contains(lon, lat) {
+                is_in_area_select[lon_offset][lat_offset] = 1;
+                selected_cells += 1;
+            }
+        }
+    }
+    if selected_cells == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "clean ocean domain region selects no source cells",
+        ));
+    }
+    Ok((bounds, is_in_area_select))
 }
 
 fn rebase_clean_ocean_contain_indices(

@@ -30,10 +30,11 @@
   NL%mask_domain_fprefix   = 'none'!domain区域边界文件存放路径
   NL%mask_restart          = .FALSE.
   NL%mask_sea_ratio        = 0.5 ! 海陆占比，use when mesh_type /= landmesh
+  NL%isolated_ocean        = .TRUE. ! 仅保留最大连通水体，避免孤立单元
   NL%mask_patch_on         = .FALSE. ! 补丁
   NL%mask_patch_type       = 'close' ! bbox, lambert, close, circle
   NL%mask_patch_fprefix    = 'none'
-  NL%output_format         = 'FVCOM'!'MPAS'! 'CoLM','FVCOM','MPAS','MPAS-Simple'
+  NL%output_format         = 'MPAS-Ocean'!'MPAS'! 'CoLM','FVCOM','MPAS','MPAS-Ocean','MPAS-Simple'
 / 
 
 &mkrefine

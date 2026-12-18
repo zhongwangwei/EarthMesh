@@ -2,10 +2,9 @@ use crate::fvcom_mesh_2dm_output_path;
 use crate::read_method_c_domain_region;
 use crate::regional_gridfile_writers::write_regional_gridfile;
 use crate::unstructured_mesh_write_report_from_file;
-use crate::write_clean_regional_ocean_gridfile;
+use crate::write_clean_regional_ocean_gridfile_for_region;
 use crate::write_landtype_masked_gridfile_with_refine_levels;
 use crate::GridRegion;
-use crate::LonLatPoint;
 use crate::MkgrdGridinitRunReport;
 use std::fs;
 use std::io;
@@ -78,13 +77,13 @@ pub(crate) fn run_mkgrd_regional_clip_base(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NXP must fit usize"))?;
     let file_dir = PathBuf::from(config.file_dir());
     let mode_grid = config.mode_grid.trim();
-    if let Some(close_points) =
-        clean_regional_ocean_close_points(region.as_ref(), &mesh_type, mode_grid, carve_landtype)
+    if let Some(clean_region) =
+        clean_regional_ocean_region(region.as_ref(), &mesh_type, mode_grid, carve_landtype)
     {
         let gpd = landtype_gpd.expect("carve landtype preflight should provide grid resolution");
-        let plan = write_clean_regional_ocean_gridfile(
+        let plan = write_clean_regional_ocean_gridfile_for_region(
             &gridinit.gridfile.output,
-            close_points,
+            clean_region,
             Path::new(&landtype),
             nxp,
             gpd,
@@ -191,41 +190,45 @@ pub(super) fn base_carve_path(
         .join(format!("gridfile_NXP{nxp:04}_{mode_grid}_{mesh_type}.nc4"))
 }
 
-pub(super) fn clean_regional_ocean_close_points<'a>(
+pub(super) fn clean_regional_ocean_region<'a>(
     region: Option<&'a GridRegion>,
     mesh_type: &str,
     mode_grid: &str,
     carve_landtype: bool,
-) -> Option<&'a [LonLatPoint]> {
+) -> Option<&'a GridRegion> {
     if !carve_landtype || mesh_type != "oceanmesh" || mode_grid != "tri" {
         return None;
     }
-    match region {
-        Some(GridRegion::Close { points }) => Some(points),
-        _ => None,
-    }
+    region
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LonLatPoint;
 
     #[test]
-    fn clean_ocean_path_only_handles_tri_close_ocean_with_landtype() {
-        let region = GridRegion::Close {
+    fn clean_ocean_path_handles_all_tri_ocean_regions_with_landtype() {
+        let close = GridRegion::Close {
             points: vec![LonLatPoint { lon: 0.0, lat: 0.0 }],
         };
-        assert!(
-            clean_regional_ocean_close_points(Some(&region), "oceanmesh", "tri", true).is_some()
-        );
-        assert!(
-            clean_regional_ocean_close_points(Some(&region), "oceanmesh", "hex", true).is_none()
-        );
-        assert!(
-            clean_regional_ocean_close_points(Some(&region), "landmesh", "tri", true).is_none()
-        );
-        assert!(
-            clean_regional_ocean_close_points(Some(&region), "oceanmesh", "tri", false).is_none()
-        );
+        let bbox = GridRegion::Bbox {
+            west: 118.0,
+            east: 126.0,
+            north: 34.0,
+            south: 24.0,
+        };
+        let circle = GridRegion::Circle {
+            lon: 122.0,
+            lat: 29.0,
+            radius_km: 250.0,
+        };
+        for region in [&close, &bbox, &circle] {
+            assert!(clean_regional_ocean_region(Some(region), "oceanmesh", "tri", true).is_some());
+            assert!(clean_regional_ocean_region(Some(region), "oceanmesh", "hex", true).is_none());
+            assert!(clean_regional_ocean_region(Some(region), "landmesh", "tri", true).is_none());
+            assert!(clean_regional_ocean_region(Some(region), "oceanmesh", "tri", false).is_none());
+        }
+        assert!(clean_regional_ocean_region(None, "oceanmesh", "tri", true).is_none());
     }
 }

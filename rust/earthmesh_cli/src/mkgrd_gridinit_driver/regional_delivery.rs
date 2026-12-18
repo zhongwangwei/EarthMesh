@@ -6,7 +6,7 @@ use super::{
     landtype::landtype_gridnum_perdegree,
     regional::{
         apply_base_clip_and_carve, base_carve_path, base_raw_parent_path,
-        clean_regional_ocean_close_points,
+        clean_regional_ocean_region,
     },
 };
 use crate::{project_delivery::LegacyDeliveryStage, MkgrdGridinitRunReport};
@@ -70,7 +70,7 @@ pub(super) fn run_final_base(
     // the clean-ocean boundary outputs. Delay parse errors until Stage retires
     // readiness, without letting malformed geometry overwrite prior artifacts.
     let region = crate::read_method_c_domain_region(config);
-    let clean_ocean = clean_regional_ocean_close_points(
+    let clean_ocean = clean_regional_ocean_region(
         region.as_ref().ok().and_then(Option::as_ref),
         config.mesh_type.trim(),
         mode_grid,
@@ -147,15 +147,15 @@ pub(super) fn run_final_base(
         gridfile,
         fvcom_2dm: None,
     };
-    if let Some(close_points) = clean_regional_ocean_close_points(
+    if let Some(clean_region) = clean_regional_ocean_region(
         region.as_ref(),
         config.mesh_type.trim(),
         mode_grid,
         carve_landtype,
     ) {
-        let clean = crate::write_clean_regional_ocean_gridfile(
+        let clean = crate::write_clean_regional_ocean_gridfile_for_region(
             &report.gridfile.output,
-            close_points,
+            clean_region,
             Path::new(config.landtype_file.trim()),
             nxp,
             landtype_gpd.expect("clean ocean needs landtype resolution"),

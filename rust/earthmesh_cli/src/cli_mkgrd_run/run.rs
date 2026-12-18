@@ -962,10 +962,49 @@ fn namelist_triangle_budget(namelist_source: &str) -> usize {
     let Ok(nxp) = usize::try_from(config.nxp) else {
         return FLOOR;
     };
-    20usize
+    let Some(base) = 20usize
         .checked_mul(nxp)
         .and_then(|scaled| scaled.checked_mul(nxp))
-        .map_or(FLOOR, |base| base.max(FLOOR))
+    else {
+        return FLOOR;
+    };
+    let mut budget = base.max(FLOOR);
+    if !config.refine {
+        return budget;
+    }
+
+    if config
+        .refine_backend
+        .trim()
+        .eq_ignore_ascii_case("certified")
+        || earthmesh_inputs::namelist_reader::namelist_has_section(&contents, "certified")
+    {
+        if let Ok(certified) = earthmesh_cli::read_certified_options(&contents) {
+            budget = budget.max(certified.maximum_cells);
+        }
+    }
+
+    if let Ok(refine) = earthmesh_core::RefineConfig::from_mkrefine_namelist(
+        &contents,
+        config.mesh_type.trim(),
+        config.mode_grid.trim(),
+    ) {
+        let spc_passes = if refine.refine_spc {
+            usize::try_from(refine.max_iter_spc.max(0)).unwrap_or(0)
+        } else {
+            0
+        };
+        let cal_passes = if refine.refine_cal {
+            usize::try_from(refine.max_iter_cal.max(0)).unwrap_or(0)
+        } else {
+            0
+        };
+        let passes = spc_passes.max(cal_passes).min(8) as u32;
+        if let Some(scaled) = base.checked_shl(passes * 2) {
+            budget = budget.max(scaled);
+        }
+    }
+    budget
 }
 
 fn project_triangle_budget(config: &earthmesh_project::ProjectConfig) -> Result<usize, String> {
@@ -1423,6 +1462,38 @@ mod tests {
             project_triangle_budget(&project).unwrap(),
             20 * 801 * 801 * 4usize.pow(5)
         );
+    }
+
+    #[test]
+    fn namelist_triangle_budget_covers_cmrc_example_and_refinement_passes() {
+        let root = std::env::temp_dir().join(format!(
+            "earthmesh_cli_namelist_budget_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let example_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let a3 = example_dir.join("cmrc_atmosphere_a3.nml");
+        assert!(namelist_triangle_budget(a3.to_str().unwrap()) >= 20_000_000);
+
+        let quickstart = example_dir.join("00_quickstart_n16.nml");
+        assert_eq!(
+            namelist_triangle_budget(quickstart.to_str().unwrap()),
+            100_000
+        );
+
+        let refined_nml = root.join("refined.nml");
+        fs::write(
+            &refined_nml,
+            "&mkgrd\n  NL%EXPNME = 'refined'\n  NL%base_dir = './cases/'\n  NL%mesh_type = 'atmosmesh'\n  NL%mode_grid = 'hex'\n  NL%mode_file = 'none'\n  NL%mode_file_description = 'none'\n  NL%NXP = 32\n  NL%refine = .TRUE.\n  NL%gridnum_perdegree = 120\n  NL%niter = 1\n  NL%beta = 1.0\n  NL%relax = 0.035\n  NL%openmp = 1\n  NL%landtype_file = 'none'\n  NL%mask_domain_global = .TRUE.\n  NL%mask_domain_type = 'circle'\n  NL%mask_domain_fprefix = 'none'\n  NL%mask_restart = .FALSE.\n  NL%mask_sea_ratio = 0.5\n  NL%mask_patch_on = .FALSE.\n  NL%mask_patch_type = 'close'\n  NL%mask_patch_fprefix = 'none'\n  NL%output_format = 'MPAS'\n/\n&mkrefine\n  RL%weak_concav_eliminate = .TRUE.\n  RL%Istransition = .TRUE.\n  RL%HALO = 4, 4, 3\n  RL%max_transition_row = 4, 4, 3\n  RL%SpringGlobal_type = 1\n  RL%SpringRegional_type = 0\n  RL%num_rc = 1\n  RL%set_dis_type = 'linear'\n  RL%vertex_pretect_layers = 15\n  RL%niter_refine = 1\n  RL%refine_spc = .TRUE.\n  RL%refine_cal = .FALSE.\n  RL%max_iter_spc = 2\n  RL%mask_refine_spc_type = 'circle'\n  RL%mask_refine_spc_fprefix = './input/refine_spc_circle'\n/\n",
+        )
+        .unwrap();
+        assert_eq!(
+            namelist_triangle_budget(refined_nml.to_str().unwrap()),
+            20 * 32 * 32 * 16
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

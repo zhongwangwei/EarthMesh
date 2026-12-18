@@ -16,7 +16,7 @@ regression tests.
 | `projects/auto_refine.yaml` | Regional atmosphere + local quality repair | Full CLI regression: quality report -> HField repair -> Method-C rerun -> recheck. |
 | `default/atmosphere_hex_global.nml` | Global hex atmosphere → MPAS | Base-mesh only. |
 | `default/land_hex_global.nml` | Global hex land → CoLM | Base-mesh only. |
-| `default/ocean_hex_global.nml` | Global hex ocean → FVCOM | Base-mesh only. |
+| `default/ocean_hex_global.nml` | Global hex ocean → MPAS-Ocean | Base-mesh only. |
 
 Run one:
 

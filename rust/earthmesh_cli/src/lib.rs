@@ -12,7 +12,7 @@ use coordinate_types::{GridRegion, LonLatPoint, PreparedGridRegion};
 pub use earthmesh_geometry::coordinate_types;
 pub(crate) use mask_source_discovery::{source_extension, unsupported_mask_source};
 mod certified_options;
-pub use certified_options::quality_thresholds_from_namelist;
+pub use certified_options::{quality_thresholds_from_namelist, read_certified_options};
 use earthmesh_delivery::fs_support;
 use earthmesh_delivery::json_support;
 pub use earthmesh_delivery::unstructured_mesh_support;
@@ -244,7 +244,8 @@ pub mod regional_gridfile_writers;
 pub use earthmesh_inputs::mask_counts;
 use mask_counts::MaskCountState;
 use regional_gridfile_writers::{
-    write_clean_regional_ocean_gridfile, write_landtype_masked_gridfile_with_refine_levels,
+    write_clean_regional_ocean_gridfile_for_region,
+    write_landtype_masked_gridfile_with_refine_levels,
     write_regional_gridfile_with_refine_levels_and_demand,
 };
 pub mod mask_operation_apply;
