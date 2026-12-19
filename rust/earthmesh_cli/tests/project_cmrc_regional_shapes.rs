@@ -761,10 +761,9 @@ fn project_specified_close_uses_exact_file_not_same_prefix_siblings() {
 #[test]
 fn project_cmrc_ocean_unsupported_regions_reject_before_compile() {
     for (case, shape, cell) in [
-        ("ocean_bbox_tri", "bbox", MeshCellKind::Tri),
-        ("ocean_circle_tri", "circle", MeshCellKind::Tri),
+        ("ocean_bbox_hex", "bbox", MeshCellKind::Hex),
+        ("ocean_circle_hex", "circle", MeshCellKind::Hex),
         ("ocean_close_hex", "close", MeshCellKind::Hex),
-        ("ocean_close_cap_tri", "close_cap", MeshCellKind::Tri),
         ("ocean_shapefile_union_tri", "union", MeshCellKind::Tri),
         (
             "ocean_close_polygon_shp_tri",
@@ -822,7 +821,7 @@ fn project_cmrc_ocean_native_close_uses_exact_file_not_same_prefix_siblings() {
 fn project_cmrc_ocean_inactive_regional_still_compiles() {
     let root = temp_root("ocean_inactive_bbox_compile");
     fs::create_dir_all(&root).unwrap();
-    let p = ocean_project(&root, "bbox", MeshCellKind::Tri, false);
+    let p = ocean_project(&root, "bbox", MeshCellKind::Hex, false);
     let output = run_project(&root, &p);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -834,34 +833,42 @@ fn project_cmrc_ocean_inactive_regional_still_compiles() {
 
 #[test]
 fn project_cmrc_ocean_single_close_tri_delivers_fvcom() {
-    let root = temp_root("ocean_single_close_tri_fvcom");
-    fs::create_dir_all(&root).unwrap();
-    let landtype = root.join("ocean_landtype.nc4");
-    write_landtype_window(&landtype, 0);
-    let mut p = project(
-        &root,
-        "close",
-        MeshDomainKind::Ocean,
-        MeshCellKind::Tri,
-        ModelFormat::Fvcom,
-        None,
-        Some(&landtype),
-    );
-    p.refinement.certified.delivery = CertifiedDeliveryMode::Tri;
-    let output = run_project(&root, &p);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stdout}\n{stderr}");
-    let report = read_json(&stdout_path(&stdout, "project_delivery_report="));
-    assert_eq!(report["model_delivery_status"], "model_delivered");
-    assert_boundary_quality(&report);
-    assert!(PathBuf::from(
-        report["model_artifacts"]["fvcom_mesh_input"]
-            .as_str()
-            .unwrap()
-    )
-    .exists());
-    fs::remove_dir_all(root).unwrap();
+    for shape in ["bbox", "circle", "close", "close_cap"] {
+        let root = temp_root(&format!("ocean_single_{shape}_tri_fvcom"));
+        fs::create_dir_all(&root).unwrap();
+        let landtype = root.join("ocean_landtype.nc4");
+        write_landtype_window(&landtype, 0);
+        let mut p = project(
+            &root,
+            shape,
+            MeshDomainKind::Ocean,
+            MeshCellKind::Tri,
+            ModelFormat::Fvcom,
+            None,
+            Some(&landtype),
+        );
+        p.refinement.certified.delivery = CertifiedDeliveryMode::Tri;
+        let output = run_project(&root, &p);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{shape}: {stdout}\n{stderr}");
+        let report = read_json(&stdout_path(&stdout, "project_delivery_report="));
+        assert_eq!(
+            report["model_delivery_status"], "model_delivered",
+            "{shape}"
+        );
+        assert_boundary_quality(&report);
+        assert!(
+            PathBuf::from(
+                report["model_artifacts"]["fvcom_mesh_input"]
+                    .as_str()
+                    .unwrap()
+            )
+            .exists(),
+            "{shape}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
