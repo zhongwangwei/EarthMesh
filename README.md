@@ -1,4 +1,4 @@
-# EarthMesh v3.0.0-alpha12
+# EarthMesh v3.0.0-alpha13
 
 EarthMesh generates unstructured meshes for land, ocean, atmosphere, and coupled
 Earth-system workflows. The v3 alpha line is the current Rust engine: namelists
@@ -30,7 +30,7 @@ After this alpha is published to PyPI, install the Rust CLI as a Python wheel
 (the installed command remains `earthmesh_cli`):
 
 ```bash
-python -m pip install earthmesh==3.0.0a12
+python -m pip install earthmesh==3.0.0a13
 earthmesh_cli --version
 earthmesh_cli --help
 ```
@@ -256,6 +256,25 @@ For questions or support, please contact:
 
 ## Revision History
 
+- 2026.12.19 - v3.0.0-alpha13 is the scale-and-hardening release (62 commits
+  since v3.0.0-alpha12). Highlights: coupled CMRC `dual_repair` is enabled by
+  default in the CLI and project schema and exposed in Studio, with patch-local
+  3-hop partitioning, Phase 4 cluster escalation and L-BFGS fallback,
+  adjacent-ratio guards, and certificate provenance. Large-scale engineering
+  (v20-v45) adds global on-demand mixed coarsening, compact CSR / 20-byte edge
+  topology, zero-copy packed `CompactMpasMesh`, parallel Voronoi/MPAS/ocean
+  carving, and 64 MiB chunked `NC_NOFILL` streaming (verified up to 362.86M-cell
+  / 1.089B-edge global MPAS and 29.83M-cell MPAS-Ocean). Broad real-world
+  correctness and verification fixes cover regional FVCOM three-state OBC
+  classification, CMRC regional `oceanmesh/tri` admission (`bbox`, `circle`,
+  `shapefile`, and `close` including `spherical_chaikin` and `enclosing_cap`),
+  Method-C CCW dual ring winding and `--land-surface` quality mode, active
+  `hydro_coast` refinement validation without a duplicate `MeritHydro` layer,
+  clearer boundary/CoLM resolution diagnostics, CoLM202X Fortran serial and MPI
+  round-trip smoke (`run_colm_mesh_smoke.py` modulo-360° wrap and ordered
+  `OBJS_SHARED`), real MERIT-Hydro antimeridian coast distance, native macOS
+  Tauri `.app` bundling, and real IGBP `NXP=80` ocean CMRC acceptance
+  (`isolated_ocean=.true.`).
 - 2026.10.26 - v3.0.0-alpha12 is the deep-audit release. Twenty-four findings
   were reviewed end to end: twenty-three are fixed and the last is optimized
   where it is provably safe (a successful candidate always carries its own
