@@ -1561,14 +1561,13 @@ fn certified_regional_project(
 }
 
 const CMRC_REGIONAL_ADMISSION_ERROR: &str =
-    "CMRC regional ocean delivery supports only TRI shapefile/close polyline or spherical_chaikin domains";
+    "CMRC regional ocean delivery supports only TRI domains";
 
 #[test]
-fn certified_regional_ocean_rejects_shapes_the_runtime_cannot_publish() {
-    for (name, cell, shape) in [
+fn certified_regional_ocean_rejects_hex_domains() {
+    for (name, shape) in [
         (
-            "bbox",
-            MeshCellKind::Tri,
+            "hex_bbox",
             RegionShape::Bbox {
                 w: 100.0,
                 e: 160.0,
@@ -1577,8 +1576,7 @@ fn certified_regional_ocean_rejects_shapes_the_runtime_cannot_publish() {
             },
         ),
         (
-            "circle",
-            MeshCellKind::Tri,
+            "hex_circle",
             RegionShape::Circle {
                 lon: 130.0,
                 lat: 25.0,
@@ -1587,7 +1585,6 @@ fn certified_regional_ocean_rejects_shapes_the_runtime_cannot_publish() {
         ),
         (
             "hex_close",
-            MeshCellKind::Hex,
             RegionShape::Close {
                 path: "./masks/domain_close.nml".into(),
                 format: CloseMaskFormat::Nml,
@@ -1595,8 +1592,7 @@ fn certified_regional_ocean_rejects_shapes_the_runtime_cannot_publish() {
             },
         ),
         (
-            "enclosing_cap",
-            MeshCellKind::Tri,
+            "hex_enclosing_cap",
             RegionShape::Close {
                 path: "./masks/domain_close.nml".into(),
                 format: CloseMaskFormat::Nml,
@@ -1608,8 +1604,12 @@ fn certified_regional_ocean_rejects_shapes_the_runtime_cannot_publish() {
             },
         ),
     ] {
-        let project =
-            certified_regional_project(MeshDomainKind::Ocean, cell, ModelFormat::Fvcom, shape);
+        let project = certified_regional_project(
+            MeshDomainKind::Ocean,
+            MeshCellKind::Hex,
+            ModelFormat::Fvcom,
+            shape,
+        );
         let error = project
             .validate()
             .expect_err(&format!("{name} should be refused"));
@@ -1621,8 +1621,19 @@ fn certified_regional_ocean_rejects_shapes_the_runtime_cannot_publish() {
 }
 
 #[test]
-fn certified_regional_ocean_allows_single_close_tri_delivery_sources() {
+fn certified_regional_ocean_allows_single_tri_delivery_sources() {
     for shape in [
+        RegionShape::Bbox {
+            w: 100.0,
+            e: 160.0,
+            s: 0.0,
+            n: 50.0,
+        },
+        RegionShape::Circle {
+            lon: 130.0,
+            lat: 25.0,
+            radius_km: 1_000.0,
+        },
         RegionShape::Shapefile {
             path: "./watershed.shp".into(),
         },
@@ -1636,6 +1647,15 @@ fn certified_regional_ocean_allows_single_close_tri_delivery_sources() {
             format: CloseMaskFormat::Nml,
             boundary: CloseBoundaryMode::SphericalChaikin {
                 iterations: 2,
+                max_segment_angle_deg: 0.25,
+            },
+        },
+        RegionShape::Close {
+            path: "./masks/domain_close.nml".into(),
+            format: CloseMaskFormat::Nml,
+            boundary: CloseBoundaryMode::EnclosingCap {
+                margin_km: 20.0,
+                max_radius_deg: 80.0,
                 max_segment_angle_deg: 0.25,
             },
         },
@@ -1659,12 +1679,18 @@ fn certified_regional_admission_is_limited_to_active_certified_projects() {
         s: 0.0,
         n: 50.0,
     };
-    let mut inactive = certified_regional_project(
+    let active_hex = certified_regional_project(
         MeshDomainKind::Ocean,
-        MeshCellKind::Tri,
-        ModelFormat::Fvcom,
+        MeshCellKind::Hex,
+        ModelFormat::MpasOcean,
         bbox.clone(),
     );
+    let error = active_hex
+        .validate()
+        .expect_err("active CMRC regional HEX ocean must be rejected");
+    assert!(error.contains(CMRC_REGIONAL_ADMISSION_ERROR), "{error}");
+
+    let mut inactive = active_hex;
     inactive.refinement.enabled = false;
     inactive
         .validate()

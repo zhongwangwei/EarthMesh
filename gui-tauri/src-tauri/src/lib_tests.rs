@@ -4703,17 +4703,21 @@ fn certified_regional_ocean_admission_reaches_gui_edit_commands() {
         None,
     )
     .expect("bbox before CMRC");
-    let before = bbox.clone();
-    let error = set_refinement_backend(bbox, "certified".to_string())
-        .expect_err("CMRC ocean bbox must fail before run");
+    let certified_bbox = set_refinement_backend(bbox, "certified".to_string())
+        .expect("single bbox TRI ocean route is supported");
+    let bbox_summary = project_summary(certified_bbox.clone()).expect("bbox summary");
+    assert_eq!(bbox_summary.domain_shape, "bbox");
+    assert_eq!(bbox_summary.refinement_algorithm, "certified");
+    let bbox_target_error = set_target_cell(certified_bbox.clone(), "hex".to_string())
+        .expect_err("switching active CMRC ocean bbox TRI to HEX must fail");
     assert!(
-        error.contains("CMRC regional ocean delivery supports only TRI"),
-        "{error}"
+        bbox_target_error.contains("CMRC regional ocean delivery supports only TRI"),
+        "{bbox_target_error}"
     );
-    let parsed = ProjectConfig::from_yaml(&before).expect("original yaml still valid");
+    let still_bbox_tri = ProjectConfig::from_yaml(&certified_bbox).expect("original bbox yaml");
     assert_eq!(
-        parsed.refinement.backend,
-        earthmesh_project::RefinementBackend::MethodC
+        still_bbox_tri.target.cell,
+        earthmesh_project::MeshCellKind::Tri
     );
 
     let close = set_domain_close(
@@ -4729,14 +4733,11 @@ fn certified_regional_ocean_admission_reaches_gui_edit_commands() {
     assert_eq!(summary.domain_shape, "close");
     assert_eq!(summary.refinement_algorithm, "certified");
 
-    let domain_error = set_domain_circle(certified.clone(), 130.0, 25.0, 1_000.0, None)
-        .expect_err("switching active CMRC ocean close to circle must fail");
-    assert!(
-        domain_error.contains("CMRC regional ocean delivery supports only TRI"),
-        "{domain_error}"
-    );
-    let still_close = project_summary(certified.clone()).expect("unchanged close summary");
-    assert_eq!(still_close.domain_shape, "close");
+    let circle = set_domain_circle(certified.clone(), 130.0, 25.0, 1_000.0, None)
+        .expect("switching active CMRC ocean TRI close to circle is supported");
+    let circle_summary = project_summary(circle.clone()).expect("circle summary");
+    assert_eq!(circle_summary.domain_shape, "circle");
+    assert_eq!(circle_summary.refinement_algorithm, "certified");
 
     let target_error = set_target_cell(certified.clone(), "hex".to_string())
         .expect_err("switching active CMRC ocean TRI to HEX must fail");

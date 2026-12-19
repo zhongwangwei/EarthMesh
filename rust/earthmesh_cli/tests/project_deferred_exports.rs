@@ -422,10 +422,44 @@ fn project_regional_bbox_ocean_redgreen_and_cmrc_deliver_fvcom_with_obc() {
     }
     f.close().unwrap();
 
-    for (label, backend, refine) in [
-        ("redgreen_refined", RefinementBackend::RedGreen, true),
-        ("cmrc_base", RefinementBackend::Certified, false),
-        ("method_c_base", RefinementBackend::MethodC, false),
+    let bbox = RegionShape::Bbox {
+        w: 100.0,
+        e: 160.0,
+        s: 0.0,
+        n: 50.0,
+    };
+    let circle = RegionShape::Circle {
+        lon: 130.0,
+        lat: 25.0,
+        radius_km: 1_800.0,
+    };
+
+    for (label, backend, refine, shape) in [
+        (
+            "redgreen_refined",
+            RefinementBackend::RedGreen,
+            true,
+            bbox.clone(),
+        ),
+        (
+            "cmrc_base",
+            RefinementBackend::Certified,
+            false,
+            bbox.clone(),
+        ),
+        (
+            "cmrc_refined",
+            RefinementBackend::Certified,
+            true,
+            bbox.clone(),
+        ),
+        (
+            "cmrc_circle_refined",
+            RefinementBackend::Certified,
+            true,
+            circle,
+        ),
+        ("method_c_base", RefinementBackend::MethodC, false, bbox),
     ] {
         let case = root.join(label);
         fs::create_dir(&case).unwrap();
@@ -449,12 +483,7 @@ fn project_regional_bbox_ocean_redgreen_and_cmrc_deliver_fvcom_with_obc() {
             p.expert.niter_refine = Some(1);
         }
         p.domain = DomainConfig::Regional {
-            shape: RegionShape::Bbox {
-                w: 100.0,
-                e: 160.0,
-                s: 0.0,
-                n: 50.0,
-            },
+            shape,
             sea_ratio: None,
         };
         p.data_layers = vec![ProjectDataLayer {

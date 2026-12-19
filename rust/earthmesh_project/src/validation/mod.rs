@@ -265,7 +265,7 @@ impl ProjectConfig {
         if !self.refinement.enabled || self.refinement.backend != RefinementBackend::Certified {
             return Ok(());
         }
-        let DomainConfig::Regional { shape, .. } = &self.domain else {
+        let DomainConfig::Regional { .. } = &self.domain else {
             return Ok(());
         };
         // A regional run is built as its region and published as it (guide
@@ -293,21 +293,11 @@ impl ProjectConfig {
         if self.target.kind != MeshDomainKind::Ocean {
             return Ok(());
         }
-        let supported_ocean_tri_close = self.target.cell == MeshCellKind::Tri
-            && matches!(
-                shape,
-                RegionShape::Shapefile { .. }
-                    | RegionShape::Close {
-                        boundary: crate::CloseBoundaryMode::Polyline
-                            | crate::CloseBoundaryMode::SphericalChaikin { .. },
-                        ..
-                    }
-            );
-        if supported_ocean_tri_close {
+        if self.target.cell == MeshCellKind::Tri {
             Ok(())
         } else {
             Err(
-                "CMRC regional ocean delivery supports only TRI shapefile/close polyline or spherical_chaikin domains; bbox, circle, enclosing_cap, and HEX ocean regions are rejected before run"
+                "CMRC regional ocean delivery supports only TRI domains; HEX regional ocean regions are rejected before run"
                     .to_string(),
             )
         }
