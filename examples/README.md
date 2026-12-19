@@ -14,6 +14,7 @@ regression tests.
 | `cmrc_atmosphere_a3.nml` | CMRC variable-resolution atmosphere → MPAS | NXP64; two circle levels; case-specific five-ring transition. See [measured tradeoffs](../docs/cmrc_atmos_delivery_quality_20260909.md). |
 | `projects/quickstart.yaml` | Project-layer quickstart | Parsed, validated, lowered, and namelist-smoked by `earthmesh_project` tests. |
 | `projects/auto_refine.yaml` | Regional atmosphere + local quality repair | Full CLI regression: quality report -> HField repair -> Method-C rerun -> recheck. |
+| `projects/circle_chain.yaml` | Regional atmosphere + multi-circle chain | Demonstrates list-form `specified_circle` refinement chaining along a coast. |
 | `default/atmosphere_hex_global.nml` | Global hex atmosphere → MPAS | Base-mesh only. |
 | `default/land_hex_global.nml` | Global hex land → CoLM | Base-mesh only. |
 | `default/ocean_hex_global.nml` | Global hex ocean → MPAS-Ocean | Base-mesh only. |
@@ -73,3 +74,9 @@ export EARTHMESH_DATA=/path/to/your/datasets
 
 Close-domain expert options (`polyline`, spherical Chaikin, and conservative
 enclosing cap) are documented in [`docs/close_boundary_modes.md`](../docs/close_boundary_modes.md).
+
+Project `refinement.threshold_criteria` IDs use `<source_file_stem>_mean` or
+`<source_file_stem>_std` (for example `slope_avg_mean`, `lai_std`, `k_s_mean`,
+and `tkdry_mean`, alongside the landtype criteria `landcover` and `sea_ratio`).
+Note that the slope file is `slope_avg.nc`, so its criterion IDs are
+`slope_avg_mean` and `slope_avg_std` rather than `slope_mean`/`slope_std`.
