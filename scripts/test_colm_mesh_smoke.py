@@ -8,7 +8,7 @@ import sys
 import netCDF4
 import numpy as np
 
-from run_colm_mesh_smoke import audit, run
+from run_colm_mesh_smoke import audit, run, shared_object_targets
 
 
 def main():
@@ -81,6 +81,70 @@ def main():
             else:
                 raise AssertionError('zero-exit fatal log accepted')
         print('PASS: exact union-grid mapping, 10 corruptions and 3 zero-exit fatal logs rejected')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / 'global_wrap.nc'
+        landdata = root / 'landdata'
+        for path in ('block.nc', 'mesh/2005/mesh.nc', 'landelm/2005/landelm_w000_n00.nc'):
+            file = landdata / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+        # Global antimeridian: source ends at +180.0 while CoLM normalizes lon_e to -180.0.
+        with netCDF4.Dataset(source, 'w') as ds:
+            ds.createDimension('nlon', 3)
+            ds.createDimension('nlat', 1)
+            ds.createDimension('cell', 1)
+            for name, dim, values in [('lon_w', 'nlon', [-180.0, 0.0, 179.75]),
+                                      ('lon_e', 'nlon', [0.0, 179.75, 180.0]),
+                                      ('lat_s', 'nlat', [64.75]),
+                                      ('lat_n', 'nlat', [65.0]),
+                                      ('cell_id', 'cell', [5]),
+                                      ('pixel_count', 'cell', [2])]:
+                ds.createVariable(name, 'f8' if name.startswith(('lat', 'lon')) else 'i8', (dim,))[:] = values
+            ds.createVariable('elmindex', 'i4', ('nlat', 'nlon'))[:] = [[5, 0, 5]]
+        with netCDF4.Dataset(landdata / 'pixel.nc', 'w') as ds:
+            ds.createDimension('x', 3)
+            ds.createDimension('y', 1)
+            for name, dim, values in [('lon_w', 'x', [-180.0, 0.0, 179.75]),
+                                      ('lon_e', 'x', [0.0, 179.75, -180.0]),
+                                      ('lat_s', 'y', [64.75]),
+                                      ('lat_n', 'y', [65.0])]:
+                ds.createVariable(name, 'f8', (dim,))[:] = values
+        prefix = root / 'build'
+        (root / 'build.0.bin').write_bytes(
+            b'EMCOLM01'
+            + struct.pack('<qq', 5, 2)
+            + np.asarray([1, 3], dtype='<i4').tobytes()
+            + np.asarray([1, 1], dtype='<i4').tobytes()
+        )
+        assert audit(source, landdata, prefix) == {
+            'cells': 1, 'pixels': 2, 'workers': 1, 'exact_input_membership': True
+        }
+        # Split wrapped edge must still be rejected.
+        with netCDF4.Dataset(landdata / 'pixel.nc', 'r+') as ds:
+            ds['lon_e'][2] = 179.875
+        try:
+            audit(source, landdata, prefix)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('split wrapped longitude edge accepted')
+
+    makefile = (
+        'mkdir_build:\n\tmkdir -p .bld\n'
+        'OBJS_SHARED = \\\n'
+        '  MOD_Precision.o \\\n'
+        '  MOD_LandElm.o \\\n'
+        '  MOD_SrfdataRestart.o \\\n'
+        '  MOD_RegionClip.o\n'
+    )
+    assert shared_object_targets(makefile) == (
+        '-j1', ['mkdir_build', 'MOD_Precision.o', 'MOD_LandElm.o', 'MOD_SrfdataRestart.o']
+    )
+    assert shared_object_targets('all:\n\t@true\n') == (
+        '-j4', ['MOD_LandElm.o', 'MOD_SrfdataRestart.o']
+    )
 
 
 if __name__ == '__main__':

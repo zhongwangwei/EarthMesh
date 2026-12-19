@@ -35,6 +35,7 @@ fn real_igbp_nxp80_ocean_tri_reverse_coarsening_passes_every_hard_gate() {
              NL%mesh_type='oceanmesh'\n  NL%mode_grid='tri'\n  NL%output_format='FVCOM'\n  \
              NL%mode_file='none'\n  NL%mode_file_description='none'\n  NL%refine=.true.\n  \
              NL%refine_backend='certified'\n  NL%mask_domain_global=.true.\n  \
+             NL%isolated_ocean=.true.\n  \
              NL%landtype_file='{}'\n/\n\
              &mkrefine\n  RL%Istransition=.true.\n  RL%SpringGlobal_type=0\n  \
              RL%SpringRegional_type=0\n  RL%refine_spc=.false.\n  RL%refine_cal=.true.\n  \

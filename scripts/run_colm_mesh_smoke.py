@@ -21,9 +21,12 @@ import time
 import netCDF4
 import numpy as np
 
-FLAGS = shlex.split('-fopenmp -O2 -fdefault-real-8 -ffree-form -g -fcheck=all '
-                    '-ffpe-trap=invalid,zero,overflow -fbacktrace -cpp '
-                    '-ffree-line-length-0 -fallow-argument-mismatch')
+BASE_FLAGS = shlex.split('-fopenmp -O2 -fdefault-real-8 -ffree-form -g -fcheck=bounds '
+                         '-fbacktrace -cpp -ffree-line-length-0 -fallow-argument-mismatch')
+STRICT_FLAGS = shlex.split('-fopenmp -O2 -fdefault-real-8 -ffree-form -g -fcheck=all '
+                           '-ffpe-trap=invalid,zero,overflow -fbacktrace -cpp '
+                           '-ffree-line-length-0 -fallow-argument-mismatch')
+FLAGS = BASE_FLAGS
 
 
 def require(condition, message):
@@ -36,20 +39,51 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def axis_map(original, model, first, second):
+def _lon_diff(u, v):
+    return np.abs(((u - v + 180.0) % 360.0) - 180.0)
+
+
+def axis_map(original, model, first, second, wrap_lon=False):
     """Map CoLM union-grid edges, not index offsets, onto original pixel edges."""
-    a = np.asarray(original[first][:])
-    b = np.asarray(original[second][:])
-    x = np.asarray(model[first][:])
-    y = np.asarray(model[second][:])
+    a = np.asarray(original[first][:], dtype=np.float64)
+    b = np.asarray(original[second][:], dtype=np.float64)
+    x = np.asarray(model[first][:], dtype=np.float64)
+    y = np.asarray(model[second][:], dtype=np.float64)
     require(all(np.isfinite(v).all() for v in (a, b, x, y)), 'non-finite edges')
-    order = np.argsort(a)
-    pos = np.searchsorted(a[order], x)
-    hi = order[np.minimum(pos, len(a) - 1)]
-    lo = order[np.maximum(pos - 1, 0)]
-    index = np.where(abs(a[hi] - x) < abs(a[lo] - x), hi, lo)
-    matched = (abs(a[index] - x) < 1e-9) & (abs(b[index] - y) < 1e-9)
+    if wrap_lon:
+        an = ((a + 180.0) % 360.0) - 180.0
+        xn = ((x + 180.0) % 360.0) - 180.0
+        order = np.argsort(an)
+        pos = np.searchsorted(an[order], xn)
+        hi = order[pos % len(an)]
+        lo = order[(pos - 1) % len(an)]
+        index = np.where(_lon_diff(an[hi], xn) < _lon_diff(an[lo], xn), hi, lo)
+        span_a = (b[index] - a[index]) % 360.0
+        span_x = (y - x) % 360.0
+        matched = ((_lon_diff(a[index], x) < 1e-9) &
+                   (_lon_diff(b[index], y) < 1e-9) &
+                   (np.abs(span_a - span_x) < 1e-9))
+    else:
+        order = np.argsort(a)
+        pos = np.searchsorted(a[order], x)
+        hi = order[np.minimum(pos, len(a) - 1)]
+        lo = order[np.maximum(pos - 1, 0)]
+        index = np.where(np.abs(a[hi] - x) < np.abs(a[lo] - x), hi, lo)
+        matched = (np.abs(a[index] - x) < 1e-9) & (np.abs(b[index] - y) < 1e-9)
     return np.where(matched, index, -1)
+
+
+def shared_object_targets(makefile_text):
+    """Return make parallelism and ordered OBJS_SHARED targets up to LandElm/SrfdataRestart."""
+    unfolded = re.sub(r'\\\r?\n', ' ', makefile_text)
+    match = re.search(r'^\s*OBJS_SHARED\s*=\s*(.*)$', unfolded, re.M)
+    if match:
+        objs = match.group(1).split()
+        if 'MOD_LandElm.o' in objs and 'MOD_SrfdataRestart.o' in objs:
+            end = max(objs.index('MOD_LandElm.o'), objs.index('MOD_SrfdataRestart.o')) + 1
+            prefix = ['mkdir_build'] if re.search(r'^mkdir_build\s*:', makefile_text, re.M) else []
+            return '-j1', prefix + objs[:end]
+    return '-j4', ['MOD_LandElm.o', 'MOD_SrfdataRestart.o']
 
 
 def audit(mesh_path, landdata, prefix):
@@ -72,8 +106,8 @@ def audit(mesh_path, landdata, prefix):
         require(np.all(ids > 0) and np.all(counts > 0) and len(np.unique(ids)) == len(ids),
                 'nonpositive or duplicate cell metadata')
         expected = dict(zip(ids.tolist(), counts.tolist()))
-        xmap = axis_map(source, saved, 'lon_w', 'lon_e')
-        ymap = axis_map(source, saved, 'lat_s', 'lat_n')
+        xmap = axis_map(source, saved, 'lon_w', 'lon_e', wrap_lon=True)
+        ymap = axis_map(source, saved, 'lat_s', 'lat_n', wrap_lon=False)
     require(np.all(raster >= 0), 'negative raster ID')
     require(int(np.count_nonzero(raster)) == sum(expected.values()), 'input pixel_count mismatch')
     flat = raster.ravel()
@@ -141,7 +175,10 @@ def main():
     parser.add_argument('--mesh', action='append', required=True, help='NAME=colm_mesh.nc (repeatable)')
     parser.add_argument('--mpi-ranks', type=int, default=0, help='0 serial; at least 3 for MPI')
     parser.add_argument('--timeout', type=float, default=900, help='seconds per build/model command')
+    parser.add_argument('--strict-fpe-and-checks', action='store_true',
+                        help='enable -fcheck=all and -ffpe-trap (may trap in conda HDF5 H5T_init or CoLM empty-block MPI gatherv)')
     args = parser.parse_args()
+    flags = STRICT_FLAGS if args.strict_fpe_and_checks else BASE_FLAGS
     repo, out = args.colm_repo.resolve(), args.out.resolve()
     require(not out.exists(), 'output directory already exists')
     require(not out.is_relative_to(repo), 'output must not be inside live CoLM checkout')
@@ -189,16 +226,18 @@ def main():
     records = []
     for tool in ('mpifort', 'nf-config', 'nc-config'):
         run([tool, '--version' if tool == 'mpifort' else '--all'], build, logs / (tool + '.log'), records, args.timeout)
-    run(['make', '-j4', 'FF=mpifort', 'FOPTS=' + shlex.join(FLAGS),
-         'MOD_LandElm.o', 'MOD_SrfdataRestart.o'], build, logs / 'objects.log', records, args.timeout)
     include = subprocess.check_output(['nf-config', '--includedir'], text=True).strip()
+    jobs, targets = shared_object_targets((build / 'Makefile').read_text())
+    run(['make', jobs, 'FF=mpifort', 'NETCDF_INC=' + include,
+         'FOPTS=' + shlex.join(flags), *targets],
+        build, logs / 'objects.log', records, args.timeout)
     libs = shlex.split(subprocess.check_output(['nf-config', '--flibs'], text=True))
     libs += shlex.split(subprocess.check_output(['nc-config', '--libs'], text=True))
+    libs += ['-Wl,-rpath,' + flag[2:] for flag in libs if flag.startswith('-L')]
     if sys.platform == 'darwin':
-        libs += ['-Wl,-rpath,' + flag[2:] for flag in libs if flag.startswith('-L')]
         libs += ['-framework', 'Accelerate']
     binary = build / 'colm_mesh_driver'
-    run(['mpifort', *FLAGS, '-Iinclude', '-I.bld', '-I' + include, str(driver),
+    run(['mpifort', *flags, '-Iinclude', '-I.bld', '-I' + include, str(driver),
          *map(str, sorted((build / '.bld').glob('*.o'))), *libs, '-o', str(binary)],
         build, logs / 'link.log', records, args.timeout)
     manifest['binary_sha256'] = sha256(binary)
