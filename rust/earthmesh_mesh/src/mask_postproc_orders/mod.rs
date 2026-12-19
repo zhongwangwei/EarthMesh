@@ -12,8 +12,10 @@ pub struct BoundaryOrders {
 /// Pure-data port of `MOD_mask_postproc.F90:bdy_calculation`.
 ///
 /// This helper classifies the retained longest boundary into OBC/IBC order
-/// arrays and performs the compatibility order rotation. Writing `obc.nc4` is kept in
-/// the adapter layer.
+/// arrays and performs seam rotation when an open-boundary chain wraps across
+/// the loop seam. `is_in_domain` uses three states: `1` for active ocean, `0`
+/// for outside the regional domain (open ocean), and `-1` for land / below
+/// sea-ratio / coastal removal. Writing `obc.nc4` is kept in the adapter layer.
 pub fn classify_boundary_orders_one_based(
     num_bdy_long: [usize; 3],
     bdy_long_order: &[usize],
@@ -51,7 +53,7 @@ pub fn classify_boundary_orders_one_based(
             ));
         }
 
-        let mut all_adjacent_centers_active = true;
+        let mut no_adjacent_land_centers = true;
         for &center_id in vertex_neighbors[vertex_id].iter().take(count) {
             if center_id >= is_in_domain.len() {
                 return Err(io::Error::new(
@@ -61,14 +63,14 @@ pub fn classify_boundary_orders_one_based(
                     ),
                 ));
             }
-            if is_in_domain[center_id] != 1 {
-                all_adjacent_centers_active = false;
+            if is_in_domain[center_id] == -1 {
+                no_adjacent_land_centers = false;
                 break;
             }
         }
 
         bdy_order[idx] = vertex_mapping[vertex_id];
-        if all_adjacent_centers_active {
+        if no_adjacent_land_centers {
             obc_order[idx] = bdy_order[idx];
         } else {
             ibc_order[idx] = bdy_order[idx];
@@ -82,21 +84,23 @@ pub fn classify_boundary_orders_one_based(
                 obc_order[idx] = 1;
             }
         }
+        if obc_order[1] != 1 && obc_order[bdy_num - 1] == 1 && obc_order[2] == 1 {
+            ibc_order[1] = obc_order[1];
+            obc_order[1] = 1;
+        }
+        if obc_order[bdy_num - 1] != 1 && obc_order[bdy_num - 2] == 1 && obc_order[1] == 1 {
+            ibc_order[bdy_num - 1] = obc_order[bdy_num - 1];
+            obc_order[bdy_num - 1] = 1;
+        }
     }
 
     let mut rotation_start = None;
-    if bdy_num >= 4 {
-        for idx in 1..=bdy_num - 3 {
-            if obc_order[idx] == 1 {
-                continue;
-            }
-            if obc_order[idx + 1] != 1 && obc_order[idx + 2] == 1 {
-                rotate_boundary_order_like_canonical(&mut bdy_order, idx);
-                rotate_boundary_order_like_canonical(&mut obc_order, idx);
-                rotate_boundary_order_like_canonical(&mut ibc_order, idx);
-                rotation_start = Some(idx + 1);
-                break;
-            }
+    if bdy_num >= 4 && obc_order[1] != 1 && obc_order[bdy_num - 1] != 1 {
+        if let Some(first_ibc) = (2..bdy_num - 1).find(|&idx| obc_order[idx] == 1) {
+            rotate_boundary_order_like_canonical(&mut bdy_order, first_ibc - 1);
+            rotate_boundary_order_like_canonical(&mut obc_order, first_ibc - 1);
+            rotate_boundary_order_like_canonical(&mut ibc_order, first_ibc - 1);
+            rotation_start = Some(first_ibc);
         }
     }
 

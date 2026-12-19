@@ -185,7 +185,12 @@ where
             ustr_id_values[id_offset + 2] = total_inside;
         }
         if contained == 0 {
-            selected_mask[cell_index] = 0;
+            selected_mask[cell_index] =
+                if mesh_kind == GetContainMeshKind::Ocean && total_inside > 0 {
+                    -1
+                } else {
+                    0
+                };
         }
     }
 

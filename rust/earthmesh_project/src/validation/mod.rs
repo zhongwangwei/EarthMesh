@@ -417,6 +417,11 @@ impl ProjectConfig {
             || self.has_certified_merge_requirement()
         {
             Ok(())
+        } else if self.has_active_hydro_refinement() && !self.refinement.threshold_enabled {
+            Err(
+                "refinement is enabled with hydro_coast but refinement.threshold_enabled is false (set refinement.threshold_enabled: true to drive hydro refinement, add a specified bbox/circle/close source, or disable refinement)"
+                    .to_string(),
+            )
         } else {
             Err(
                 "refinement is enabled but no refinement source is enabled (add a threshold or specified bbox/circle/close source, or disable refinement)"
@@ -526,19 +531,32 @@ impl ProjectConfig {
             || self.refinement.specified_close.is_some()
     }
 
+    fn has_active_hydro_refinement(&self) -> bool {
+        let merit_layer_disabled = self
+            .data_layers
+            .iter()
+            .any(|layer| layer.role == ProjectLayerRole::MeritHydro)
+            && !self
+                .data_layers
+                .iter()
+                .any(|layer| layer.enabled && layer.role == ProjectLayerRole::MeritHydro);
+        !merit_layer_disabled
+            && self.hydro_coast.as_ref().is_some_and(|hydro| {
+                !hydro.merit_root.trim().is_empty()
+                    && (hydro.has_river_refinement()
+                        || (hydro.coast_refinement_enabled
+                            && (hydro.coast_land_refinement_enabled
+                                || hydro.coast_ocean_refinement_enabled)))
+            })
+    }
+
     fn has_calculated_refinement_source(&self) -> bool {
         self.refinement.threshold_enabled
-            && self.data_layers.iter().any(|layer| {
-                self.layer_has_threshold_criterion(layer)
-                    || (layer.enabled
-                        && layer.role == ProjectLayerRole::MeritHydro
-                        && self.hydro_coast.as_ref().is_some_and(|hydro| {
-                            hydro.has_river_refinement()
-                                || (hydro.coast_refinement_enabled
-                                    && (hydro.coast_land_refinement_enabled
-                                        || hydro.coast_ocean_refinement_enabled))
-                        }))
-            })
+            && (self
+                .data_layers
+                .iter()
+                .any(|layer| self.layer_has_threshold_criterion(layer))
+                || self.has_active_hydro_refinement())
     }
 
     pub(crate) fn layer_has_threshold_criterion(&self, layer: &ProjectDataLayer) -> bool {

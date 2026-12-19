@@ -35,6 +35,7 @@ pub fn renew_mask_postproc_domain_triangles_one_based(
     let ustr_points = is_in_domain.len() - 1;
     let ustr_bounds = vertex_neighbors.len().saturating_sub(1);
     let mut solid_boundary_vertex_tally = vec![3usize; is_in_domain.len()];
+    let mut touches_land = vec![false; is_in_domain.len()];
 
     for vertex_id in 2..=ustr_bounds {
         let count_new = vertex_neighbor_counts_new[vertex_id];
@@ -50,6 +51,10 @@ pub fn renew_mask_postproc_domain_triangles_one_based(
         if count_new == 0 || count_new == count_original {
             continue;
         }
+        let vertex_touches_land = vertex_neighbors[vertex_id]
+            .iter()
+            .take(count_original)
+            .any(|&center_id| center_id <= ustr_points && is_in_domain[center_id] == -1);
         for &center_id in vertex_neighbors_new[vertex_id].iter().take(count_new) {
             if center_id > ustr_points {
                 return Err(io::Error::new(
@@ -60,6 +65,9 @@ pub fn renew_mask_postproc_domain_triangles_one_based(
                 ));
             }
             solid_boundary_vertex_tally[center_id] += 1;
+            if vertex_touches_land {
+                touches_land[center_id] = true;
+            }
         }
     }
 
@@ -68,7 +76,7 @@ pub fn renew_mask_postproc_domain_triangles_one_based(
             continue;
         }
         if solid_boundary_vertex_tally[center_id] == 6 {
-            is_in_domain[center_id] = -1;
+            is_in_domain[center_id] = if touches_land[center_id] { -1 } else { 0 };
             *points_new -= 1;
         }
     }

@@ -214,6 +214,43 @@ fn domain_triangle_renew_deletes_solid_boundary_triangles_and_refills_one_missin
 }
 
 #[test]
+fn domain_triangle_renew_marks_removed_open_ocean_corner_as_outside_not_land() {
+    let mut is_in_domain = vec![0, -1, 1, 1, 0, 0, 0];
+    let original_vertex_neighbors = vec![
+        vec![1, 1, 1, 1, 1, 1, 1],
+        vec![1, 1, 1, 1, 1, 1, 1],
+        vec![2, 4, 5, 1, 1, 1, 1],
+        vec![2, 5, 6, 1, 1, 1, 1],
+        vec![2, 3, 4, 6, 1, 1, 1],
+    ];
+    let renewed_vertex_neighbors = vec![
+        vec![1, 1, 1, 1, 1, 1, 1],
+        vec![1, 1, 1, 1, 1, 1, 1],
+        vec![2, 1, 1, 1, 1, 1, 1],
+        vec![2, 1, 1, 1, 1, 1, 1],
+        vec![2, 3, 1, 1, 1, 1, 1],
+    ];
+    let original_counts = vec![0, 0, 3, 3, 4];
+    let renewed_counts = vec![0, 0, 1, 1, 2];
+    let mut points_new = 3;
+
+    renew_mask_postproc_domain_triangles_one_based(
+        &mut is_in_domain,
+        &original_vertex_neighbors,
+        &renewed_vertex_neighbors,
+        &original_counts,
+        &renewed_counts,
+        &mut points_new,
+    )
+    .expect("renew open-ocean corner triangle");
+
+    // Cell 2 only touches active (1) and outside-domain (0) neighbors, never land (-1).
+    assert_eq!(is_in_domain[2], 0);
+    assert_eq!(is_in_domain[3], 1);
+    assert_eq!(points_new, 2);
+}
+
+#[test]
 fn opposite_domain_triangle_renew_refills_two_opposed_missing_triangles() {
     let mut is_in_domain = vec![0, -1, -1, 1, 1, -1, 1, 1];
     let vertex_neighbors = vec![
@@ -447,22 +484,24 @@ fn boundary_classification_maps_vertices_and_converts_singleton_obc_to_ibc() {
         vec![],
         vec![],
         vec![],
-        vec![2],
-        vec![3],
-        vec![4],
-        vec![5],
+        vec![2, 6],
+        vec![3, 7],
+        vec![4, 6],
+        vec![5, 6],
     ];
-    let vertex_neighbor_counts = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1];
+    let vertex_neighbor_counts = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2];
     let mut vertex_mapping = vec![0; 14];
     vertex_mapping[10] = 110;
     vertex_mapping[11] = 111;
     vertex_mapping[12] = 112;
     vertex_mapping[13] = 113;
-    let mut is_in_domain = vec![0; 6];
+    let mut is_in_domain = vec![0; 8];
     is_in_domain[2] = -1;
     is_in_domain[3] = 1;
     is_in_domain[4] = -1;
     is_in_domain[5] = -1;
+    is_in_domain[6] = 1;
+    is_in_domain[7] = 0; // outside regional domain (open ocean)
 
     let classified = classify_boundary_orders_one_based(
         num_bdy_long,
@@ -506,10 +545,10 @@ fn boundary_connection_collects_multiple_boundary_edges_from_one_polygon() {
 
 #[test]
 fn boundary_classification_rotates_prefix_without_reversing_it() {
-    // Open vertices [10, 11, 12] followed by closed [13, 14]:
-    // split_idx = 2 (obc[1]!=1, obc[2]!=1, obc[3]!=1, obc[4]==1 -> idx=2 has obc[2]!=1, obc[3]!=1, obc[4]==1).
-    // Original cyclic order: [1, 10, 11, 12, 13, 14] -> rotated after idx=2 must be
-    // [1, 12, 13, 14, 10, 11], NOT [1, 12, 13, 14, 11, 10].
+    // Seam-wrapped open vertices [10, 11] + closed [12, 13] + open [14]:
+    // first_ibc = 3 (index of 12), so rotating after index 2 joins [14, 10, 11]
+    // into one unbroken OBC chain at the tail without reversing the prefix:
+    // [1, 12, 13, 14, 10, 11].
     let num_bdy_long = [6, 1, 1];
     let bdy_long_order = vec![1, 10, 11, 12, 13, 14];
     let mut vertex_neighbors = vec![vec![]; 15];
@@ -519,16 +558,16 @@ fn boundary_classification_rotates_prefix_without_reversing_it() {
         vertex_mapping[v] = v;
         vertex_neighbor_counts[v] = 2;
     }
-    // 10, 11, 12 touch active centers 2, 3 (is_in_domain = 1 -> obc != 1)
+    // 10, 11, 14 touch active ocean (1) and outside-domain open ocean (0) -> OBC
     vertex_neighbors[10] = vec![2, 3];
     vertex_neighbors[11] = vec![2, 3];
-    vertex_neighbors[12] = vec![2, 3];
-    // 13, 14 touch inactive centers 4, 5 (is_in_domain = -1 -> obc == 1)
-    vertex_neighbors[13] = vec![4, 5];
-    vertex_neighbors[14] = vec![4, 5];
-    let is_in_domain = vec![0, 0, 1, 1, -1, -1];
+    vertex_neighbors[14] = vec![2, 3];
+    // 12, 13 touch land (-1) -> IBC
+    vertex_neighbors[12] = vec![2, 4];
+    vertex_neighbors[13] = vec![2, 5];
+    let is_in_domain = vec![0, 0, 1, 0, -1, -1];
 
-    let classified = classify_boundary_orders_one_based(
+    let wrapped = classify_boundary_orders_one_based(
         num_bdy_long,
         &bdy_long_order,
         &vertex_neighbors,
@@ -536,10 +575,31 @@ fn boundary_classification_rotates_prefix_without_reversing_it() {
         &vertex_mapping,
         &is_in_domain,
     )
-    .expect("classify rotated boundary");
+    .expect("classify wrapped boundary");
 
-    assert_eq!(classified.rotation_start, Some(3));
-    assert_eq!(classified.bdy_order, vec![1, 12, 13, 14, 10, 11]);
+    assert_eq!(wrapped.rotation_start, Some(3));
+    assert_eq!(wrapped.bdy_order, vec![1, 12, 13, 14, 10, 11]);
+    assert_eq!(wrapped.obc_order, vec![1, 1, 1, 14, 10, 11]);
+    assert_eq!(wrapped.ibc_order, vec![1, 12, 13, 1, 1, 1]);
+
+    // An already contiguous unwrapped chain [1, 10(obc), 11(obc), 12(obc), 13(ibc), 14(ibc)]
+    // must NOT be split by seam rotation.
+    vertex_neighbors[12] = vec![2, 3];
+    vertex_neighbors[14] = vec![2, 5];
+    let unwrapped = classify_boundary_orders_one_based(
+        num_bdy_long,
+        &bdy_long_order,
+        &vertex_neighbors,
+        &vertex_neighbor_counts,
+        &vertex_mapping,
+        &is_in_domain,
+    )
+    .expect("classify unwrapped boundary");
+
+    assert_eq!(unwrapped.rotation_start, None);
+    assert_eq!(unwrapped.bdy_order, vec![1, 10, 11, 12, 13, 14]);
+    assert_eq!(unwrapped.obc_order, vec![1, 10, 11, 12, 1, 1]);
+    assert_eq!(unwrapped.ibc_order, vec![1, 1, 1, 1, 13, 14]);
 }
 
 #[test]

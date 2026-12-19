@@ -505,6 +505,14 @@ fn project_regional_bbox_ocean_redgreen_and_cmrc_deliver_fvcom_with_obc() {
         );
         let text = fs::read_to_string(delivered).unwrap();
         assert!(text.starts_with("MESH2D"), "{label}: invalid 2dm header");
+        assert!(
+            stdout.contains("fvcom_boundary_status=open_chains_preserved"),
+            "{label}: expected open_chains_preserved:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            text.contains("\nNS "),
+            "{label}: expected NS open-boundary records in .2dm:\n{text}"
+        );
         let native_quality: serde_json::Value =
             serde_json::from_slice(&fs::read(field(&stdout, "project_final_quality=")).unwrap())
                 .unwrap();
@@ -515,5 +523,79 @@ fn project_regional_bbox_ocean_redgreen_and_cmrc_deliver_fvcom_with_obc() {
             "{label}: regional Bbox ocean native gridfile missing OBC"
         );
     }
+
+    // Mixed land+ocean regional bbox (land=1 on west 100..125, ocean=0 on east 125..160)
+    // must classify open-ocean boundary nodes as OBC and coastal land-adjacent nodes as IBC.
+    let mixed_landtype = root.join("mixed_landtype.nc4");
+    let mut mf = earthmesh_cli::create_netcdf_quiet(&mixed_landtype).unwrap();
+    mf.add_dimension("longitude", 43_200).unwrap();
+    mf.add_dimension("latitude", 21_600).unwrap();
+    let mut mland = mf
+        .add_variable::<i8>("landtype", &["longitude", "latitude"])
+        .unwrap();
+    mland.set_chunking(&[360, 180]).unwrap();
+    mland.set_compression(1, true).unwrap();
+    let ocean_stripe = vec![0_i8; 360 * 21_600];
+    let land_stripe = vec![1_i8; 360 * 21_600];
+    for lon in (0..43_200).step_by(360) {
+        let deg_lon = -180.0 + (lon as f64) / 120.0;
+        let data = if deg_lon < 125.0 {
+            &land_stripe
+        } else {
+            &ocean_stripe
+        };
+        mland.put_values(data, (lon..lon + 360, ..)).unwrap();
+    }
+    mf.close().unwrap();
+
+    let mixed_case = root.join("cmrc_mixed_coast_obc");
+    fs::create_dir(&mixed_case).unwrap();
+    let mut mp = project();
+    mp.target.kind = MeshDomainKind::Ocean;
+    mp.target.cell = MeshCellKind::Tri;
+    mp.target.resolution = ResolutionSpec::Nxp(12);
+    mp.target.model_format = ModelFormat::Fvcom;
+    mp.refinement.backend = RefinementBackend::Certified;
+    mp.refinement.enabled = false;
+    mp.domain = DomainConfig::Regional {
+        shape: RegionShape::Bbox {
+            w: 100.0,
+            e: 160.0,
+            s: 0.0,
+            n: 50.0,
+        },
+        sea_ratio: None,
+    };
+    mp.data_layers = vec![ProjectDataLayer {
+        id: "landtype".into(),
+        role: ProjectLayerRole::LandType,
+        path: mixed_landtype.display().to_string(),
+        enabled: true,
+        threshold_value: None,
+    }];
+    let m_out = run(&mixed_case, &mp);
+    let m_stdout = String::from_utf8_lossy(&m_out.stdout);
+    let m_stderr = String::from_utf8_lossy(&m_out.stderr);
+    assert!(m_out.status.success(), "mixed: {m_stdout}\n{m_stderr}");
+    assert!(
+        m_stdout.contains("fvcom_boundary_status=open_chains_preserved"),
+        "mixed: expected open_chains_preserved:\n{m_stdout}\n{m_stderr}"
+    );
+    let m_quality: serde_json::Value =
+        serde_json::from_slice(&fs::read(field(&m_stdout, "project_final_quality=")).unwrap())
+            .unwrap();
+    let m_native = Path::new(m_quality["mesh_name"].as_str().unwrap());
+    let m_obc = earthmesh_cli::obc_boundary_io::read_gridfile_obc_order(m_native)
+        .unwrap()
+        .expect("mixed OBC order");
+    let obc_nodes = m_obc.iter().filter(|&&id| id > 1).count();
+    let total_bdy_edges = m_quality["topology"]["boundary_edge_count"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(
+        obc_nodes > 0 && obc_nodes < total_bdy_edges,
+        "mixed coast must separate OBC from IBC: obc_nodes={obc_nodes}, total_bdy_edges={total_bdy_edges}"
+    );
+
     fs::remove_dir_all(root).unwrap();
 }

@@ -81,7 +81,7 @@ pub fn run_getcontain_refine_file_one_based(
     let active_unstructured_cells = contain
         .is_in_area_ustr
         .iter()
-        .filter(|value| **value != 0)
+        .filter(|value| **value == 1)
         .count();
     let contained_source_pixels = contain.num_ii();
     let write = write_flat_contain_netcdf(config.output, &contain)?;

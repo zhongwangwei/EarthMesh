@@ -762,6 +762,40 @@ fn project_validation_rejects_refinement_without_source() {
     });
     ProjectConfig::from_json(&p.to_json().expect("json"))
         .expect("MERIT river thresholds with the coupled surface source must validate");
+
+    // hydro_coast alone (without a duplicate MeritHydro data layer) drives refinement
+    // when threshold_enabled is true.
+    p.data_layers
+        .retain(|layer| layer.role != ProjectLayerRole::MeritHydro);
+    p.refinement.threshold_enabled = true;
+    p.validate().expect(
+        "hydro_coast without duplicate MeritHydro layer must validate when threshold_enabled=true",
+    );
+    assert!(p.hydro_execution_plan().unwrap().unwrap().max_level > 0);
+
+    // When threshold_enabled is false, emit a clear actionable error pointing to it.
+    p.refinement.threshold_enabled = false;
+    let err = p.validate().expect_err(
+        "hydro_coast with threshold_enabled=false must reject when refinement.enabled=true",
+    );
+    assert!(
+        err.contains("refinement.threshold_enabled is false"),
+        "unexpected error: {err}"
+    );
+
+    // Explicit GUI toggle-off of a MeritHydro data layer must still reject.
+    p.refinement.threshold_enabled = true;
+    p.data_layers.push(ProjectDataLayer {
+        id: "merit".into(),
+        role: ProjectLayerRole::MeritHydro,
+        path: "./merit".into(),
+        enabled: false,
+        threshold_value: None,
+    });
+    let err = p
+        .validate()
+        .expect_err("explicitly disabled MeritHydro layer must reject");
+    assert!(err.contains("refinement is enabled but no refinement source is enabled"));
 }
 
 #[test]

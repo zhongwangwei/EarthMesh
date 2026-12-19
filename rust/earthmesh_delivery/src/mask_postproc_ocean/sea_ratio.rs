@@ -42,10 +42,13 @@ pub fn apply_ocean_mask_sea_ratio_one_based(
     for canonical_id in (num_vertex + 1)..=contain.ustr_id.len() {
         let row_idx = canonical_id - 1;
         let selected_pixels = contain.ustr_id[row_idx][0];
+        let denominator = contain.ustr_id[row_idx][2];
         if selected_pixels <= 0 {
+            if is_in_domain[row_idx] == 0 && denominator > 0 && mask_sea_ratio > 0.0 {
+                is_in_domain[row_idx] = -1;
+            }
             continue;
         }
-        let denominator = contain.ustr_id[row_idx][2];
         if denominator <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

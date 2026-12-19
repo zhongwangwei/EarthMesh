@@ -342,3 +342,63 @@ fn south_pole_triangle_reshapes_to_canonical_rectangle_before_scanning() {
     assert_eq!(contain.ustr_ii, vec![vec![3, 1]]);
     assert_eq!(contain.is_in_area_ustr, vec![0, 1]);
 }
+
+#[test]
+fn ocean_containment_marks_all_land_cell_inside_domain_as_minus_one_and_outside_as_zero() {
+    let vertices = vec![
+        LonLatPoint {
+            lon: f64::NAN,
+            lat: f64::NAN,
+        },
+        LonLatPoint { lon: 0.0, lat: 0.0 },
+        LonLatPoint { lon: 2.0, lat: 0.0 },
+        LonLatPoint { lon: 2.0, lat: 2.0 },
+        LonLatPoint { lon: 0.0, lat: 2.0 },
+        LonLatPoint {
+            lon: 10.0,
+            lat: 0.0,
+        },
+        LonLatPoint {
+            lon: 12.0,
+            lat: 0.0,
+        },
+        LonLatPoint {
+            lon: 12.0,
+            lat: 2.0,
+        },
+        LonLatPoint {
+            lon: 10.0,
+            lat: 2.0,
+        },
+    ];
+    let cell_to_vertices = vec![vec![0], vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
+    let n_edges = vec![0, 4, 4];
+    let is_in_area_ustr = vec![0, 1, 1];
+    let lon_i = vec![f64::NAN, 1.0, 11.0];
+    let lat_i = vec![f64::NAN, 1.0];
+    let mut is_in_area_grid = vec![vec![false; lat_i.len()]; lon_i.len()];
+    let mut seaorland = vec![vec![0; lat_i.len()]; lon_i.len()];
+    // Cell 1 covers an in-domain land pixel -> must become -1.
+    is_in_area_grid[1][1] = true;
+    seaorland[1][1] = 1;
+    // Cell 2 covers only outside-domain pixels -> must become 0.
+    is_in_area_grid[2][1] = false;
+
+    let contain = getcontain_containment_matrix_one_based(
+        GetContainMeshKind::Ocean,
+        &vertices,
+        &cell_to_vertices,
+        &n_edges,
+        &is_in_area_ustr,
+        &is_in_area_grid,
+        &seaorland,
+        &lon_i,
+        &lat_i,
+        0,
+    )
+    .expect("calculate ocean land/outside containment");
+
+    assert_eq!(contain.ustr_id[1], vec![0, 1, 1]);
+    assert_eq!(contain.ustr_id[2], vec![0, 1, 0]);
+    assert_eq!(contain.is_in_area_ustr, vec![0, -1, 0]);
+}
