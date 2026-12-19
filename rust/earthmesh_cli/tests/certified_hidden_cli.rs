@@ -2065,9 +2065,14 @@ fn certified_close_ocean_publishes_regional_fvcom_after_global_certificate() {
             .unwrap()
     );
     assert!(delayed.nodes > 0);
-    // This existing synthetic case classifies no open chains. Preserve that
-    // result exactly; do not invent NS records to make a model-ready claim.
-    assert_eq!(delayed.boundary_segments, 0);
+    // This synthetic ocean close domain has a real open-ocean edge on its
+    // regional boundary; verify the delayed FVCOM .2dm preserves that NS chain.
+    assert_eq!(delayed.boundary_segments, 1);
+    let delayed_text = fs::read_to_string(&delayed_path).unwrap();
+    assert!(
+        delayed_text.contains("\nNS "),
+        "delayed FVCOM .2dm missing NS open-boundary records:\n{delayed_text}"
+    );
 
     assert!(
         resources["published_domain_topology"]["boundary_loops"]

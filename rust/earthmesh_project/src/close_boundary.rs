@@ -297,7 +297,8 @@ fn canonical_local_ring(points: &[GeometryPoint]) -> Result<Vec<GeometryPoint>, 
     }
     if points.len() > MAX_CLOSE_BOUNDARY_POINTS {
         return Err(format!(
-            "close transformed boundary supports at most {MAX_CLOSE_BOUNDARY_POINTS} input points"
+            "close transformed boundary supports at most {MAX_CLOSE_BOUNDARY_POINTS} input points (got {}); simplify the polygon first or use boundary mode 'polyline'",
+            points.len()
         ));
     }
     let mut ring = Vec::with_capacity(points.len());

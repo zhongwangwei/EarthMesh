@@ -47,6 +47,7 @@ struct PixelBounds {
     lon0: f64,
     lon1: f64,
     full_lon: bool,
+    radius_deg: f64,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -202,12 +203,23 @@ pub fn write_colm_mesh_from_gridfile_with_kind(
         let empty = cells
             .iter()
             .zip(&pixel_counts)
-            .filter_map(|(cell, &count)| (count == 0).then_some(cell.canonical_id))
+            .filter_map(|(cell, &count)| (count == 0).then_some(cell))
             .collect::<Vec<_>>();
         if !empty.is_empty() {
+            let min_radius_deg = empty
+                .iter()
+                .map(|cell| cell.bounds.radius_deg)
+                .fold(f64::INFINITY, f64::min);
+            let recommended_ppd = ((2.0 / min_radius_deg.max(1.0e-6)).ceil() as usize)
+                .max(pixels_per_degree.saturating_add(1));
+            let first_ids = empty
+                .iter()
+                .take(8)
+                .map(|cell| cell.canonical_id)
+                .collect::<Vec<_>>();
             return Err(invalid(format!(
-                "{} CoLM mesh cells receive no raster pixels at {pixels_per_degree} px/degree; increase --pixels-per-degree (first IDs: {:?})",
-                empty.len(), &empty[..empty.len().min(8)]
+                "{} CoLM mesh cells receive no raster pixels at {pixels_per_degree} px/degree; increase --pixels-per-degree (suggested: >= {recommended_ppd}; first IDs: {first_ids:?})",
+                empty.len()
             )));
         }
         write_metadata(&mut file, kind, &cells, &pixel_counts)?;
@@ -474,6 +486,7 @@ fn cap_bounds(
         lon0: wrap_lon(center_lon - delta_lon),
         lon1: wrap_lon(center_lon + delta_lon),
         full_lon,
+        radius_deg: radius.to_degrees(),
     })
 }
 
