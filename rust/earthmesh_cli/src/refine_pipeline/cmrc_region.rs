@@ -220,6 +220,7 @@ mod tests {
                 vertices: (start..start + 5).collect(),
                 refine_level: Some(0),
                 neighbors: Vec::new(),
+                center: None,
             });
         }
         let (topology, (components, issues), _) = audit_regional_dual(&input).unwrap();

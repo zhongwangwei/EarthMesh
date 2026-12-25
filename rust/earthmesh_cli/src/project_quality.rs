@@ -714,11 +714,13 @@ mod tests {
                         vertices: vec![0, 1, 2, 3],
                         refine_level: Some(0),
                         neighbors: vec![1],
+                        center: None,
                     },
                     QualityCell {
                         vertices: vec![1, 4, 5, 2],
                         refine_level: Some(0),
                         neighbors: vec![0],
+                        center: None,
                     },
                 ],
             },
@@ -789,11 +791,13 @@ mod tests {
                         vertices: (0..n).collect(),
                         refine_level: None,
                         neighbors: vec![],
+                        center: None,
                     },
                     QualityCell {
                         vertices: (n..2 * n).collect(),
                         refine_level: None,
                         neighbors: vec![],
+                        center: None,
                     },
                 ],
             };

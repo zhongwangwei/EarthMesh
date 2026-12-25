@@ -5,8 +5,8 @@ use crate::plan_mask_postproc_domain_io;
 use crate::read_unstructured_mesh_netcdf;
 use crate::run_getcontain_refine_file_one_based;
 use crate::run_mkgrd_mask_restart_area_judge_namelist;
-use crate::write_mask_postproc_atmos_mpas_netcdf;
-use crate::write_mask_postproc_atmos_mpas_simple_netcdf;
+use crate::write_mask_postproc_atmos_mpas_netcdf_with_format;
+use crate::write_mask_postproc_atmos_mpas_simple_netcdf_with_format;
 use crate::GetContainMeshKind;
 use crate::GetContainRefineFileRunConfig;
 use crate::MaskPostprocDomainIoPlan;
@@ -258,40 +258,47 @@ pub fn run_mkgrd_mask_restart_area_judge_postproc_namelist(
                 crate::unstructured_mesh_write_report_from_file(source_gridfile)?,
             )
         }
-        "atmos" | "atmosmesh" => match config.output_format.trim() {
-            "MPAS" => {
-                MkgrdFinalDomainPostprocReport::AtmosFull(write_mask_postproc_atmos_mpas_netcdf(
-                    &restart.plan.remask.file_dir,
-                    nxp,
-                    usize::try_from(restart.plan.remask.step).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "mask_restart remask step must fit usize for MPAS postproc",
-                        )
-                    })?,
-                    mode_grid,
-                    mesh_type,
-                    config.output_format.trim(),
-                )?)
+        "atmos" | "atmosmesh" => {
+            let mpas_format =
+                earthmesh_project::MpasNetcdfFormat::parse_str(&config.mpas_netcdf_format)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            match config.output_format.trim() {
+                "MPAS" => MkgrdFinalDomainPostprocReport::AtmosFull(
+                    write_mask_postproc_atmos_mpas_netcdf_with_format(
+                        &restart.plan.remask.file_dir,
+                        nxp,
+                        usize::try_from(restart.plan.remask.step).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "mask_restart remask step must fit usize for MPAS postproc",
+                            )
+                        })?,
+                        mode_grid,
+                        mesh_type,
+                        config.output_format.trim(),
+                        mpas_format,
+                    )?,
+                ),
+                "MPAS-Simple" => MkgrdFinalDomainPostprocReport::Atmos(
+                    write_mask_postproc_atmos_mpas_simple_netcdf_with_format(
+                        &restart.plan.remask.file_dir,
+                        nxp,
+                        mode_grid,
+                        mesh_type,
+                        config.output_format.trim(),
+                        mpas_format,
+                    )?,
+                ),
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "atmosmesh final postproc supports output_format MPAS/MPAS-Simple, got {other}"
+                        ),
+                    ));
+                }
             }
-            "MPAS-Simple" => {
-                MkgrdFinalDomainPostprocReport::Atmos(write_mask_postproc_atmos_mpas_simple_netcdf(
-                    &restart.plan.remask.file_dir,
-                    nxp,
-                    mode_grid,
-                    mesh_type,
-                    config.output_format.trim(),
-                )?)
-            }
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "atmosmesh final postproc supports output_format MPAS/MPAS-Simple, got {other}"
-                    ),
-                ));
-            }
-        },
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

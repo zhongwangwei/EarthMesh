@@ -242,6 +242,68 @@ pub fn mother_cell_count(n: usize) -> Option<usize> {
 
 impl MotherGrid {
     pub fn generate(n: usize) -> Result<Self, String> {
+        Self::generate_with_table(n, None, earthmesh_mesh::IcosahedronOrientation::Canonical)
+    }
+
+    /// Generate a closed icosahedral mother grid at subdivision `n` with vertex
+    /// positions placed by the `I_h`-symmetric uniform optimizer.
+    /// Honors `EARTHMESH_UNIFORM_OPTIMIZER` (`balanced`, `centroidal`,
+    /// `dual_orthogonal`, `spring`) as an explicit override, defaulting to
+    /// [`earthmesh_mesh::UniformMeshObjective::Balanced`].
+    /// Topology, vertex ordering, and hierarchy addresses match [`Self::generate`].
+    pub fn generate_optimized(n: usize) -> Result<Self, String> {
+        Self::generate_optimized_with(
+            n,
+            earthmesh_mesh::UniformMeshObjective::Balanced,
+            earthmesh_mesh::IcosahedronOrientation::PoleAligned,
+        )
+    }
+
+    /// Generate an optimized icosahedral mother grid using `default_objective`
+    /// (unless overridden by `EARTHMESH_UNIFORM_OPTIMIZER`) and `orientation`.
+    pub fn generate_optimized_with(
+        n: usize,
+        default_objective: earthmesh_mesh::UniformMeshObjective,
+        orientation: earthmesh_mesh::IcosahedronOrientation,
+    ) -> Result<Self, String> {
+        if n < 2 {
+            return Self::generate_with_table(n, None, orientation);
+        }
+        let objective = std::env::var("EARTHMESH_UNIFORM_OPTIMIZER")
+            .ok()
+            .and_then(|raw| earthmesh_mesh::UniformMeshObjective::from_env_str(&raw))
+            .unwrap_or(default_objective);
+        let table = if let Some((w_hr, w_cvt, w_sp, beta)) = objective.hybrid_spring_params() {
+            earthmesh_mesh::optimize_icosahedron_fundamental_with_spring_f64(
+                n,
+                earthmesh_mesh::PrimalDualObjective::DualOrthogonal,
+                w_hr,
+                w_cvt,
+                w_sp,
+                beta,
+                400,
+            )
+            .map_err(|err| err.to_string())?
+        } else {
+            match objective.to_primal_dual() {
+                Some(pd_obj) => {
+                    earthmesh_mesh::optimize_icosahedron_fundamental_f64(n, pd_obj, 250)
+                        .map_err(|err| err.to_string())?
+                }
+                None => {
+                    earthmesh_mesh::optimize_icosahedron_spring_fundamental_f64(n, 1.1, 0.25, 800)
+                        .map_err(|err| err.to_string())?
+                }
+            }
+        };
+        Self::generate_with_table(n, Some(&table), orientation)
+    }
+
+    fn generate_with_table(
+        n: usize,
+        table: Option<&earthmesh_mesh::FundamentalIcosahedronTable>,
+        orientation: earthmesh_mesh::IcosahedronOrientation,
+    ) -> Result<Self, String> {
         if n == 0 {
             return Err("mother subdivision must be positive".into());
         }
@@ -273,6 +335,7 @@ impl MotherGrid {
                         [k, i, j],
                         n,
                         &base,
+                        table,
                         &edge_lookup,
                         &mut vertex_ids,
                         &mut edge_ids,
@@ -318,6 +381,12 @@ impl MotherGrid {
                         }));
                     }
                 }
+            }
+        }
+        if orientation == earthmesh_mesh::IcosahedronOrientation::PoleAligned {
+            let r = earthmesh_mesh::pole_aligned_icosahedron_rotation();
+            for vertex in vertices.iter_mut().skip(2) {
+                *vertex = earthmesh_mesh::rotate_point_so3(r, *vertex);
             }
         }
         let mesh = MeshState::from_parts(vertices, triangles).map_err(|errors| {
@@ -383,6 +452,7 @@ fn get_or_insert_vertex(
     weights: [usize; 3],
     n: usize,
     base: &[CartesianPoint; 12],
+    table: Option<&earthmesh_mesh::FundamentalIcosahedronTable>,
     edge_lookup: &[[Option<usize>; 12]; 12],
     vertex_ids: &mut [Option<usize>; 12],
     edge_ids: &mut [Option<usize>],
@@ -396,6 +466,7 @@ fn get_or_insert_vertex(
                 corners,
                 weights,
                 base,
+                table,
                 vertices,
                 addresses,
             )
@@ -422,6 +493,7 @@ fn get_or_insert_vertex(
                 corners,
                 weights,
                 base,
+                table,
                 vertices,
                 addresses,
             )
@@ -439,6 +511,7 @@ fn get_or_insert_vertex(
         corners,
         weights,
         base,
+        table,
         vertices,
         addresses,
     )
@@ -449,21 +522,33 @@ fn push_vertex(
     corners: [u8; 3],
     weights: [usize; 3],
     base: &[CartesianPoint; 12],
+    table: Option<&earthmesh_mesh::FundamentalIcosahedronTable>,
     vertices: &mut Vec<CartesianPoint>,
     addresses: &mut Vec<Option<VertexAddress>>,
 ) -> usize {
-    let p = normalize_cartesian_to_radius(
-        weighted(
-            base[corners[0] as usize],
-            weights[0],
-            base[corners[1] as usize],
-            weights[1],
-            base[corners[2] as usize],
-            weights[2],
-        ),
-        1.0,
-    )
-    .unwrap();
+    let p = if let Some(tbl) = table {
+        tbl.position_on_face(
+            [
+                base[corners[0] as usize],
+                base[corners[1] as usize],
+                base[corners[2] as usize],
+            ],
+            weights,
+        )
+    } else {
+        normalize_cartesian_to_radius(
+            weighted(
+                base[corners[0] as usize],
+                weights[0],
+                base[corners[1] as usize],
+                weights[1],
+                base[corners[2] as usize],
+                weights[2],
+            ),
+            1.0,
+        )
+        .unwrap()
+    };
     vertices.push(p);
     addresses.push(Some(address));
     vertices.len() - 1
@@ -980,5 +1065,107 @@ mod tests {
             assert_eq!(fast.mesh.vertices(), reference.mesh.vertices());
             assert_eq!(fast.mesh.triangles(), reference.mesh.triangles());
         }
+    }
+
+    #[test]
+    fn generate_optimized_preserves_topology_and_improves_angles() {
+        let plain = MotherGrid::generate(8).unwrap();
+        let opt = MotherGrid::generate_optimized(8).unwrap();
+        assert_eq!(opt.mesh.vertex_count(), plain.mesh.vertex_count());
+        assert_eq!(opt.mesh.triangle_count(), plain.mesh.triangle_count());
+        assert_eq!(opt.addresses, plain.addresses);
+        assert_eq!(opt.triangle_addresses, plain.triangle_addresses);
+        assert_eq!(opt.mesh.triangles(), plain.mesh.triangles());
+
+        let angle_span = |grid: &MotherGrid| -> (f64, f64) {
+            let verts = grid.mesh.vertices();
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for face in grid.mesh.active_triangle_slots() {
+                let tri = grid.mesh.triangles()[face];
+                let pts = tri.map(|v| verts[v]);
+                let angs = crate::certificate::spherical_triangle_angles(pts).unwrap();
+                for a in angs {
+                    mn = mn.min(a);
+                    mx = mx.max(a);
+                }
+            }
+            (mn, mx)
+        };
+        let (p_min, p_max) = angle_span(&plain);
+        let (o_min, o_max) = angle_span(&opt);
+        assert_ne!(opt.mesh.vertices(), plain.mesh.vertices());
+        assert!(
+            o_min >= 52.0 && o_max <= 73.0,
+            "expected optimized angles ({o_min:.2}, {o_max:.2}) within [52, 73] (plain: ({p_min:.2}, {p_max:.2}))"
+        );
+        let area_ratio = |grid: &MotherGrid| -> f64 {
+            let areas = crate::mother_geometry::dual_areas(&grid.mesh);
+            let mut mn = f64::INFINITY;
+            let mut mx = 0.0_f64;
+            for v in grid.mesh.active_vertex_slots() {
+                let a = areas[v];
+                mn = mn.min(a);
+                mx = mx.max(a);
+            }
+            mx / mn
+        };
+        let p_ratio = area_ratio(&plain);
+        let o_ratio = area_ratio(&opt);
+        assert!(
+            o_ratio < p_ratio,
+            "expected optimized dual area ratio {o_ratio:.4} < plain {p_ratio:.4}"
+        );
+        assert!(matches!(
+            crate::certify_geometry(opt.mesh),
+            crate::outcome::CertifiedMeshOutcome::GeometryCertified(_)
+        ));
+    }
+
+    #[test]
+    fn generate_optimized_pole_aligned_places_pentagons_at_poles_and_preserves_geometry() {
+        let canon = MotherGrid::generate_optimized_with(
+            8,
+            earthmesh_mesh::UniformMeshObjective::DualOrthogonal,
+            earthmesh_mesh::IcosahedronOrientation::Canonical,
+        )
+        .unwrap();
+        let polar = MotherGrid::generate_optimized_with(
+            8,
+            earthmesh_mesh::UniformMeshObjective::DualOrthogonal,
+            earthmesh_mesh::IcosahedronOrientation::PoleAligned,
+        )
+        .unwrap();
+        let pents = crate::construction::certified_icosahedron_vertices(&polar.addresses).unwrap();
+        let mut lats = pents
+            .iter()
+            .map(|&v| {
+                polar.mesh.vertices()[v]
+                    .z
+                    .clamp(-1.0, 1.0)
+                    .asin()
+                    .to_degrees()
+            })
+            .collect::<Vec<_>>();
+        lats.sort_by(f64::total_cmp);
+        let expected_mid = (0.5_f64).atan().to_degrees();
+        assert!((lats[0] + 90.0).abs() < 1e-12);
+        assert!((lats[11] - 90.0).abs() < 1e-12);
+        for &lat in &lats[1..6] {
+            assert!((lat + expected_mid).abs() < 1e-12);
+        }
+        for &lat in &lats[6..11] {
+            assert!((lat - expected_mid).abs() < 1e-12);
+        }
+        // Check dual areas are invariant to rigid SO(3) rotation.
+        let ca = crate::mother_geometry::dual_areas(&canon.mesh);
+        let pa = crate::mother_geometry::dual_areas(&polar.mesh);
+        for v in polar.mesh.active_vertex_slots() {
+            assert!((ca[v] - pa[v]).abs() < 1e-12);
+        }
+        assert!(matches!(
+            crate::certify_geometry(polar.mesh),
+            crate::outcome::CertifiedMeshOutcome::GeometryCertified(_)
+        ));
     }
 }

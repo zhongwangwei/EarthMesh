@@ -287,7 +287,7 @@ fn project_hfield_block_keeps_diagnostics_without_model_artifacts() {
     assert!(!manifest["warnings"].as_array().unwrap().is_empty());
     assert!(!paths.iter().any(|p| {
         let name = p.file_name().unwrap().to_string_lossy();
-        name.starts_with("MPASOUT_") || name == "mesh.nc4" || name == "graph.info"
+        name.starts_with("MPASOUT_") || name == "mesh.nc4" || name == "mesh.nc" || name == "graph.info"
     }));
     fs::remove_dir_all(root).unwrap();
 }
@@ -359,7 +359,9 @@ fn project_delivery_outcome_distinguishes_model_artifacts_from_native_only() {
                 let expected: &[&str] = match (format, cell, colm_enabled) {
                     (ModelFormat::CoLM, _, true) => &["colm_mesh_input"],
                     (ModelFormat::Icon, MeshCellKind::Tri, _) => &["icon_mesh_input"],
-                    (ModelFormat::Fvcom, MeshCellKind::Tri, _) => &["fvcom_mesh_input"],
+                    (ModelFormat::Fvcom, MeshCellKind::Tri, _) => {
+                        &["fvcom_mesh_input", "fvcom_grd", "fvcom_obc"]
+                    }
                     (ModelFormat::MpasSimple, MeshCellKind::Hex, _) => &["mpas_mesh_input"],
                     (ModelFormat::Mpas | ModelFormat::MpasOcean, MeshCellKind::Hex, _) => {
                         &["mpas_mesh_input", "mpas_graph_info"]

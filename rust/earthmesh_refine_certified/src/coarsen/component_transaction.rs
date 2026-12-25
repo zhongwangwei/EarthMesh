@@ -438,28 +438,32 @@ impl ComponentTransactionState {
         Ok(())
     }
 
-    pub(super) fn sync_mesh_positions(
-        &mut self,
-        positions: &[CartesianPoint],
-    ) -> Result<(), String> {
+    /// Replace the working mesh topology and positions atomically after
+    /// certificate-guarded edge flips and relaxation in the transition band.
+    pub(super) fn sync_mesh_state(&mut self, updated: &MeshState) -> Result<(), String> {
         assert!(
             !self.stale,
-            "cannot sync positions on a stale ComponentTransactionState"
+            "cannot sync mesh state on a stale ComponentTransactionState"
         );
-        if positions.len() != self.mesh.mesh.vertices().len() {
+        if updated.vertices().len() != self.mesh.mesh.vertices().len()
+            || updated.vertex_count() != self.vertex_count
+            || updated.triangle_count() != self.face_count
+        {
             return Err(format!(
-                "position vector length {} does not match mesh vertex count {}",
-                positions.len(),
-                self.mesh.mesh.vertices().len()
+                "updated mesh counts (v={}, f={}) do not match transaction state (v={}, f={})",
+                updated.vertex_count(),
+                updated.triangle_count(),
+                self.vertex_count,
+                self.face_count
             ));
         }
-        for (compact, &point) in positions.iter().enumerate() {
-            if !self.mesh.mesh.is_vertex_live(compact) {
-                continue;
-            }
-            self.mesh.mesh.move_vertex(compact, point);
+        updated
+            .validate()
+            .map_err(|errors| format!("updated mesh failed topology validation: {errors:?}"))?;
+        self.mesh.mesh = updated.clone();
+        for compact in self.mesh.mesh.active_vertex_slots() {
             if let Some(source) = self.mesh.source_vertex_slots[compact] {
-                self.source_positions[source] = point;
+                self.source_positions[source] = self.mesh.mesh.vertices()[compact];
             }
         }
         Ok(())

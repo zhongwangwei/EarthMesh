@@ -15,7 +15,8 @@ use crate::AngleContractId;
 
 mod options;
 pub use options::{
-    CertifiedDelivery, CertifiedMode, CertifiedRunOptions, DualRepairMode, DualRepairOptions,
+    CertifiedDelivery, CertifiedMode, CertifiedRunOptions, CvsmRunOptions, DualRepairMode,
+    DualRepairOptions,
 };
 
 /// What became of an experimental local update: kept as the candidate, with
@@ -207,6 +208,309 @@ fn moved_cell_budget(triangle_budget: usize) -> usize {
     }
 }
 
+fn adapted_from_stretched(stretched: crate::StretchedMother) -> crate::AdaptedMother {
+    crate::AdaptedMother {
+        summary: format!(
+            "stretched mother n={} (factor {:.2} toward {:.3}E {:.3}N)",
+            stretched.subdivision,
+            stretched.factor,
+            stretched.focus_lonlat.0,
+            stretched.focus_lonlat.1
+        ),
+        geometry: stretched.geometry,
+        subdivision: stretched.subdivision,
+        strategy: "schmidt_stretch",
+        delivered_levels: stretched.delivered_levels,
+        final_requirements: stretched.final_requirements,
+        rejected: stretched.rejected,
+    }
+}
+
+fn build_density_scvt_construction<R>(
+    base_nxp: usize,
+    chosen_level: usize,
+    options: &CertifiedRunOptions,
+    raster_requirements: &crate::RasterLevelField,
+    moved_cell_budget: usize,
+) -> io::Result<CertifiedConstruction<R>> {
+    let built = crate::density_scvt_certified_mesh_with_config(
+        base_nxp,
+        chosen_level,
+        raster_requirements,
+        options.angle_contract,
+        moved_cell_budget,
+        options.gradation_rings_per_level,
+        options.uniform_objective,
+        options.icosahedron_orientation,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let geometry = Box::new(built.geometry);
+    let cell_count = geometry.primal().vertex_count();
+    let face_count = geometry.primal().triangle_count();
+    let remap = crate::remap::ConservativeRemap::identity_for_mesh(geometry.primal());
+    let remap_certificate = remap.certify_identity(cell_count);
+    Ok(CertifiedConstruction {
+        initial_cells: face_count,
+        geometry,
+        pentagons: built.pentagons,
+        remap,
+        remap_certificate,
+        final_cell_requirements: Some(built.final_requirements),
+        delivered_level: built.delivered_levels.iter().copied().max().unwrap_or(0),
+        delivered_levels: built.delivered_levels,
+        coarsening_strategy: "density_scvt",
+        initial_subdivision: base_nxp,
+        final_subdivision: base_nxp,
+        attempted_patches: 0,
+        accepted_patches: 0,
+        removed_vertices: 0,
+        removed_faces: 0,
+        search_budget_exhausted: false,
+        components_total: 0,
+        components_committed: 0,
+        components_promoted: 0,
+        components_exhausted: 0,
+        search_complete: true,
+        elastic_report: None,
+        local_update: None,
+        region: None,
+    })
+}
+
+fn build_adapted_mother_construction<R>(
+    owner: &str,
+    base_nxp: usize,
+    chosen_level: usize,
+    adapted: crate::AdaptedMother,
+) -> io::Result<CertifiedConstruction<R>> {
+    for reason in &adapted.rejected {
+        eprintln!("earthmesh_cli: {owner} moved mother: set aside {reason}");
+    }
+    if adapted.strategy != "cvsm_conformal_stretch" {
+        let safe_subdivision = certified_subdivision(base_nxp, chosen_level)?;
+        eprintln!(
+            "earthmesh_cli: {owner} moved mother: {} serves level {chosen_level}; the safe \
+             mother would be n={safe_subdivision} ({:.2}x the cells)",
+            adapted.summary,
+            (safe_subdivision as f64 / adapted.subdivision as f64).powi(2),
+        );
+    }
+    let geometry = Box::new(adapted.geometry);
+    let cell_count = geometry.primal().vertex_count();
+    let face_count = geometry.primal().triangle_count();
+    let pentagons = certified_mother_pentagons(geometry.primal())?;
+    // Only vertices moved: every cell is its mother cell, so the
+    // lineage is the identity.
+    let remap = crate::remap::ConservativeRemap::identity_for_mesh(geometry.primal());
+    let remap_certificate = remap.certify_identity(cell_count);
+    Ok(CertifiedConstruction {
+        initial_cells: face_count,
+        geometry,
+        pentagons,
+        remap,
+        remap_certificate,
+        final_cell_requirements: Some(adapted.final_requirements),
+        delivered_level: adapted.delivered_levels.iter().copied().max().unwrap_or(0),
+        delivered_levels: adapted.delivered_levels,
+        coarsening_strategy: adapted.strategy,
+        initial_subdivision: adapted.subdivision,
+        final_subdivision: adapted.subdivision,
+        attempted_patches: 0,
+        accepted_patches: 0,
+        removed_vertices: 0,
+        removed_faces: 0,
+        search_budget_exhausted: false,
+        components_total: 0,
+        components_committed: 0,
+        components_promoted: 0,
+        components_exhausted: 0,
+        search_complete: true,
+        elastic_report: None,
+        local_update: None,
+        region: None,
+    })
+}
+
+fn build_safe_mother_construction<R>(
+    base_nxp: usize,
+    chosen_level: usize,
+    options: &CertifiedRunOptions,
+    budget: usize,
+) -> io::Result<CertifiedConstruction<R>> {
+    let subdivision = certified_subdivision(base_nxp, chosen_level)?;
+    let mut config = crate::CertifiedConfig::mother_only(subdivision);
+    config.angle_contract = options.angle_contract;
+    config.max_cells = Some(budget);
+    config.grading_ring_width = options.gradation_rings_per_level;
+    config.delivery = match options.delivery {
+        CertifiedDelivery::Tri => crate::DeliveryMode::Triangular,
+        CertifiedDelivery::Hex => crate::DeliveryMode::Voronoi,
+        CertifiedDelivery::Coupled => crate::DeliveryMode::Coupled,
+    };
+    let geometry = match crate::generate_certified_mother_grid(&config) {
+        crate::CertifiedMeshOutcome::GeometryCertified(mesh) => mesh,
+        other => return Err(certified_outcome_error(other)),
+    };
+    let cell_count = geometry.primal().vertex_count();
+    let face_count = geometry.primal().triangle_count();
+    let pentagons = certified_mother_pentagons(geometry.primal())?;
+    let remap = crate::remap::ConservativeRemap::identity_for_mesh(geometry.primal());
+    let remap_certificate = remap.certify_identity(cell_count);
+    Ok(CertifiedConstruction {
+        initial_cells: face_count,
+        geometry,
+        pentagons,
+        remap,
+        remap_certificate,
+        final_cell_requirements: None,
+        delivered_level: chosen_level,
+        delivered_levels: vec![chosen_level; cell_count],
+        coarsening_strategy: "none",
+        initial_subdivision: subdivision,
+        final_subdivision: subdivision,
+        attempted_patches: 0,
+        accepted_patches: 0,
+        removed_vertices: 0,
+        removed_faces: 0,
+        search_budget_exhausted: false,
+        components_total: 0,
+        components_committed: 0,
+        components_promoted: 0,
+        components_exhausted: 0,
+        search_complete: true,
+        elastic_report: None,
+        local_update: None,
+        region: None,
+    })
+}
+
+/// Build a closed spherical mesh via **CVSM** (Certified Variational
+/// Spherical Meshing), parameterized strictly by physical/topological choices:
+/// 1. `uniform_only` (or level 0 / no refined raster) -> `"cvsm_uniform"`
+/// 2. zero-heptagon + `allow_far_side_coarsening` -> `"cvsm_conformal_stretch"`
+/// 3. zero-heptagon + far-side protected -> `"schmidt_stretch"` / `"equidistribution"` / `"none"`
+/// 4. heptagons allowed -> `"density_scvt"`
+pub fn build_cvsm_construction<R>(
+    base_nxp: usize,
+    chosen_level: usize,
+    options: &CvsmRunOptions,
+    raster_requirements: &crate::RasterLevelField,
+    max_tris: usize,
+    fixed_topology: bool,
+) -> io::Result<CertifiedConstruction<R>> {
+    if fixed_topology && options.allow_heptagons == Some(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CVSM allow_heptagons=.true. is incompatible with a target model that forbids 5-7 \
+             defect pairs (e.g., ICON); set allow_heptagons=.false. or auto",
+        ));
+    }
+    let allow_heptagons = if fixed_topology {
+        false
+    } else {
+        options.allow_heptagons.unwrap_or(true)
+    };
+    let budget = options.maximum_cells.min(max_tris);
+    let cell_budget = moved_cell_budget(budget);
+    let cert_opts = CertifiedRunOptions {
+        mode: CertifiedMode::DensityScvt,
+        delivery: options.delivery,
+        angle_contract: options.angle_contract,
+        maximum_level: options.maximum_level,
+        maximum_cells: options.maximum_cells,
+        gradation_rings_per_level: options.gradation_rings_per_level,
+        quality_thresholds: options.quality_thresholds,
+        uniform_objective: options.uniform_objective,
+        icosahedron_orientation: options.icosahedron_orientation,
+        ..CertifiedRunOptions::default()
+    };
+    let has_refined_raster = raster_requirements.levels().iter().any(|&l| l > 0);
+    if options.uniform_only || chosen_level == 0 || !has_refined_raster {
+        let uniform_raster;
+        let raster = if options.uniform_only && has_refined_raster {
+            uniform_raster = crate::RasterLevelField::new(
+                raster_requirements.nlon(),
+                raster_requirements.nlat(),
+                vec![0usize; raster_requirements.levels().len()],
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            &uniform_raster
+        } else {
+            raster_requirements
+        };
+        let mut built =
+            build_density_scvt_construction(base_nxp, 0, &cert_opts, raster, cell_budget)?;
+        built.coarsening_strategy = "cvsm_uniform";
+        return Ok(built);
+    }
+    if !allow_heptagons && options.allow_far_side_coarsening {
+        let stretched = crate::stretched_certified_mother_fixed_cells_with_config(
+            base_nxp,
+            chosen_level,
+            raster_requirements,
+            options.angle_contract,
+            cell_budget,
+            options.uniform_objective,
+            options.icosahedron_orientation,
+        )
+        .map_err(|reasons| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CVSM certified conformal stretch could not certify this demand (disable \
+                     allow_far_side_coarsening for multi-region/full-coverage zero-defect mode, \
+                     or enable allow_heptagons for variable-density SCVT): {}",
+                    reasons.join("; ")
+                ),
+            )
+        })?;
+        let mut adapted = adapted_from_stretched(stretched);
+        adapted.strategy = "cvsm_conformal_stretch";
+        eprintln!(
+            "earthmesh_cli: CVSM certified conformal stretch: {} (fixed cell count, far-side coarsening allowed)",
+            adapted.summary
+        );
+        return build_adapted_mother_construction("CVSM", base_nxp, chosen_level, adapted);
+    }
+    if !allow_heptagons {
+        match crate::adapted_certified_mother_with_config(
+            base_nxp,
+            chosen_level,
+            raster_requirements,
+            options.angle_contract,
+            cell_budget,
+            options.uniform_objective,
+            options.icosahedron_orientation,
+        ) {
+            Ok(adapted) => {
+                return build_adapted_mother_construction("CVSM", base_nxp, chosen_level, adapted);
+            }
+            Err(reasons) => {
+                eprintln!(
+                    "earthmesh_cli: CVSM zero-defect phase: no moved mother passes; delivering \
+                     uniform certified safe mother. {}",
+                    reasons.join("; ")
+                );
+                return build_safe_mother_construction(base_nxp, chosen_level, &cert_opts, budget);
+            }
+        }
+    }
+    if options.allow_far_side_coarsening {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CVSM allow_far_side_coarsening=.true. applies only to zero-heptagon conformal \
+             stretching; set allow_heptagons=.false. or allow_far_side_coarsening=.false.",
+        ));
+    }
+    build_density_scvt_construction(
+        base_nxp,
+        chosen_level,
+        &cert_opts,
+        raster_requirements,
+        cell_budget,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_certified_construction<R>(
     base_nxp: usize,
@@ -244,9 +548,8 @@ pub fn build_certified_construction<R>(
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "CMRC mode {mode:?} moves the vertices of a closed sphere (it serves \
-                         a global ICON grid); a regional run is built as its region, with \
-                         reverse_coarsening or safe_mother_only"
+                        "CMRC mode {mode:?} builds a closed global sphere; a regional run \
+                         is built as its region, with reverse_coarsening or safe_mother_only"
                     ),
                 ));
             }
@@ -277,37 +580,37 @@ pub fn build_certified_construction<R>(
     // `adapted_certified_mother` and `stretched_certified_mother` budget
     // Voronoi cells V (= F / 2 + 2).
     let moved_cell_budget = moved_cell_budget(budget);
+    if options.mode == CertifiedMode::DensityScvt {
+        refuse_local_update(local_update, "density_scvt")?;
+        return build_density_scvt_construction(
+            base_nxp,
+            chosen_level,
+            options,
+            raster_requirements,
+            moved_cell_budget,
+        );
+    }
     let moved = match options.mode {
         CertifiedMode::StretchedMother => Some(
-            crate::stretched_certified_mother(
+            crate::stretched_certified_mother_with_config(
                 base_nxp,
                 chosen_level,
                 raster_requirements,
                 options.angle_contract,
                 moved_cell_budget,
+                options.uniform_objective,
+                options.icosahedron_orientation,
             )
-            .map(|stretched| crate::AdaptedMother {
-                summary: format!(
-                    "stretched mother n={} (factor {:.2} toward {:.3}E {:.3}N)",
-                    stretched.subdivision,
-                    stretched.factor,
-                    stretched.focus_lonlat.0,
-                    stretched.focus_lonlat.1
-                ),
-                geometry: stretched.geometry,
-                subdivision: stretched.subdivision,
-                strategy: "schmidt_stretch",
-                delivered_levels: stretched.delivered_levels,
-                final_requirements: stretched.final_requirements,
-                rejected: stretched.rejected,
-            }),
+            .map(adapted_from_stretched),
         ),
-        CertifiedMode::EquidistributedMother => Some(crate::adapted_certified_mother(
+        CertifiedMode::EquidistributedMother => Some(crate::adapted_certified_mother_with_config(
             base_nxp,
             chosen_level,
             raster_requirements,
             options.angle_contract,
             moved_cell_budget,
+            options.uniform_objective,
+            options.icosahedron_orientation,
         )),
         _ => None,
     };
@@ -317,50 +620,7 @@ pub fn build_certified_construction<R>(
                 local_update,
                 "a moved mother (stretched or equidistributed)",
             )?;
-            for reason in &adapted.rejected {
-                eprintln!("earthmesh_cli: CMRC moved mother: set aside {reason}");
-            }
-            let safe_subdivision = certified_subdivision(base_nxp, chosen_level)?;
-            eprintln!(
-                "earthmesh_cli: CMRC moved mother: {} serves level {chosen_level}; the safe \
-                 mother would be n={safe_subdivision} ({:.2}x the cells)",
-                adapted.summary,
-                (safe_subdivision as f64 / adapted.subdivision as f64).powi(2),
-            );
-            let geometry = Box::new(adapted.geometry);
-            let cell_count = geometry.primal().vertex_count();
-            let face_count = geometry.primal().triangle_count();
-            let pentagons = certified_mother_pentagons(geometry.primal())?;
-            // Only vertices moved: every cell is its mother cell, so the
-            // lineage is the identity.
-            let remap = crate::remap::ConservativeRemap::identity_for_mesh(geometry.primal());
-            let remap_certificate = remap.certify_identity(cell_count);
-            return Ok(CertifiedConstruction {
-                initial_cells: face_count,
-                geometry,
-                pentagons,
-                remap,
-                remap_certificate,
-                final_cell_requirements: Some(adapted.final_requirements),
-                delivered_level: adapted.delivered_levels.iter().copied().max().unwrap_or(0),
-                delivered_levels: adapted.delivered_levels,
-                coarsening_strategy: adapted.strategy,
-                initial_subdivision: adapted.subdivision,
-                final_subdivision: adapted.subdivision,
-                attempted_patches: 0,
-                accepted_patches: 0,
-                removed_vertices: 0,
-                removed_faces: 0,
-                search_budget_exhausted: false,
-                components_total: 0,
-                components_committed: 0,
-                components_promoted: 0,
-                components_exhausted: 0,
-                search_complete: true,
-                elastic_report: None,
-                local_update: None,
-                region: None,
-            });
+            return build_adapted_mother_construction("CMRC", base_nxp, chosen_level, adapted);
         }
         // No moved mother serves a scattered demand: c09's global DEM roughness
         // has none below the safe mother even searched one subdivision at a
@@ -401,51 +661,7 @@ pub fn build_certified_construction<R>(
             | CertifiedMode::EquidistributedMother
     ) {
         refuse_local_update(local_update, "a safe mother")?;
-        let subdivision = certified_subdivision(base_nxp, chosen_level)?;
-        let mut config = crate::CertifiedConfig::mother_only(subdivision);
-        config.angle_contract = options.angle_contract;
-        config.max_cells = Some(budget);
-        config.grading_ring_width = options.gradation_rings_per_level;
-        config.delivery = match options.delivery {
-            CertifiedDelivery::Tri => crate::DeliveryMode::Triangular,
-            CertifiedDelivery::Hex => crate::DeliveryMode::Voronoi,
-            CertifiedDelivery::Coupled => crate::DeliveryMode::Coupled,
-        };
-        let geometry = match crate::generate_certified_mother_grid(&config) {
-            crate::CertifiedMeshOutcome::GeometryCertified(mesh) => mesh,
-            other => return Err(certified_outcome_error(other)),
-        };
-        let cell_count = geometry.primal().vertex_count();
-        let face_count = geometry.primal().triangle_count();
-        let pentagons = certified_mother_pentagons(geometry.primal())?;
-        let remap = crate::remap::ConservativeRemap::identity_for_mesh(geometry.primal());
-        let remap_certificate = remap.certify_identity(cell_count);
-        return Ok(CertifiedConstruction {
-            initial_cells: face_count,
-            geometry,
-            pentagons,
-            remap,
-            remap_certificate,
-            final_cell_requirements: None,
-            delivered_level: chosen_level,
-            delivered_levels: vec![chosen_level; cell_count],
-            coarsening_strategy: "none",
-            initial_subdivision: subdivision,
-            final_subdivision: subdivision,
-            attempted_patches: 0,
-            accepted_patches: 0,
-            removed_vertices: 0,
-            removed_faces: 0,
-            search_budget_exhausted: false,
-            components_total: 0,
-            components_committed: 0,
-            components_promoted: 0,
-            components_exhausted: 0,
-            search_complete: true,
-            elastic_report: None,
-            local_update: None,
-            region: None,
-        });
+        return build_safe_mother_construction(base_nxp, chosen_level, options, budget);
     }
 
     if mixed_requirement {

@@ -3224,6 +3224,1458 @@ fn run_dual_lbfgs_round(
     fallback_accepted
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct DualQualitySummary {
+    pub(super) max_ratio: f64,
+    pub(super) ratio_warnings: usize,
+    pub(super) max_cv: f64,
+    pub(super) cv_warnings: usize,
+    pub(super) max_adj: f64,
+    pub(super) adj_warnings: usize,
+}
+
+pub(super) fn dual_quality_summary(
+    mesh: &MeshState,
+    edge_sites: &BTreeSet<usize>,
+    thresholds: &QualityThresholds,
+) -> Option<DualQualitySummary> {
+    let ratio_limit = thresholds.aspect_ratio_warn;
+    let cv_limit = thresholds.cell_edge_cv_warn;
+    let adj_limit = thresholds.max_adjacent_resolution_ratio_warn;
+    let n_verts = mesh.vertices().len();
+    let mut site_seed: Vec<Option<usize>> = vec![None; n_verts];
+    for face in mesh.active_triangle_slots() {
+        for site in mesh.triangles()[face] {
+            site_seed[site].get_or_insert(face);
+        }
+    }
+    let mut is_edge = vec![false; n_verts];
+    for &site in edge_sites {
+        if site < n_verts {
+            is_edge[site] = true;
+        }
+    }
+    let interior: Vec<(usize, usize)> = site_seed
+        .iter()
+        .enumerate()
+        .filter_map(|(site, seed)| (!is_edge[site]).then_some(*seed).flatten().map(|s| (site, s)))
+        .collect();
+    let samples: Vec<(usize, f64, f64, f64)> = interior
+        .par_iter()
+        .map(|&(site, seed)| {
+            let cell = mesh.voronoi_cell_from(site, seed).ok()?;
+            let (ratio, cv) = dual_edge_metrics(&cell)?;
+            let p0 = normalized_point(mesh.vertices()[site])?;
+            let area = voronoi_cell_area(p0, &cell)?;
+            Some((site, ratio, cv, area))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut areas = vec![None; n_verts];
+    let mut summary = DualQualitySummary {
+        max_adj: 1.0,
+        ..DualQualitySummary::default()
+    };
+    for (site, ratio, cv, area) in samples {
+        areas[site] = Some(area);
+        summary.max_ratio = summary.max_ratio.max(ratio);
+        summary.ratio_warnings += usize::from(ratio > ratio_limit);
+        summary.max_cv = summary.max_cv.max(cv);
+        summary.cv_warnings += usize::from(cv > cv_limit);
+    }
+    let (max_adj, adj_warnings) = mesh
+        .triangles()
+        .par_chunks(4096)
+        .enumerate()
+        .map(|(chunk, triangles)| {
+            let start = chunk * 4096;
+            let mut local_max = 1.0_f64;
+            let mut local_w = 0usize;
+            for (offset, &tri) in triangles.iter().enumerate() {
+                let face = start + offset;
+                if !mesh.is_triangle_live(face) {
+                    continue;
+                }
+                let nbrs = mesh.neighbours()[face];
+                for (corner, &other) in nbrs.iter().enumerate() {
+                    if other == 0 || !mesh.is_triangle_live(other) || face < other {
+                        let u = tri[(corner + 1) % 3];
+                        let v = tri[(corner + 2) % 3];
+                        if let (Some(au), Some(av)) = (areas[u], areas[v]) {
+                            let adj = (au.max(av) / au.min(av)).sqrt();
+                            local_max = local_max.max(adj);
+                            local_w += usize::from(adj > adj_limit);
+                        }
+                    }
+                }
+            }
+            (local_max, local_w)
+        })
+        .reduce(|| (1.0_f64, 0usize), |a, b| (a.0.max(b.0), a.1 + b.1));
+    summary.max_adj = max_adj;
+    summary.adj_warnings = adj_warnings;
+    Some(summary)
+}
+
+fn spherical_voronoi_centroid(
+    site_pt: CartesianPoint,
+    corners: &[CartesianPoint],
+) -> Option<CartesianPoint> {
+    let p0 = normalized_point(site_pt)?;
+    if corners.len() < 3 {
+        return None;
+    }
+    let mut sum = CartesianPoint::new(0.0, 0.0, 0.0);
+    let mut area_sum = 0.0_f64;
+    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        let num = dot(p0, cross(a, b)).abs();
+        let den = 1.0 + dot(p0, a) + dot(a, b) + dot(b, p0);
+        let at = 2.0 * num.atan2(den);
+        if !at.is_finite() || at <= 0.0 {
+            continue;
+        }
+        area_sum += at;
+        sum.x += at * (p0.x + a.x + b.x) / 3.0;
+        sum.y += at * (p0.y + a.y + b.y) / 3.0;
+        sum.z += at * (p0.z + a.z + b.z) / 3.0;
+    }
+    if !area_sum.is_finite() || area_sum <= 0.0 {
+        return None;
+    }
+    normalized_point(sum)
+}
+
+type SiteTopology = (Vec<Option<usize>>, Vec<Vec<usize>>, Vec<Vec<usize>>);
+
+fn build_site_topology(mesh: &MeshState) -> SiteTopology {
+    let n_verts = mesh.vertices().len();
+    let mut site_seed: Vec<Option<usize>> = vec![None; n_verts];
+    let mut vertex_faces: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+    let mut vertex_neighbors: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+    for face in mesh.active_triangle_slots() {
+        let tri = mesh.triangles()[face];
+        for site in tri {
+            site_seed[site].get_or_insert(face);
+            vertex_faces[site].push(face);
+            for other in tri {
+                if other != site {
+                    vertex_neighbors[site].push(other);
+                }
+            }
+        }
+    }
+    vertex_neighbors.par_iter_mut().for_each(|nbrs| {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    });
+    (site_seed, vertex_faces, vertex_neighbors)
+}
+
+fn build_interior_spring_edges(mesh: &MeshState) -> Vec<(usize, usize, usize, usize)> {
+    let mut by_edge: BTreeMap<(usize, usize), [Option<usize>; 2]> = BTreeMap::new();
+    for face in mesh.active_triangle_slots() {
+        let tri = mesh.triangles()[face];
+        for corner in 0..3 {
+            let a = tri[(corner + 1) % 3];
+            let b = tri[(corner + 2) % 3];
+            let opp = tri[corner];
+            let key = if a < b { (a, b) } else { (b, a) };
+            let entry = by_edge.entry(key).or_insert([None, None]);
+            if entry[0].is_none() {
+                entry[0] = Some(opp);
+            } else if entry[1].is_none() {
+                entry[1] = Some(opp);
+            }
+        }
+    }
+    by_edge
+        .into_iter()
+        .filter_map(|((u, v), opps)| Some((u, v, opps[0]?, opps[1]?)))
+        .collect()
+}
+
+fn relax_angle_guards(contract: AngleContractId) -> (f64, f64) {
+    let window = AngleContract::for_id(contract).internal;
+    let span = window.maximum_degrees - window.minimum_degrees;
+    let margin = 0.06_f64.min(0.15 * span);
+    (window.minimum_degrees + margin, window.maximum_degrees - margin)
+}
+
+fn cos_angle_at_apex(
+    apex: CartesianPoint,
+    a: CartesianPoint,
+    b: CartesianPoint,
+) -> Option<f64> {
+    let u = add_points(a, scale_point(apex, -1.0));
+    let v = add_points(b, scale_point(apex, -1.0));
+    let mu = magnitude(u);
+    let mv = magnitude(v);
+    if !mu.is_finite() || mu <= 1.0e-15 || !mv.is_finite() || mv <= 1.0e-15 {
+        return None;
+    }
+    Some((dot(u, v) / (mu * mv)).clamp(-1.0, 1.0))
+}
+
+fn certify_or_damp_relaxation(
+    mesh: &mut MeshState,
+    active: &[usize],
+    checkpoint: &[CartesianPoint],
+    aff_faces: &[usize],
+    lo_guard: f64,
+    hi_guard: f64,
+    certify: &mut DualCertifyFn<'_>,
+) -> bool {
+    if aff_faces.is_empty() || certify(mesh, aff_faces).is_ok() {
+        return true;
+    }
+    let final_pos: Vec<CartesianPoint> = active.iter().map(|&u| mesh.vertices()[u]).collect();
+    for &t in &[0.5_f64, 0.25, 0.125] {
+        for (&u, &fp) in active.iter().zip(&final_pos) {
+            let cp = checkpoint[u];
+            if let Some(interp) =
+                normalized_point(add_points(scale_point(cp, 1.0 - t), scale_point(fp, t)))
+            {
+                mesh.move_vertex(u, interp);
+            }
+        }
+        if angle_range(mesh, aff_faces.iter().copied())
+            .is_some_and(|(mn, mx)| mn >= lo_guard && mx <= hi_guard)
+            && certify(mesh, aff_faces).is_ok()
+        {
+            return true;
+        }
+    }
+    for &u in active {
+        mesh.move_vertex(u, checkpoint[u]);
+    }
+    false
+}
+
+pub(super) const MAX_WEIGHTED_BAND_DISTANCE: f64 = 6.0;
+
+#[derive(Clone, Copy, PartialEq)]
+struct OrdDist(f64);
+
+impl Eq for OrdDist {}
+
+impl PartialOrd for OrdDist {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdDist {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.0.total_cmp(&self.0) // min-heap ordering
+    }
+}
+
+/// Level-weighted Dijkstra distance from transition seam seeds.
+/// Edge traversal cost across `(u, v)` is `1.0 / 2^(min(lvl_u, lvl_v).min(10))`:
+/// at `L=0` distance `<= 6.0` is `<= 6` coarse rings (strictly inside regional frame),
+/// while at `L=1` it reaches `12` rings and at `L=2` it reaches `24` rings.
+pub(super) fn weighted_transition_distances(
+    vertex_neighbors: &[Vec<usize>],
+    site_delivered_level: &[Option<usize>],
+    seeds: impl IntoIterator<Item = usize>,
+    max_dist: f64,
+) -> Vec<f64> {
+    let n = vertex_neighbors.len();
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap = std::collections::BinaryHeap::new();
+    for s in seeds {
+        if s < n && dist[s] > 0.0 {
+            dist[s] = 0.0;
+            heap.push((OrdDist(0.0), s));
+        }
+    }
+    while let Some((OrdDist(d), u)) = heap.pop() {
+        if d > dist[u] || d >= max_dist {
+            continue;
+        }
+        let lu = site_delivered_level.get(u).copied().flatten().unwrap_or(0);
+        for &v in &vertex_neighbors[u] {
+            if v >= n {
+                continue;
+            }
+            let lv = site_delivered_level.get(v).copied().flatten().unwrap_or(0);
+            let min_l = lu.min(lv).min(10);
+            let step = 1.0_f64 / (1usize << min_l) as f64;
+            let nd = d + step;
+            if nd <= max_dist && nd + 1.0e-12 < dist[v] {
+                dist[v] = nd;
+                heap.push((OrdDist(nd), v));
+            }
+        }
+    }
+    dist
+}
+
+fn collect_transition_band_active_sites(
+    cache: &DualMeshCache,
+    edge_sites: &BTreeSet<usize>,
+    fixed_sites: &BTreeSet<usize>,
+    vertex_faces: &[Vec<usize>],
+    vertex_neighbors: &[Vec<usize>],
+    site_delivered_level: &[Option<usize>],
+) -> Vec<usize> {
+    let n_verts = vertex_faces.len();
+    let mut seeds = Vec::new();
+    for u in 0..n_verts {
+        if edge_sites.contains(&u) || vertex_faces[u].is_empty() {
+            continue;
+        }
+        let u_lvl = site_delivered_level.get(u).copied().flatten();
+        // Seed only true coarsening-transition sites (degree >= 7 or delivered-level
+        // seam), never far-field uniform icosahedron pentagons.
+        let is_transition_seed = vertex_neighbors[u].len() >= 7
+            || vertex_neighbors[u]
+                .iter()
+                .any(|&nb| site_delivered_level.get(nb).copied().flatten() != u_lvl);
+        if is_transition_seed {
+            seeds.push(u);
+        }
+    }
+    let dist = weighted_transition_distances(
+        vertex_neighbors,
+        site_delivered_level,
+        seeds,
+        MAX_WEIGHTED_BAND_DISTANCE,
+    );
+    let mut band = Vec::new();
+    for (u, &d) in dist.iter().enumerate() {
+        if d <= MAX_WEIGHTED_BAND_DISTANCE
+            && !fixed_sites.contains(&u)
+            && !edge_sites.contains(&u)
+            && !vertex_faces[u].is_empty()
+            && !cache.cell_faces[u].is_empty()
+        {
+            band.push(u);
+        }
+    }
+    band
+}
+
+fn diffuse_log_h(
+    verts: &[CartesianPoint],
+    vertex_neighbors: &[Vec<usize>],
+    active: &[usize],
+    iters: usize,
+) -> Vec<f64> {
+    let n_verts = verts.len();
+    let mut log_h = vec![0.0_f64; n_verts];
+    let mut has_h = vec![false; n_verts];
+    for u in 0..n_verts {
+        if vertex_neighbors[u].is_empty() {
+            continue;
+        }
+        let pu = verts[u];
+        let mut sum = 0.0_f64;
+        let mut cnt = 0usize;
+        for &nb in &vertex_neighbors[u] {
+            let d = arc_length_unit_sphere(pu, verts[nb]);
+            if d.is_finite() && d > 0.0 {
+                sum += d;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            log_h[u] = (sum / cnt as f64).ln();
+            has_h[u] = true;
+        }
+    }
+    for _ in 0..iters {
+        for &u in active {
+            if !has_h[u] {
+                continue;
+            }
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for &nb in &vertex_neighbors[u] {
+                if has_h[nb] {
+                    sum += log_h[nb];
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                log_h[u] = 0.2 * log_h[u] + 0.8 * (sum / cnt as f64);
+            }
+        }
+    }
+    log_h.iter().map(|v| v.exp()).collect()
+}
+
+fn tri_angles_and_orientation_ok(
+    a: CartesianPoint,
+    b: CartesianPoint,
+    c: CartesianPoint,
+    lo_deg: f64,
+    hi_deg: f64,
+) -> Option<(f64, f64)> {
+    let orient = dot(a, cross(b, c));
+    if !orient.is_finite() || orient <= 0.0 {
+        return None;
+    }
+    let ang = |p: CartesianPoint, q: CartesianPoint, r: CartesianPoint| -> Option<f64> {
+        let u = normalized_point(cross(p, q))?;
+        let v = normalized_point(cross(p, r))?;
+        Some(dot(u, v).clamp(-1.0, 1.0).acos().to_degrees())
+    };
+    let a0 = ang(a, b, c)?;
+    let a1 = ang(b, c, a)?;
+    let a2 = ang(c, a, b)?;
+    let mn = a0.min(a1).min(a2);
+    let mx = a0.max(a1).max(a2);
+    if mn < lo_deg || mx > hi_deg {
+        return None;
+    }
+    Some((mn, mx))
+}
+
+/// Certificate-guarded spherical Delaunay `5-7` edge flips inside the active
+/// transition band. Preserves vertex degrees in `{5, 6, 7}`, `max_adjacent_level_delta <= 1`,
+/// positive outward orientation, and the internal angle window `[lo_guard, hi_guard]`.
+#[allow(clippy::too_many_arguments)]
+fn flip_transition_edges_in_band(
+    mesh: &mut MeshState,
+    active_set: &[bool],
+    edge_sites: &BTreeSet<usize>,
+    fixed_sites: &BTreeSet<usize>,
+    vertex_neighbors: &[Vec<usize>],
+    site_delivered_level: &[Option<usize>],
+    lo_guard: f64,
+    hi_guard: f64,
+    certify: &mut DualCertifyFn<'_>,
+) -> usize {
+    let verts = mesh.vertices();
+    let tris = mesh.triangles();
+    let nbrs = mesh.neighbours();
+    let mut candidates: Vec<(i64, usize, usize, usize, usize)> = Vec::new();
+    let mut seen_edges = BTreeSet::new();
+
+    for face_a in mesh.active_triangle_slots() {
+        let tri_a = tris[face_a];
+        for corner_a in 0..3 {
+            let v_opp_a = tri_a[corner_a];
+            let u = tri_a[(corner_a + 1) % 3];
+            let v = tri_a[(corner_a + 2) % 3];
+            let key = (u.min(v), u.max(v));
+            if !seen_edges.insert(key) {
+                continue;
+            }
+            let face_b = nbrs[face_a][corner_a];
+            if face_b == 0 || face_b == face_a || !mesh.is_triangle_live(face_b) {
+                continue;
+            }
+            let Some(corner_b) = (0..3).find(|&c| nbrs[face_b][c] == face_a) else {
+                continue;
+            };
+            let tri_b = tris[face_b];
+            if tri_b[(corner_b + 1) % 3] != v || tri_b[(corner_b + 2) % 3] != u {
+                continue;
+            }
+            let v_opp_b = tri_b[corner_b];
+            if ![u, v, v_opp_a, v_opp_b].iter().all(|&s| {
+                s < active_set.len()
+                    && active_set[s]
+                    && !fixed_sites.contains(&s)
+                    && !edge_sites.contains(&s)
+            }) {
+                continue;
+            }
+            if let (Some(la), Some(lb)) = (
+                site_delivered_level.get(v_opp_a).copied().flatten(),
+                site_delivered_level.get(v_opp_b).copied().flatten(),
+            ) {
+                if la.abs_diff(lb) > 1 {
+                    continue;
+                }
+            }
+            // Degree guard: keep all vertex degrees strictly in {5, 6, 7}.
+            let deg_u = vertex_neighbors[u].len();
+            let deg_v = vertex_neighbors[v].len();
+            let deg_a = vertex_neighbors[v_opp_a].len();
+            let deg_b = vertex_neighbors[v_opp_b].len();
+            if deg_u < 6 || deg_v < 6 || deg_a > 6 || deg_b > 6 {
+                continue;
+            }
+            if vertex_neighbors[v_opp_a].contains(&v_opp_b) {
+                continue;
+            }
+            let (Some((omin_a, omax_a)), Some((omin_b, omax_b))) = (
+                tri_angles_and_orientation_ok(verts[v_opp_a], verts[u], verts[v], 0.0, 180.0),
+                tri_angles_and_orientation_ok(verts[v_opp_b], verts[v], verts[u], 0.0, 180.0),
+            ) else {
+                continue;
+            };
+            let old_min = omin_a.min(omin_b);
+            let old_max = omax_a.max(omax_b);
+            let (Some((nmin_a, nmax_a)), Some((nmin_b, nmax_b))) = (
+                tri_angles_and_orientation_ok(
+                    verts[v_opp_a],
+                    verts[u],
+                    verts[v_opp_b],
+                    lo_guard,
+                    hi_guard,
+                ),
+                tri_angles_and_orientation_ok(
+                    verts[v_opp_b],
+                    verts[v],
+                    verts[v_opp_a],
+                    lo_guard,
+                    hi_guard,
+                ),
+            ) else {
+                continue;
+            };
+            let new_min = nmin_a.min(nmin_b);
+            let new_max = nmax_a.max(nmax_b);
+            let improves = new_min > old_min + 0.5
+                || (new_max < old_max - 1.0 && new_min >= old_min - 0.5);
+            if !improves {
+                continue;
+            }
+            let score = (new_min - old_min) + 0.5 * (old_max - new_max);
+            let q = (score * 1.0e6).round() as i64;
+            candidates.push((q, key.0, key.1, face_a, corner_a));
+        }
+    }
+
+    if candidates.is_empty() {
+        return 0;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut used = vec![false; active_set.len()];
+    let mut accepted_flips = 0usize;
+    for (_, _, _, face_a, corner_a) in candidates {
+        let tri_a = mesh.triangles()[face_a];
+        let v_opp_a = tri_a[corner_a];
+        let u = tri_a[(corner_a + 1) % 3];
+        let v = tri_a[(corner_a + 2) % 3];
+        let face_b = mesh.neighbours()[face_a][corner_a];
+        let Some(corner_b) = (0..3).find(|&c| mesh.neighbours()[face_b][c] == face_a) else {
+            continue;
+        };
+        let v_opp_b = mesh.triangles()[face_b][corner_b];
+        if used[u] || used[v] || used[v_opp_a] || used[v_opp_b] {
+            continue;
+        }
+        let seed: BTreeSet<usize> = [face_a, face_b].into_iter().collect();
+        let patch = mesh.snapshot_around(&seed);
+        if mesh.flip_edge(face_a, corner_a).is_ok() {
+            if certify(mesh, &[face_a, face_b]).is_ok() {
+                used[u] = true;
+                used[v] = true;
+                used[v_opp_a] = true;
+                used[v_opp_b] = true;
+                accepted_flips += 1;
+            } else {
+                let _ = mesh.restore_patch(patch);
+            }
+        }
+    }
+    accepted_flips
+}
+
+/// Stage A (v5): Interleaved macro-cycles combining wide-band diffused `log_h`
+/// OLAM-2cos spring sweeps, density-weighted `Hybrid HR95 + SCVT` sweeps, and
+/// certificate-guarded spherical Delaunay `5-7` edge flips.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn relax_transition_zones_whole_mesh(
+    mesh: &mut MeshState,
+    edge_sites: &BTreeSet<usize>,
+    fixed_sites: &BTreeSet<usize>,
+    site_delivered_level: &[Option<usize>],
+    contract: AngleContractId,
+    macro_cycles: usize,
+    spring_iters: usize,
+    cvt_iters: usize,
+    allow_flips: bool,
+    step_scale: f64,
+    timing_enabled: bool,
+    certify: &mut DualCertifyFn<'_>,
+) -> (usize, usize) {
+    if macro_cycles == 0 || (spring_iters == 0 && cvt_iters == 0 && !allow_flips) {
+        return (0, 0);
+    }
+    let started = Instant::now();
+    let n_verts = mesh.vertices().len();
+    let (mut site_seed, mut vertex_faces, mut vertex_neighbors) = build_site_topology(mesh);
+    let Some(mut cache) = DualMeshCache::build(mesh, &site_seed, edge_sites) else {
+        return (0, 0);
+    };
+
+    let mut active = collect_transition_band_active_sites(
+        &cache,
+        edge_sites,
+        fixed_sites,
+        &vertex_faces,
+        &vertex_neighbors,
+        site_delivered_level,
+    );
+    if active.is_empty() {
+        return (0, 0);
+    }
+    let mut active_set = vec![false; n_verts];
+    for &u in &active {
+        active_set[u] = true;
+    }
+
+    let initial_positions = mesh.vertices().to_vec();
+    let initial_scales: Vec<f64> = (0..n_verts)
+        .into_par_iter()
+        .map(|u| local_vertex_edge_scale(mesh, u, &vertex_faces[u]).unwrap_or(0.0))
+        .collect();
+    let (lo_guard, hi_guard) = relax_angle_guards(contract);
+    let max_disp_factor = 3.5 * step_scale;
+    let mut spring_moves = 0usize;
+    let mut cvt_moves = 0usize;
+    let mut flip_count = 0usize;
+    let mut checkpoint = initial_positions.clone();
+    let mut forces = vec![CartesianPoint::new(0.0, 0.0, 0.0); n_verts];
+    let mut wsums = vec![0.0_f64; n_verts];
+    let mut corners_buf = Vec::with_capacity(16);
+
+    for _cycle in 0..macro_cycles {
+        let target_h =
+            diffuse_log_h(mesh.vertices(), &vertex_neighbors, &active, 300);
+
+        // Sub-stage A1: Smooth-target OLAM-2cos spring sweeps.
+        if spring_iters > 0 {
+            let spring_edges = build_interior_spring_edges(mesh);
+            let spring_aff_faces = collect_changed_faces(&active, &vertex_faces);
+            let target_dc: Vec<f64> = spring_edges
+                .iter()
+                .map(|&(u, v, _, _)| (target_h[u] * target_h[v]).sqrt())
+                .collect();
+
+            for iter in 0..spring_iters {
+                forces.fill(CartesianPoint::new(0.0, 0.0, 0.0));
+                wsums.fill(0.0);
+                let verts = mesh.vertices();
+                for (&(u, v, opp0, opp1), &t_dc) in spring_edges.iter().zip(&target_dc) {
+                    let p0 = verts[u];
+                    let p1 = verts[v];
+                    let dvec = add_points(p1, scale_point(p0, -1.0));
+                    let chord = magnitude(dvec);
+                    let el = arc_length_unit_sphere(p0, p1);
+                    if !chord.is_finite() || chord <= 1.0e-12 || !el.is_finite() || el <= 1.0e-12 {
+                        continue;
+                    }
+                    let (Some(c0), Some(c1)) = (
+                        cos_angle_at_apex(verts[opp0], p0, p1),
+                        cos_angle_at_apex(verts[opp1], p0, p1),
+                    ) else {
+                        continue;
+                    };
+                    let w_e = (2.0 * (c0 + c1)).clamp(0.1, 2.0);
+                    let fe = scale_point(dvec, w_e * (el - t_dc) / chord);
+                    forces[u] = add_points(forces[u], fe);
+                    forces[v] = add_points(forces[v], scale_point(fe, -1.0));
+                    wsums[u] += w_e;
+                    wsums[v] += w_e;
+                }
+                let mut iter_moves = 0usize;
+                for &u in &active {
+                    if wsums[u] <= 1.0e-12 {
+                        continue;
+                    }
+                    let old_p = mesh.vertices()[u];
+                    let raw = scale_point(forces[u], 1.0 / wsums[u]);
+                    let step_v = add_points(raw, scale_point(old_p, -dot(raw, old_p)));
+                    if !magnitude(step_v).is_finite() || magnitude(step_v) <= 1.0e-14 {
+                        continue;
+                    }
+                    let max_disp = max_disp_factor * initial_scales[u];
+                    let mut alpha = 0.6 * step_scale;
+                    let mut accepted = false;
+                    for _ in 0..5 {
+                        if let Some(cand) =
+                            normalized_point(add_points(old_p, scale_point(step_v, alpha)))
+                        {
+                            let disp = arc_length_unit_sphere(initial_positions[u], cand);
+                            if disp.is_finite() && disp <= max_disp {
+                                mesh.move_vertex(u, cand);
+                                if angle_range(mesh, vertex_faces[u].iter().copied())
+                                    .is_some_and(|(mn, mx)| mn >= lo_guard && mx <= hi_guard)
+                                {
+                                    accepted = true;
+                                    iter_moves += 1;
+                                    break;
+                                }
+                            }
+                        }
+                        alpha *= 0.5;
+                    }
+                    if !accepted {
+                        mesh.move_vertex(u, old_p);
+                    }
+                }
+                spring_moves += iter_moves;
+                let need_cert = (iter + 1) % 10 == 0 || iter + 1 == spring_iters || iter_moves == 0;
+                if need_cert {
+                    if certify_or_damp_relaxation(
+                        mesh,
+                        &active,
+                        &checkpoint,
+                        &spring_aff_faces,
+                        lo_guard,
+                        hi_guard,
+                        certify,
+                    ) {
+                        checkpoint.copy_from_slice(mesh.vertices());
+                    } else {
+                        break;
+                    }
+                }
+                if iter_moves == 0 {
+                    break;
+                }
+            }
+        }
+
+        // Sub-stage A2: Density-weighted hybrid HR95 + spherical CVT sweeps.
+        if cvt_iters > 0 {
+            let cvt_aff_faces = collect_changed_faces(&active, &vertex_faces);
+            let interior_edges = build_interior_face_edges(mesh);
+            for iter in 0..cvt_iters {
+                let verts = mesh.vertices().to_vec();
+                let face_cc: Vec<Option<CartesianPoint>> = cache
+                    .triangles
+                    .par_iter()
+                    .map(|&tri| {
+                        if tri[0] == 0 || tri[1] == 0 || tri[2] == 0 {
+                            None
+                        } else {
+                            triangle_circumcenter(&verts, tri)
+                        }
+                    })
+                    .collect();
+                let hr_grad = earthmesh_mesh::compute_hr95_energy_and_gradients(
+                    &verts,
+                    &cache.triangles,
+                    &interior_edges,
+                    None,
+                )
+                .map(|(_, g)| g);
+                let mut iter_moves = 0usize;
+                for &u in &active {
+                    let old_p = mesh.vertices()[u];
+                    corners_buf.clear();
+                    let mut ok = true;
+                    for &f in &cache.cell_faces[u] {
+                        match face_cc.get(f).copied().flatten() {
+                            Some(cc) => corners_buf.push(cc),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let Some(centroid) = spherical_voronoi_centroid(old_p, &corners_buf) else {
+                        continue;
+                    };
+                    let max_disp = max_disp_factor * initial_scales[u];
+                    let raw_cvt = add_points(centroid, scale_point(old_p, -1.0));
+                    let v_cvt = add_points(raw_cvt, scale_point(old_p, -dot(raw_cvt, old_p)));
+                    let cvt_mag = magnitude(v_cvt);
+                    let hybrid_dir = hr_grad.as_ref().and_then(|g| {
+                        let g_u = g[u];
+                        let v_hr_raw = scale_point(g_u, -1.0);
+                        let v_hr =
+                            add_points(v_hr_raw, scale_point(old_p, -dot(v_hr_raw, old_p)));
+                        let hr_mag = magnitude(v_hr);
+                        if !hr_mag.is_finite() || hr_mag <= 1.0e-14 {
+                            return None;
+                        }
+                        let cap = (0.35 * cvt_mag).min(0.15 * initial_scales[u]);
+                        let scaled_hr = if hr_mag > cap && cap > 0.0 {
+                            scale_point(v_hr, cap / hr_mag)
+                        } else {
+                            v_hr
+                        };
+                        Some(add_points(v_cvt, scale_point(scaled_hr, 0.35)))
+                    });
+                    let mut accepted = false;
+                    'dir_loop: for dir_opt in [hybrid_dir, Some(v_cvt)] {
+                        let Some(step_dir) = dir_opt else {
+                            continue;
+                        };
+                        let mut alpha = 0.7 * step_scale;
+                        for _ in 0..5 {
+                            if let Some(cand) =
+                                normalized_point(add_points(old_p, scale_point(step_dir, alpha)))
+                            {
+                                let disp = arc_length_unit_sphere(initial_positions[u], cand);
+                                if disp.is_finite() && disp <= max_disp {
+                                    mesh.move_vertex(u, cand);
+                                    if angle_range(mesh, vertex_faces[u].iter().copied())
+                                        .is_some_and(|(mn, mx)| mn >= lo_guard && mx <= hi_guard)
+                                    {
+                                        accepted = true;
+                                        iter_moves += 1;
+                                        break 'dir_loop;
+                                    }
+                                }
+                            }
+                            alpha *= 0.5;
+                        }
+                    }
+                    if !accepted {
+                        mesh.move_vertex(u, old_p);
+                    }
+                }
+                cvt_moves += iter_moves;
+                let need_cert = (iter + 1) % 5 == 0 || iter + 1 == cvt_iters || iter_moves == 0;
+                if need_cert {
+                    if certify_or_damp_relaxation(
+                        mesh,
+                        &active,
+                        &checkpoint,
+                        &cvt_aff_faces,
+                        lo_guard,
+                        hi_guard,
+                        certify,
+                    ) {
+                        checkpoint.copy_from_slice(mesh.vertices());
+                    } else {
+                        break;
+                    }
+                }
+                if iter_moves == 0 {
+                    break;
+                }
+            }
+        }
+
+        // Sub-stage A3: Certificate-guarded spherical Delaunay 5-7 edge flips.
+        if allow_flips {
+            let mut cycle_flips = 0usize;
+            for _pass in 0..2 {
+                let f = flip_transition_edges_in_band(
+                    mesh,
+                    &active_set,
+                    edge_sites,
+                    fixed_sites,
+                    &vertex_neighbors,
+                    site_delivered_level,
+                    lo_guard,
+                    hi_guard,
+                    certify,
+                );
+                if f == 0 {
+                    break;
+                }
+                cycle_flips += f;
+                (site_seed, vertex_faces, vertex_neighbors) = build_site_topology(mesh);
+                if let Some(new_cache) = DualMeshCache::build(mesh, &site_seed, edge_sites) {
+                    cache = new_cache;
+                } else {
+                    break;
+                }
+            }
+            if cycle_flips > 0 {
+                flip_count += cycle_flips;
+                checkpoint.copy_from_slice(mesh.vertices());
+                // Refresh active band on updated topology while staying within budget.
+                active = collect_transition_band_active_sites(
+                    &cache,
+                    edge_sites,
+                    fixed_sites,
+                    &vertex_faces,
+                    &vertex_neighbors,
+                    site_delivered_level,
+                );
+                active_set.fill(false);
+                for &u in &active {
+                    active_set[u] = true;
+                }
+            }
+        }
+    }
+
+    // Final settling: 15 gentle unweighted hybrid HR95 + CVT sweeps.
+    if macro_cycles > 0 && cvt_iters > 0 && !active.is_empty() {
+        let cvt_aff_faces = collect_changed_faces(&active, &vertex_faces);
+        let interior_edges = build_interior_face_edges(mesh);
+        for iter in 0..15 {
+            let verts = mesh.vertices().to_vec();
+            let face_cc: Vec<Option<CartesianPoint>> = cache
+                .triangles
+                .par_iter()
+                .map(|&tri| {
+                    if tri[0] == 0 || tri[1] == 0 || tri[2] == 0 {
+                        None
+                    } else {
+                        triangle_circumcenter(&verts, tri)
+                    }
+                })
+                .collect();
+            let hr_grad = earthmesh_mesh::compute_hr95_energy_and_gradients(
+                &verts,
+                &cache.triangles,
+                &interior_edges,
+                None,
+            )
+            .map(|(_, g)| g);
+            let mut iter_moves = 0usize;
+            for &u in &active {
+                let old_p = mesh.vertices()[u];
+                corners_buf.clear();
+                let mut ok = true;
+                for &f in &cache.cell_faces[u] {
+                    match face_cc.get(f).copied().flatten() {
+                        Some(cc) => corners_buf.push(cc),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let Some(centroid) = spherical_voronoi_centroid(old_p, &corners_buf) else {
+                    continue;
+                };
+                let raw_cvt = add_points(centroid, scale_point(old_p, -1.0));
+                let v_cvt = add_points(raw_cvt, scale_point(old_p, -dot(raw_cvt, old_p)));
+                let cvt_mag = magnitude(v_cvt);
+                let hybrid_dir = hr_grad.as_ref().and_then(|g| {
+                    let g_u = g[u];
+                    let v_hr_raw = scale_point(g_u, -1.0);
+                    let v_hr = add_points(v_hr_raw, scale_point(old_p, -dot(v_hr_raw, old_p)));
+                    let hr_mag = magnitude(v_hr);
+                    if !hr_mag.is_finite() || hr_mag <= 1.0e-14 {
+                        return None;
+                    }
+                    let cap = (0.35 * cvt_mag).min(0.15 * initial_scales[u]);
+                    let scaled_hr = if hr_mag > cap && cap > 0.0 {
+                        scale_point(v_hr, cap / hr_mag)
+                    } else {
+                        v_hr
+                    };
+                    Some(add_points(v_cvt, scale_point(scaled_hr, 0.35)))
+                });
+                let mut accepted = false;
+                'settle_dir: for dir_opt in [hybrid_dir, Some(v_cvt)] {
+                    let Some(step_dir) = dir_opt else {
+                        continue;
+                    };
+                    let mut alpha = 0.6 * step_scale;
+                    for _ in 0..5 {
+                        if let Some(cand) =
+                            normalized_point(add_points(old_p, scale_point(step_dir, alpha)))
+                        {
+                            mesh.move_vertex(u, cand);
+                            if angle_range(mesh, vertex_faces[u].iter().copied())
+                                .is_some_and(|(mn, mx)| mn >= lo_guard && mx <= hi_guard)
+                            {
+                                accepted = true;
+                                iter_moves += 1;
+                                break 'settle_dir;
+                            }
+                        }
+                        alpha *= 0.5;
+                    }
+                }
+                if !accepted {
+                    mesh.move_vertex(u, old_p);
+                }
+            }
+            cvt_moves += iter_moves;
+            if (iter + 1) % 5 == 0 || iter + 1 == 15 || iter_moves == 0 {
+                if certify_or_damp_relaxation(
+                    mesh,
+                    &active,
+                    &checkpoint,
+                    &cvt_aff_faces,
+                    lo_guard,
+                    hi_guard,
+                    certify,
+                ) {
+                    checkpoint.copy_from_slice(mesh.vertices());
+                } else {
+                    break;
+                }
+            }
+            if iter_moves == 0 {
+                break;
+            }
+        }
+    }
+
+    let total_moves = spring_moves + cvt_moves;
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_cli: cmrc_detail phase=relax_transition_zones active={} spring_moves={} cvt_moves={} flips={} elapsed_ms={}",
+            active.len(),
+            spring_moves,
+            cvt_moves,
+            flip_count,
+            started.elapsed().as_millis()
+        );
+    }
+    (total_moves, flip_count)
+}
+
+fn build_interior_face_edges(mesh: &MeshState) -> Vec<(usize, usize, usize, usize)> {
+    let mut by_edge: BTreeMap<(usize, usize), [Option<usize>; 2]> = BTreeMap::new();
+    for face in mesh.active_triangle_slots() {
+        let tri = mesh.triangles()[face];
+        for corner in 0..3 {
+            let a = tri[(corner + 1) % 3];
+            let b = tri[(corner + 2) % 3];
+            let key = if a < b { (a, b) } else { (b, a) };
+            let entry = by_edge.entry(key).or_insert([None, None]);
+            if entry[0].is_none() {
+                entry[0] = Some(face);
+            } else if entry[1].is_none() {
+                entry[1] = Some(face);
+            }
+        }
+    }
+    by_edge
+        .into_iter()
+        .filter_map(|((c0, c1), faces)| Some((c0, c1, faces[0]?, faces[1]?)))
+        .collect()
+}
+
+fn local_hr_rms(
+    verts: &[CartesianPoint],
+    edges: &[(usize, usize, usize, usize)],
+    get_cc: impl Fn(usize) -> Option<CartesianPoint>,
+) -> Option<f64> {
+    if edges.is_empty() {
+        return Some(0.0);
+    }
+    let mut sum_sq = 0.0_f64;
+    for &(c0, c1, f0, f1) in edges {
+        let e_mid = normalized_point(add_points(verts[c0], verts[c1]))?;
+        let cc0 = get_cc(f0)?;
+        let cc1 = get_cc(f1)?;
+        let v_mid = normalized_point(add_points(cc0, cc1))?;
+        let dv = arc_length_unit_sphere(cc0, cc1);
+        if !dv.is_finite() || dv <= 1.0e-15 {
+            return None;
+        }
+        let s = arc_length_unit_sphere(e_mid, v_mid) / dv;
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / edges.len() as f64).sqrt();
+    rms.is_finite().then_some(rms)
+}
+
+fn eval_cell_ratio_cv_area_cvt(
+    site_pt: CartesianPoint,
+    faces: &[usize],
+    get_cc: impl Fn(usize) -> Option<CartesianPoint>,
+) -> Option<(f64, f64, f64, f64)> {
+    let p0 = normalized_point(site_pt)?;
+    let n = faces.len();
+    if n < 3 {
+        return None;
+    }
+    let mut stack = [CartesianPoint::new(0.0, 0.0, 0.0); 16];
+    let mut heap = Vec::new();
+    let corners: &[CartesianPoint] = if n <= 16 {
+        for (dst, &f) in stack[..n].iter_mut().zip(faces) {
+            *dst = get_cc(f)?;
+        }
+        &stack[..n]
+    } else {
+        heap.reserve(n);
+        for &f in faces {
+            heap.push(get_cc(f)?);
+        }
+        &heap
+    };
+    let (ratio, cv, area, _) = voronoi_metrics_and_area_from_corners(p0, corners, None)?;
+    let centroid = spherical_voronoi_centroid(p0, corners)?;
+    let cvt_off = arc_length_unit_sphere(p0, centroid) / area.sqrt();
+    Some((ratio, cv, area, cvt_off))
+}
+
+/// Stage C: Strictly-guarded Gauss-Seidel spherical CVT polish.
+/// Accepts a single-vertex move only if angles, aspect ratio, edge CV, and
+/// adjacent resolution ratio stay strictly within safe bounds and non-worsening,
+/// and centroid offset of the moved site strictly decreases.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn polish_cvt_strict_whole_mesh(
+    mesh: &mut MeshState,
+    edge_sites: &BTreeSet<usize>,
+    fixed_sites: &BTreeSet<usize>,
+    site_delivered_level: &[Option<usize>],
+    contract: AngleContractId,
+    thresholds: &QualityThresholds,
+    adj_cap: f64,
+    timing_enabled: bool,
+    certify: &mut DualCertifyFn<'_>,
+) -> usize {
+    let started = Instant::now();
+    let n_verts = mesh.vertices().len();
+    let (site_seed, vertex_faces, vertex_neighbors) = build_site_topology(mesh);
+    let Some(cache) = DualMeshCache::build(mesh, &site_seed, edge_sites) else {
+        return 0;
+    };
+    let cvt_active = collect_transition_band_active_sites(
+        &cache,
+        edge_sites,
+        fixed_sites,
+        &vertex_faces,
+        &vertex_neighbors,
+        site_delivered_level,
+    );
+    if cvt_active.is_empty() {
+        return 0;
+    }
+
+    let window = AngleContract::for_id(contract).internal;
+    let lo_ang = window.minimum_degrees + 0.005;
+    let hi_ang = window.maximum_degrees - 0.005;
+    let ratio_soft = thresholds.aspect_ratio_warn * 0.985;
+    let cv_soft = thresholds.cell_edge_cv_warn * 0.985;
+    let sweep_faces = collect_changed_faces(&cvt_active, &vertex_faces);
+    let mut total_moves = 0usize;
+
+    // Precompute incident cells, adjacent neighbor cells, and incident interior edges per site.
+    let all_face_edges = build_interior_face_edges(mesh);
+    let mut vert_inc_edges: Vec<Vec<(usize, usize, usize, usize)>> = vec![Vec::new(); n_verts];
+    for &(c0, c1, f0, f1) in &all_face_edges {
+        vert_inc_edges[c0].push((c0, c1, f0, f1));
+        vert_inc_edges[c1].push((c0, c1, f0, f1));
+    }
+    let mut site_aff_cells: Vec<Vec<usize>> = Vec::with_capacity(cvt_active.len());
+    let mut site_adj_pairs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(cvt_active.len());
+    for &u in &cvt_active {
+        let mut cells_set = BTreeSet::new();
+        for &f in &vertex_faces[u] {
+            for s in cache.triangles[f] {
+                if !cache.cell_faces[s].is_empty() {
+                    cells_set.insert(s);
+                }
+            }
+        }
+        let cells: Vec<usize> = cells_set.iter().copied().collect();
+        let mut seen = BTreeSet::new();
+        let mut pairs = Vec::new();
+        for &s in &cells {
+            for &nb in &vertex_neighbors[s] {
+                if cache.cell_faces[nb].is_empty() || !seen.insert((s.min(nb), s.max(nb))) {
+                    continue;
+                }
+                pairs.push((s, nb));
+            }
+        }
+        site_aff_cells.push(cells);
+        site_adj_pairs.push(pairs);
+    }
+
+    let mut face_cc_buf: Vec<(usize, CartesianPoint)> = Vec::with_capacity(16);
+    let mut cur_area_map: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut new_area_map: BTreeMap<usize, f64> = BTreeMap::new();
+
+    for _sweep in 0..30 {
+        let sweep_orig: Vec<CartesianPoint> =
+            cvt_active.iter().map(|&u| mesh.vertices()[u]).collect();
+        let verts_snapshot = mesh.vertices().to_vec();
+        let mut face_cc: Vec<Option<CartesianPoint>> = cache
+            .triangles
+            .par_iter()
+            .map(|&tri| {
+                if tri[0] == 0 || tri[1] == 0 || tri[2] == 0 {
+                    None
+                } else {
+                    triangle_circumcenter(&verts_snapshot, tri)
+                }
+            })
+            .collect();
+        let mut cell_areas: Vec<Option<f64>> = (0..n_verts)
+            .into_par_iter()
+            .map(|s| {
+                if cache.cell_faces[s].is_empty() {
+                    return None;
+                }
+                let (_, _, area, _) = eval_cell_from_faces(
+                    verts_snapshot[s],
+                    &cache.cell_faces[s],
+                    None,
+                    |f| face_cc.get(f).copied().flatten(),
+                )?;
+                Some(area)
+            })
+            .collect();
+        let sweep_hr_grad = earthmesh_mesh::compute_hr95_energy_and_gradients(
+            &verts_snapshot,
+            &cache.triangles,
+            &all_face_edges,
+            None,
+        )
+        .map(|(_, g)| g);
+
+        let mut sweep_moves = 0usize;
+        let mut run_one = |mesh: &mut MeshState,
+                       face_cc: &mut [Option<CartesianPoint>],
+                       cell_areas: &mut [Option<f64>],
+                       idx: usize,
+                       require_local_cert: bool,
+                       certify: &mut DualCertifyFn<'_>|
+         -> bool {
+            let u = cvt_active[idx];
+            let old_p = mesh.vertices()[u];
+            let aff_cells = &site_aff_cells[idx];
+            let adj_pairs = &site_adj_pairs[idx];
+
+            let Some((old_ratio_u, old_cv_u, _, old_cvt_u)) = eval_cell_ratio_cv_area_cvt(
+                old_p,
+                &cache.cell_faces[u],
+                |f| face_cc.get(f).copied().flatten(),
+            ) else {
+                return false;
+            };
+            let _ = (old_ratio_u, old_cv_u);
+            let inc_edges_u = &vert_inc_edges[u];
+            let Some(old_hr_u) =
+                local_hr_rms(mesh.vertices(), inc_edges_u, |f| face_cc.get(f).copied().flatten())
+            else {
+                return false;
+            };
+            let old_obj_u = old_cvt_u * old_cvt_u + 0.25 * old_hr_u * old_hr_u;
+
+            // Compute current centroid and local HR95 tangent direction for u.
+            let mut corners_u = Vec::with_capacity(cache.cell_faces[u].len());
+            for &f in &cache.cell_faces[u] {
+                let Some(cc) = face_cc.get(f).copied().flatten() else {
+                    return false;
+                };
+                corners_u.push(cc);
+            }
+            let Some(centroid) = spherical_voronoi_centroid(old_p, &corners_u) else {
+                return false;
+            };
+            let raw_cvt = add_points(centroid, scale_point(old_p, -1.0));
+            let v_cvt = add_points(raw_cvt, scale_point(old_p, -dot(raw_cvt, old_p)));
+            let cvt_mag = magnitude(v_cvt);
+            let hybrid_dir = sweep_hr_grad.as_ref().and_then(|g| {
+                let g_u = g[u];
+                let v_hr_raw = scale_point(g_u, -1.0);
+                let v_hr = add_points(v_hr_raw, scale_point(old_p, -dot(v_hr_raw, old_p)));
+                let hr_mag = magnitude(v_hr);
+                if !hr_mag.is_finite() || hr_mag <= 1.0e-14 {
+                    return None;
+                }
+                let cap = 0.5 * cvt_mag.max(1.0e-6);
+                let scaled_hr = if hr_mag > cap {
+                    scale_point(v_hr, cap / hr_mag)
+                } else {
+                    v_hr
+                };
+                Some(add_points(v_cvt, scale_point(scaled_hr, 0.35)))
+            });
+
+            cur_area_map.clear();
+            let mut cur_caps: Vec<(usize, f64, f64)> = Vec::with_capacity(aff_cells.len());
+            for &s in aff_cells {
+                let Some((r, cv, area, _)) = eval_cell_from_faces(
+                    mesh.vertices()[s],
+                    &cache.cell_faces[s],
+                    None,
+                    |f| face_cc.get(f).copied().flatten(),
+                ) else {
+                    return false;
+                };
+                cur_area_map.insert(s, area);
+                cur_caps.push((s, r.max(ratio_soft), cv.max(cv_soft)));
+            }
+            let mut cur_max_adj = 1.0_f64;
+            for &(a, b) in adj_pairs {
+                let aa = cur_area_map
+                    .get(&a)
+                    .copied()
+                    .or_else(|| cell_areas[a]);
+                let ab = cur_area_map
+                    .get(&b)
+                    .copied()
+                    .or_else(|| cell_areas[b]);
+                if let (Some(aa), Some(ab)) = (aa, ab) {
+                    cur_max_adj = cur_max_adj.max((aa.max(ab) / aa.min(ab)).sqrt());
+                } else {
+                    return false;
+                }
+            }
+            let local_adj_limit = cur_max_adj.max(1.40).min(adj_cap);
+
+            for dir_opt in [hybrid_dir, Some(v_cvt)] {
+                let Some(step_dir) = dir_opt else {
+                    continue;
+                };
+                for &alpha in &[0.6_f64, 0.3, 0.15, 0.075, 0.035] {
+                    let Some(cand) =
+                        normalized_point(add_points(old_p, scale_point(step_dir, alpha)))
+                    else {
+                        continue;
+                    };
+                    mesh.move_vertex(u, cand);
+                    if !angle_range(mesh, vertex_faces[u].iter().copied())
+                        .is_some_and(|(mn, mx)| mn >= lo_ang && mx <= hi_ang)
+                    {
+                        continue;
+                    }
+                    let verts = mesh.vertices();
+                    face_cc_buf.clear();
+                    let mut cc_ok = true;
+                    for &f in &vertex_faces[u] {
+                        match triangle_circumcenter(verts, cache.triangles[f]) {
+                            Some(cc) => face_cc_buf.push((f, cc)),
+                            None => {
+                                cc_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !cc_ok {
+                        continue;
+                    }
+                    let get_cc = |f: usize| -> Option<CartesianPoint> {
+                        if let Some(&(_, cc)) = face_cc_buf.iter().find(|&&(lf, _)| lf == f) {
+                            Some(cc)
+                        } else {
+                            face_cc.get(f).copied().flatten()
+                        }
+                    };
+
+                    let Some((_, _, _, new_cvt_u)) =
+                        eval_cell_ratio_cv_area_cvt(cand, &cache.cell_faces[u], get_cc)
+                    else {
+                        continue;
+                    };
+                    if new_cvt_u > old_cvt_u + 1.0e-3 {
+                        continue;
+                    }
+                    let Some(new_hr_u) = local_hr_rms(verts, inc_edges_u, get_cc) else {
+                        continue;
+                    };
+                    let new_obj_u = new_cvt_u * new_cvt_u + 0.25 * new_hr_u * new_hr_u;
+                    if new_obj_u >= old_obj_u - 1.0e-5 {
+                        continue;
+                    }
+
+                    new_area_map.clear();
+                    let mut cells_ok = true;
+                    for &(s, r_cap, cv_cap) in &cur_caps {
+                        let Some((nr, ncv, narea, _)) =
+                            eval_cell_from_faces(verts[s], &cache.cell_faces[s], None, get_cc)
+                        else {
+                            cells_ok = false;
+                            break;
+                        };
+                        if nr > r_cap || ncv > cv_cap {
+                            cells_ok = false;
+                            break;
+                        }
+                        new_area_map.insert(s, narea);
+                    }
+                    if !cells_ok {
+                        continue;
+                    }
+                    let mut adj_ok = true;
+                    for &(a, b) in adj_pairs {
+                        let aa = new_area_map
+                            .get(&a)
+                            .copied()
+                            .or_else(|| cell_areas[a]);
+                        let ab = new_area_map
+                            .get(&b)
+                            .copied()
+                            .or_else(|| cell_areas[b]);
+                        let (Some(aa), Some(ab)) = (aa, ab) else {
+                            adj_ok = false;
+                            break;
+                        };
+                        let r = (aa.max(ab) / aa.min(ab)).sqrt();
+                        if r > local_adj_limit {
+                            adj_ok = false;
+                            break;
+                        }
+                    }
+                    if !adj_ok {
+                        continue;
+                    }
+                    if require_local_cert && certify(mesh, &vertex_faces[u]).is_err() {
+                        continue;
+                    }
+                    for &(f, cc) in &face_cc_buf {
+                        face_cc[f] = Some(cc);
+                    }
+                    for (&s, &a) in &new_area_map {
+                        cell_areas[s] = Some(a);
+                    }
+                    return true;
+                }
+            }
+            mesh.move_vertex(u, old_p);
+            false
+        };
+
+        for idx in 0..cvt_active.len() {
+            if run_one(mesh, &mut face_cc, &mut cell_areas, idx, false, certify) {
+                sweep_moves += 1;
+            }
+        }
+        if sweep_moves == 0 {
+            break;
+        }
+        if certify(mesh, &sweep_faces).is_ok() {
+            total_moves += sweep_moves;
+        } else {
+            let sweep_final: Vec<CartesianPoint> =
+                cvt_active.iter().map(|&u| mesh.vertices()[u]).collect();
+            let mut damped_ok = false;
+            for &t in &[0.5_f64, 0.25, 0.125] {
+                for ((&u, &op), &fp) in cvt_active.iter().zip(&sweep_orig).zip(&sweep_final) {
+                    if let Some(interp) =
+                        normalized_point(add_points(scale_point(op, 1.0 - t), scale_point(fp, t)))
+                    {
+                        mesh.move_vertex(u, interp);
+                    }
+                }
+                let angles_ok = angle_range(mesh, sweep_faces.iter().copied())
+                    .is_some_and(|(mn, mx)| mn >= lo_ang && mx <= hi_ang);
+                let quality_ok = angles_ok
+                    && dual_quality_summary(mesh, edge_sites, thresholds).is_some_and(|sum| {
+                        sum.ratio_warnings == 0
+                            && sum.cv_warnings == 0
+                            && sum.max_adj <= adj_cap
+                    });
+                if quality_ok && certify(mesh, &sweep_faces).is_ok() {
+                    total_moves += sweep_moves;
+                    damped_ok = true;
+                    break;
+                }
+            }
+            if !damped_ok {
+                for (&u, &p) in cvt_active.iter().zip(&sweep_orig) {
+                    mesh.move_vertex(u, p);
+                }
+                break;
+            }
+        }
+    }
+
+    if timing_enabled {
+        eprintln!(
+            "earthmesh_cli: cmrc_detail phase=polish_cvt_strict active={} accepted={} elapsed_ms={}",
+            cvt_active.len(),
+            total_moves,
+            started.elapsed().as_millis()
+        );
+    }
+    total_moves
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn repair_dual_edges_whole_mesh(
     mesh: &mut MeshState,
@@ -3232,6 +4684,51 @@ pub(super) fn repair_dual_edges_whole_mesh(
     contract: AngleContractId,
     thresholds: &QualityThresholds,
     timing_enabled: bool,
+    certify: &mut DualCertifyFn<'_>,
+) -> usize {
+    repair_dual_edges_whole_mesh_inner(
+        mesh,
+        edge_sites,
+        fixed_sites,
+        contract,
+        thresholds,
+        timing_enabled,
+        true,
+        certify,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn repair_dual_edges_post_relaxation(
+    mesh: &mut MeshState,
+    edge_sites: &BTreeSet<usize>,
+    fixed_sites: &BTreeSet<usize>,
+    contract: AngleContractId,
+    thresholds: &QualityThresholds,
+    timing_enabled: bool,
+    certify: &mut DualCertifyFn<'_>,
+) -> usize {
+    repair_dual_edges_whole_mesh_inner(
+        mesh,
+        edge_sites,
+        fixed_sites,
+        contract,
+        thresholds,
+        timing_enabled,
+        false,
+        certify,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repair_dual_edges_whole_mesh_inner(
+    mesh: &mut MeshState,
+    edge_sites: &BTreeSet<usize>,
+    fixed_sites: &BTreeSet<usize>,
+    contract: AngleContractId,
+    thresholds: &QualityThresholds,
+    timing_enabled: bool,
+    run_minimax_phase3: bool,
     certify: &mut DualCertifyFn<'_>,
 ) -> usize {
     let started = Instant::now();
@@ -3451,7 +4948,7 @@ pub(super) fn repair_dual_edges_whole_mesh(
             &is_edge,
         );
         let sweep_faces = collect_changed_faces(&movable, &vertex_faces);
-        for _sweep in 0..20 {
+        for _sweep in 0..30 {
             let sweep_orig: Vec<CartesianPoint> =
                 movable.iter().map(|&u| mesh.vertices()[u]).collect();
             let moves = run_dual_gs_sweep_cached(
@@ -3569,8 +5066,9 @@ pub(super) fn repair_dual_edges_whole_mesh(
 
         // Phase 3: Partition movable transition vertices into 3-hop-decoupled connected
         // components and run minimax L-BFGS to compress tail extremes without cross-region coupling.
-        let phase3_started = Instant::now();
-        let phase3_components = partition_movable_components(&movable, &vertex_neighbors, 3);
+        if run_minimax_phase3 {
+            let phase3_started = Instant::now();
+            let phase3_components = partition_movable_components(&movable, &vertex_neighbors, 3);
         if phase3_components.len() <= 1 {
             let all_aff_faces = collect_changed_faces(&movable, &vertex_faces);
             let all_aff_seeds = collect_changed_seeds(mesh, &all_aff_faces, &site_seed, edge_sites);
@@ -3894,7 +5392,8 @@ pub(super) fn repair_dual_edges_whole_mesh(
                 );
             }
         }
-        phase3_ms = phase3_started.elapsed().as_millis();
+            phase3_ms = phase3_started.elapsed().as_millis();
+        }
     }
 
     // Phase 4: Targeted unfreeze around any surviving shape warnings, allowing nearby
@@ -5963,5 +7462,151 @@ mod tests {
         {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn relax_transition_zones_preserves_angle_window_and_rolls_back_on_cert_reject() {
+        let mut grid = MotherGrid::generate(8).unwrap();
+        let topo = build_test_topology(&grid.mesh);
+        let contract = AngleContractId::DomainQuality38To82V1;
+        let (lo_guard, hi_guard) = relax_angle_guards(contract);
+        let n_verts = grid.mesh.vertices().len();
+        let mut levels = vec![Some(1usize); n_verts];
+        let edge_sites = BTreeSet::new();
+        let fixed_sites = BTreeSet::new();
+
+        // Perturb one interior vertex and mark a mixed-level seam so the transition band activates.
+        let target = grid
+            .mesh
+            .active_vertex_slots()
+            .find(|&v| topo.vertex_neighbors[v].len() == 6)
+            .unwrap();
+        levels[target] = Some(2);
+        let orig = grid.mesh.vertices()[target];
+        let nb0 = grid.mesh.vertices()[topo.vertex_neighbors[target][0]];
+        let shifted = normalized_point(add_points(
+            scale_point(orig, 0.85),
+            scale_point(nb0, 0.15),
+        ))
+        .unwrap();
+        grid.mesh.move_vertex(target, shifted);
+        let before = grid.mesh.vertices().to_vec();
+
+        // First: rejecting certifier must roll back every vertex bit-for-bit.
+        let mut reject_all = |_cand: &MeshState, _faces: &[usize]| -> Result<(), String> {
+            Err("reject all".into())
+        };
+        let mut rejected_mesh = grid.mesh.clone();
+        let _ = relax_transition_zones_whole_mesh(
+            &mut rejected_mesh,
+            &edge_sites,
+            &fixed_sites,
+            &levels,
+            contract,
+            1,
+            10,
+            5,
+            false,
+            1.0,
+            false,
+            &mut reject_all,
+        );
+        for (a, b) in rejected_mesh.vertices().iter().zip(&before) {
+            assert_eq!(a.x.to_bits(), b.x.to_bits());
+            assert_eq!(a.y.to_bits(), b.y.to_bits());
+            assert_eq!(a.z.to_bits(), b.z.to_bits());
+        }
+
+        // Second: accepting certifier preserves angle guard strictly and reduces perturbation.
+        let mut accept_all = |_cand: &MeshState, _faces: &[usize]| -> Result<(), String> { Ok(()) };
+        let (moves, _flips) = relax_transition_zones_whole_mesh(
+            &mut grid.mesh,
+            &edge_sites,
+            &fixed_sites,
+            &levels,
+            contract,
+            1,
+            15,
+            8,
+            false,
+            1.0,
+            false,
+            &mut accept_all,
+        );
+        assert!(moves > 0);
+        let all_faces: Vec<usize> = grid.mesh.active_triangle_slots().collect();
+        let (mn, mx) = angle_range(&grid.mesh, all_faces).unwrap();
+        assert!(
+            mn >= lo_guard && mx <= hi_guard,
+            "angles [{mn}, {mx}] outside [{lo_guard}, {hi_guard}]"
+        );
+        let dist_before = arc_length_unit_sphere(shifted, orig);
+        let dist_after = arc_length_unit_sphere(grid.mesh.vertices()[target], orig);
+        assert!(
+            dist_after < dist_before,
+            "expected perturbed site to relax back toward orig: {dist_before} -> {dist_after}"
+        );
+    }
+
+    #[test]
+    fn polish_cvt_strict_reduces_centroid_offset_without_worsening_shape() {
+        let mut grid = MotherGrid::generate(8).unwrap();
+        let topo = build_test_topology(&grid.mesh);
+        let contract = AngleContractId::DomainQuality38To82V1;
+        let thresholds = QualityThresholds::default();
+        let target = grid
+            .mesh
+            .active_vertex_slots()
+            .find(|&v| topo.vertex_neighbors[v].len() == 6)
+            .unwrap();
+        let orig = grid.mesh.vertices()[target];
+        let nb0 = grid.mesh.vertices()[topo.vertex_neighbors[target][0]];
+        let shifted = normalized_point(add_points(
+            scale_point(orig, 0.88),
+            scale_point(nb0, 0.12),
+        ))
+        .unwrap();
+        grid.mesh.move_vertex(target, shifted);
+
+        let edge_sites = BTreeSet::new();
+        let fixed_sites = BTreeSet::new();
+        let mut levels = vec![Some(1usize); grid.mesh.vertices().len()];
+        levels[target] = Some(2);
+        let before_sum = dual_quality_summary(&grid.mesh, &edge_sites, &thresholds).unwrap();
+        let cell_before = grid
+            .mesh
+            .voronoi_cell_from(target, topo.site_seed[target].unwrap())
+            .unwrap();
+        let cen_before = spherical_voronoi_centroid(shifted, &cell_before.corners).unwrap();
+        let off_before = arc_length_unit_sphere(shifted, cen_before);
+
+        let mut accept_all = |_cand: &MeshState, _faces: &[usize]| -> Result<(), String> { Ok(()) };
+        let moves = polish_cvt_strict_whole_mesh(
+            &mut grid.mesh,
+            &edge_sites,
+            &fixed_sites,
+            &levels,
+            contract,
+            &thresholds,
+            before_sum.max_adj.max(1.5),
+            false,
+            &mut accept_all,
+        );
+        assert!(moves > 0);
+        let after_sum = dual_quality_summary(&grid.mesh, &edge_sites, &thresholds).unwrap();
+        assert_eq!(after_sum.ratio_warnings, 0);
+        assert_eq!(after_sum.cv_warnings, 0);
+        assert!(after_sum.max_adj <= before_sum.max_adj.max(1.5));
+        let p_after = grid.mesh.vertices()[target];
+        let cell_after = grid
+            .mesh
+            .voronoi_cell_from(target, topo.site_seed[target].unwrap())
+            .unwrap();
+        let cen_after = spherical_voronoi_centroid(p_after, &cell_after.corners).unwrap();
+        let off_after = arc_length_unit_sphere(p_after, cen_after);
+        assert!(
+            off_after < off_before,
+            "expected CVT offset to decrease: {off_before} -> {off_after}"
+        );
     }
 }

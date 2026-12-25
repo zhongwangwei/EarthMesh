@@ -37,12 +37,15 @@ pub(crate) fn refine_pipeline_refine_dispatch_requested(
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "unsupported refine_backend {}; expected method_c, red_green, certified, stretch, or icon_nest",
+                "unsupported refine_backend {}; expected method_c, red_green, certified, cvsm, stretch, or icon_nest",
                 config.refine_backend
             ),
         )
     })?;
-    let certified_mother = backend == earthmesh_refine::RefinementBackend::Certified;
+    let certified_mother = matches!(
+        backend,
+        earthmesh_refine::RefinementBackend::Certified | earthmesh_refine::RefinementBackend::Cvsm
+    );
     Ok(native_mdomain.is_some()
         || native_surface_global_expansion
         || native_refine_regions_requested

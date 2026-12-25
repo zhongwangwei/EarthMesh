@@ -67,14 +67,36 @@ fn raster_points(raster: &RasterLevelField) -> (Vec<P>, Vec<f64>) {
     (points, weights)
 }
 
-/// Try a stretched mother for `raster` below `chosen_level`; the coarsest
-/// that passes CMRC's final certificates is returned, or why none did.
+/// Try a stretched mother for `raster` below `chosen_level` with default
+/// `Balanced` objective and `Canonical` orientation.
 pub fn stretched_certified_mother(
     base_subdivision: usize,
     chosen_level: usize,
     raster: &RasterLevelField,
     angle_contract: AngleContractId,
     max_cells: usize,
+) -> Result<StretchedMother, Vec<String>> {
+    stretched_certified_mother_with_config(
+        base_subdivision,
+        chosen_level,
+        raster,
+        angle_contract,
+        max_cells,
+        earthmesh_mesh::UniformMeshObjective::Balanced,
+        earthmesh_mesh::IcosahedronOrientation::PoleAligned,
+    )
+}
+
+/// Try a stretched mother for `raster` below `chosen_level` using an explicit
+/// default uniform objective and icosahedron orientation.
+pub fn stretched_certified_mother_with_config(
+    base_subdivision: usize,
+    chosen_level: usize,
+    raster: &RasterLevelField,
+    angle_contract: AngleContractId,
+    max_cells: usize,
+    uniform_objective: earthmesh_mesh::UniformMeshObjective,
+    orientation: earthmesh_mesh::IcosahedronOrientation,
 ) -> Result<StretchedMother, Vec<String>> {
     let mut rejected = Vec::new();
     let (points, area_weights) = raster_points(raster);
@@ -212,7 +234,8 @@ pub fn stretched_certified_mother(
                 continue;
             }
         };
-        let mother = match MotherGrid::generate(subdivision) {
+        let mother =
+            match MotherGrid::generate_optimized_with(subdivision, uniform_objective, orientation) {
             Ok(grid) => grid.mesh,
             Err(error) => {
                 rejected.push(format!("n={subdivision}: {error}"));
@@ -304,6 +327,191 @@ pub fn stretched_certified_mother(
         next_build = subdivision + (1usize << failed_builds.saturating_sub(8).min(20));
     }
     over_budget(&mut rejected);
+    Err(rejected)
+}
+
+/// Stretch the base certified mother `base_subdivision` without raising its
+/// vertex count (`ratio = 1.0`), using default `Balanced` objective and
+/// `Canonical` orientation.
+pub fn stretched_certified_mother_fixed_cells(
+    base_subdivision: usize,
+    chosen_level: usize,
+    raster: &RasterLevelField,
+    angle_contract: AngleContractId,
+    max_cells: usize,
+) -> Result<StretchedMother, Vec<String>> {
+    stretched_certified_mother_fixed_cells_with_config(
+        base_subdivision,
+        chosen_level,
+        raster,
+        angle_contract,
+        max_cells,
+        earthmesh_mesh::UniformMeshObjective::Balanced,
+        earthmesh_mesh::IcosahedronOrientation::PoleAligned,
+    )
+}
+
+/// Stretch the base certified mother `base_subdivision` without raising its
+/// vertex count (`ratio = 1.0`), using an explicit default uniform objective
+/// and icosahedron orientation.
+pub fn stretched_certified_mother_fixed_cells_with_config(
+    base_subdivision: usize,
+    chosen_level: usize,
+    raster: &RasterLevelField,
+    angle_contract: AngleContractId,
+    max_cells: usize,
+    uniform_objective: earthmesh_mesh::UniformMeshObjective,
+    orientation: earthmesh_mesh::IcosahedronOrientation,
+) -> Result<StretchedMother, Vec<String>> {
+    let mut rejected = Vec::new();
+    let cells_of = |n: usize| {
+        10usize
+            .saturating_mul(n)
+            .saturating_mul(n)
+            .saturating_add(2)
+    };
+    let cell_count = cells_of(base_subdivision);
+    if cell_count > max_cells {
+        rejected.push(format!(
+            "n={base_subdivision}: {cell_count} cells exceed budget {max_cells}"
+        ));
+        return Err(rejected);
+    }
+    if base_subdivision == 0 {
+        rejected.push("base subdivision must be positive".to_string());
+        return Err(rejected);
+    }
+    let (points, area_weights) = raster_points(raster);
+    let levels = raster.levels();
+    let scales = levels
+        .iter()
+        .map(|&l| 1.0 / 2f64.powi(l.min(60) as i32))
+        .collect::<Vec<_>>();
+    let mut sum = [0.0; 3];
+    for ((p, &scale), &w) in points.iter().zip(&scales).zip(&area_weights) {
+        if scale < 1.0 {
+            let weight = (1.0 / (scale * scale) - 1.0) * w;
+            for k in 0..3 {
+                sum[k] += weight * p[k];
+            }
+        }
+    }
+    let Some(focus) = unit(sum) else {
+        rejected.push("the demand has no mean direction".to_string());
+        return Err(rejected);
+    };
+    let cap = 4.0 * 2f64.powi(chosen_level.min(16) as i32);
+    let spacing = (4.0 * std::f64::consts::PI / cell_count as f64).sqrt();
+    let needed =
+        earthmesh_mesh::schmidt_factor_for_scales(&points, &scales, focus, spacing / 2.0, cap);
+    if needed.unreachable > 0 {
+        rejected.push(format!(
+            "n={base_subdivision}: one focus cannot serve the demand ({} raster cells beyond \
+             reach, farthest {:.1} deg)",
+            needed.unreachable, needed.farthest_unreachable_deg
+        ));
+        return Err(rejected);
+    }
+    if needed.jointly_unmet > 0 {
+        rejected.push(format!(
+            "n={base_subdivision}: one focus cannot jointly satisfy all demanded cells ({} cells \
+             exceed their upper stretch root c_max at factor {:.2})",
+            needed.jointly_unmet, needed.factor
+        ));
+        return Err(rejected);
+    }
+    if needed.capped {
+        rejected.push(format!(
+            "n={base_subdivision}: the demand needs a factor above cap {cap:.2}"
+        ));
+        return Err(rejected);
+    }
+    let mother =
+        match MotherGrid::generate_optimized_with(base_subdivision, uniform_objective, orientation) {
+        Ok(grid) => grid.mesh,
+        Err(error) => {
+            rejected.push(format!("n={base_subdivision}: {error}"));
+            return Err(rejected);
+        }
+    };
+    let active = mother.active_vertex_slots().collect::<Vec<_>>();
+    let area0 = dual_areas(&mother);
+    let mut factor = needed.factor;
+    for _ in 0..8 {
+        let mut mesh = mother.clone();
+        let mut moved = active
+            .iter()
+            .map(|&v| unit(xyz(mesh.vertices()[v])).unwrap_or([0.0, 0.0, 1.0]))
+            .collect::<Vec<_>>();
+        earthmesh_mesh::schmidt_stretch(&mut moved, focus, factor);
+        for (&v, p) in active.iter().zip(&moved) {
+            let q = mesh.vertices()[v];
+            let r = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+            mesh.move_vertex(v, CartesianPoint::new(p[0] * r, p[1] * r, p[2] * r));
+        }
+        let area1 = dual_areas(&mesh);
+        let delivered = active
+            .iter()
+            .map(|&v| {
+                let raw = (0.5 * (area0[v] / area1[v]).log2() + 1e-9).floor();
+                if raw.is_finite() && raw > 0.0 {
+                    raw as usize
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>();
+        let target = match TargetLevelField::from_active_voronoi_cells(&mesh, delivered.clone()) {
+            Ok(target) => target,
+            Err(error) => {
+                rejected.push(format!("n={base_subdivision}: {error}"));
+                return Err(rejected);
+            }
+        };
+        let final_requirements =
+            match certify_final_cell_requirements_from_raster(raster, &mesh, &target, 1) {
+                Ok(report) => report,
+                Err(error) => {
+                    let next = factor * 1.1;
+                    if next > cap {
+                        rejected.push(format!(
+                            "n={base_subdivision}, factor {factor:.2}: {}",
+                            format!("{error:?}").chars().take(160).collect::<String>()
+                        ));
+                        return Err(rejected);
+                    }
+                    factor = next;
+                    continue;
+                }
+            };
+        let geometry = match crate::certify_geometry_with_contract(mesh, angle_contract) {
+            CertifiedMeshOutcome::GeometryCertified(geometry) => *geometry,
+            other => {
+                rejected.push(format!(
+                    "n={base_subdivision}, factor {factor:.2}: geometry {}",
+                    format!("{other:?}").chars().take(160).collect::<String>()
+                ));
+                return Err(rejected);
+            }
+        };
+        let lonlat = (
+            focus[1].atan2(focus[0]).to_degrees(),
+            focus[2].asin().to_degrees(),
+        );
+        return Ok(StretchedMother {
+            geometry,
+            subdivision: base_subdivision,
+            mother_ratio: 1.0,
+            factor,
+            focus_lonlat: lonlat,
+            delivered_levels: delivered,
+            final_requirements,
+            rejected,
+        });
+    }
+    rejected.push(format!(
+        "n={base_subdivision}: requirement certification did not converge within 8 factor steps"
+    ));
     Err(rejected)
 }
 

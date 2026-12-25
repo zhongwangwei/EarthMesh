@@ -86,13 +86,41 @@ pub(crate) fn generate_gridinit_carrier(
         let runtime_state = Some(earthmesh_runtime_state_from_compact_mesh(config, &mesh)?);
         (gridfile, runtime_state)
     } else {
-        let state = earthmesh_mesh::gridinit_voronoi_state_canonical(
-            nxp,
-            niter,
-            config.beta,
-            config.relax,
-            max_tris,
-        )?;
+        let model_default_obj = earthmesh_project::ModelFormat::parse_str(config.output_format.trim())
+            .map(|fmt| match fmt.spec().uniform_objective {
+                earthmesh_project::UniformMeshObjective::Balanced => {
+                    earthmesh_mesh::UniformMeshObjective::Balanced
+                }
+                earthmesh_project::UniformMeshObjective::Centroidal => {
+                    earthmesh_mesh::UniformMeshObjective::Centroidal
+                }
+                earthmesh_project::UniformMeshObjective::DualOrthogonal => {
+                    earthmesh_mesh::UniformMeshObjective::DualOrthogonal
+                }
+                earthmesh_project::UniformMeshObjective::HarmonicDualOrthogonal => {
+                    earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal
+                }
+                earthmesh_project::UniformMeshObjective::SpringDynamics => {
+                    earthmesh_mesh::UniformMeshObjective::SpringDynamics
+                }
+            })
+            .unwrap_or(earthmesh_mesh::UniformMeshObjective::Balanced);
+        let objective = std::env::var("EARTHMESH_UNIFORM_OPTIMIZER")
+            .ok()
+            .and_then(|raw| earthmesh_mesh::UniformMeshObjective::from_env_str(&raw))
+            .unwrap_or(model_default_obj);
+        let state = match (niter, objective) {
+            (0, _) | (_, earthmesh_mesh::UniformMeshObjective::SpringDynamics) => {
+                earthmesh_mesh::gridinit_voronoi_state_canonical(
+                    nxp,
+                    niter,
+                    config.beta,
+                    config.relax,
+                    max_tris,
+                )?
+            }
+            (_, obj) => earthmesh_mesh::gridinit_voronoi_state_uniform(nxp, obj, max_tris)?,
+        };
         let mesh = crate::gridfile_mesh_from_one_based_state(&state.grid, &state.tabs)?;
         crate::validate_published_cell_degrees(&mesh, &config.mode_grid)?;
         let output_path = crate::gridfile_output_path(output_dir, nxp, 1, &config.mode_grid);

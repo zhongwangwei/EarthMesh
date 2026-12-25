@@ -197,7 +197,8 @@ fn one_concentrated_region_goes_to_the_schmidt_stretch() {
 fn a_level_one_demand_is_served_by_a_mother_between_the_base_and_the_safe_one() {
     // The curated table offered only n=24 between n=20 and the safe n=40, and
     // 1.2 times the base cannot stretch to a level. Every subdivision is a
-    // candidate now: n=29, 1.45 times the base, serves it.
+    // candidate now: with the Hybrid HR95+SCVT optimized mother, n=30 (1.5 times
+    // the base) serves it.
     let demand = raster(360, 180, &[((115.0, 23.0), 500.0, 1)]);
     let adapted = adapted_certified_mother(
         20,
@@ -208,7 +209,7 @@ fn a_level_one_demand_is_served_by_a_mother_between_the_base_and_the_safe_one() 
     )
     .unwrap_or_else(|why| panic!("{why:?}"));
     assert_eq!(adapted.strategy, "schmidt_stretch");
-    assert_eq!(adapted.subdivision, 29);
+    assert_eq!(adapted.subdivision, 30);
     let degree = degrees(adapted.geometry.primal());
     assert!(degree.iter().all(|&d| d == 5 || d == 6));
     assert_eq!(adapted.final_requirements.physical_residuals(), 0);

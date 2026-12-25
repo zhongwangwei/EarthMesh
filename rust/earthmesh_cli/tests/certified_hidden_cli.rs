@@ -1426,9 +1426,7 @@ fn a_regional_run_refuses_what_only_a_closed_sphere_can_take() {
         let error = earthmesh_cli::run_refine_pipeline_namelist(&path, &base, 100_000, None)
             .expect_err("a closed-sphere mode on a region");
         assert!(
-            error
-                .to_string()
-                .contains("moves the vertices of a closed sphere"),
+            error.to_string().contains("builds a closed global sphere"),
             "{mode}: {error}"
         );
         assert!(

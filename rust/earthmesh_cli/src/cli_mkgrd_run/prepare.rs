@@ -300,13 +300,23 @@ fn prepare_project_close_sources(
                     }
                     .map_err(|err| format!("convert close domain {}: {err}", source.display()))?;
                     if project.refinement.enabled
-                        && project.refinement.backend
-                            == earthmesh_project::RefinementBackend::Certified
+                        && matches!(
+                            project.refinement.backend,
+                            earthmesh_project::RefinementBackend::Certified
+                                | earthmesh_project::RefinementBackend::Cvsm
+                        )
                         && project.target.kind == earthmesh_project::MeshDomainKind::Ocean
                         && rings.len() != 1
                     {
+                        let owner = if project.refinement.backend
+                            == earthmesh_project::RefinementBackend::Cvsm
+                        {
+                            "CVSM"
+                        } else {
+                            "CMRC"
+                        };
                         return Err(format!(
-                            "CMRC regional ocean publication requires a single close polygon; {} contains {} polygons",
+                            "{owner} regional ocean publication requires a single close polygon; {} contains {} polygons",
                             source.display(), rings.len()
                         ));
                     }

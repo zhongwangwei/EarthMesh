@@ -587,6 +587,7 @@ fn triangular_quality(mesh: &MeshState) -> io::Result<GlobalMetrics> {
                 .filter(|&neighbor| mesh.is_triangle_live(neighbor))
                 .map(|neighbor| face_index[&neighbor])
                 .collect(),
+            center: None,
         })
         .collect();
     let report = compute(
@@ -630,6 +631,7 @@ fn dual_quality(mesh: &MeshState) -> io::Result<GlobalMetrics> {
                 vertices: fan.iter().map(|face| face_index[face]).collect(),
                 refine_level: None,
                 neighbors: neighbors.get(&site).cloned().unwrap_or_default(),
+                center: Some(point(mesh.vertices()[site])),
             })
         })
         .collect::<io::Result<Vec<_>>>()?;

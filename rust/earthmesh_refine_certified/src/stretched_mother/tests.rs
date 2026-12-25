@@ -93,7 +93,8 @@ fn a_level_two_demand_is_served_by_a_mother_between_the_powers_of_two() {
     // Level 2 on n=20: n=40 may stretch by 2 at most and a demand of any
     // extent needs a little more, so the powers of two left only the safe
     // mother (n=80), and the curated table next offered n=48. Searching every
-    // subdivision, n=42 (2.1 times the base) is the first that serves it.
+    // subdivision with the Hybrid HR95+SCVT optimized mother, n=43 (2.15 times
+    // the base) is the first that serves it.
     let demand = raster(&[((115.0, 23.0), 500.0, 2)]);
     let stretched = stretched_certified_mother(
         20,
@@ -103,9 +104,9 @@ fn a_level_two_demand_is_served_by_a_mother_between_the_powers_of_two() {
         10_000_000,
     )
     .unwrap_or_else(|why| panic!("{why:?}"));
-    assert_eq!(stretched.subdivision, 42);
+    assert_eq!(stretched.subdivision, 43);
     assert!(
-        stretched.factor > 1.0 && stretched.factor <= 2.1,
+        stretched.factor > 1.0 && stretched.factor <= stretched.mother_ratio,
         "{}",
         stretched.factor
     );

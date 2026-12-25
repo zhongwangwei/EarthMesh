@@ -4,12 +4,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use earthmesh_project::{MeshCellKind, MeshDomainKind, ModelFormat, ProjectTargetTriple};
+use earthmesh_project::{
+    MeshCellKind, MeshDomainKind, ModelFormat, MpasNetcdfFormat, ProjectTargetTriple,
+};
 
 use crate::project_delivery::LegacyDeliveryStage;
 use crate::{
-    write_mpas_mesh_from_netcdf_inputs, write_mpas_simple_mesh_from_netcdf_inputs,
-    MpasFullMeshPipelineReport, MpasSimpleMeshWriteReport,
+    write_mpas_mesh_from_netcdf_inputs_with_format,
+    write_mpas_simple_mesh_from_netcdf_inputs_with_format, MpasFullMeshPipelineReport,
+    MpasSimpleMeshWriteReport,
 };
 
 /// Rust entry point for the `mask_postproc_Atmos` branch when
@@ -26,6 +29,24 @@ pub fn write_mask_postproc_atmos_mpas_simple_netcdf(
     mode_grid: &str,
     mesh_type: &str,
     output_format: &str,
+) -> io::Result<MpasSimpleMeshWriteReport> {
+    write_mask_postproc_atmos_mpas_simple_netcdf_with_format(
+        file_dir,
+        nxp,
+        mode_grid,
+        mesh_type,
+        output_format,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_mask_postproc_atmos_mpas_simple_netcdf_with_format(
+    file_dir: impl AsRef<Path>,
+    nxp: usize,
+    mode_grid: &str,
+    mesh_type: &str,
+    output_format: &str,
+    container: MpasNetcdfFormat,
 ) -> io::Result<MpasSimpleMeshWriteReport> {
     if !matches!(mesh_type.trim(), "atmos" | "atmosmesh") {
         return Err(io::Error::new(
@@ -55,15 +76,20 @@ pub fn write_mask_postproc_atmos_mpas_simple_netcdf(
     let cellwidth = file_dir
         .join("result")
         .join(format!("cellwidth_NXP{nxpc}_global.nc4"));
-    let output = file_dir
-        .join("result")
-        .join(format!("MPASOUT_NXP{nxpc}_global_Simple.nc4"));
+    let output = file_dir.join("result").join(format!(
+        "MPASOUT_NXP{nxpc}_global_Simple.{}",
+        container.file_extension()
+    ));
 
     let quality_dir = atmos_quality_dir(&gridfile, output_format);
     let stage = LegacyDeliveryStage::new(&[&gridfile, &cellwidth], &[&output], &quality_dir)?;
     let quality = admit_atmos_final_gridfile(&gridfile, &quality_dir)?;
-    let mut report =
-        write_mpas_simple_mesh_from_netcdf_inputs(&gridfile, &cellwidth, stage.path(&output)?)?;
+    let mut report = write_mpas_simple_mesh_from_netcdf_inputs_with_format(
+        &gridfile,
+        &cellwidth,
+        stage.path(&output)?,
+        container,
+    )?;
     report.output = output;
     record_atmos_delivery(
         &stage,
@@ -91,6 +117,26 @@ pub fn write_mask_postproc_atmos_mpas_netcdf(
     mode_grid: &str,
     mesh_type: &str,
     output_format: &str,
+) -> io::Result<MpasFullMeshPipelineReport> {
+    write_mask_postproc_atmos_mpas_netcdf_with_format(
+        file_dir,
+        nxp,
+        step,
+        mode_grid,
+        mesh_type,
+        output_format,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_mask_postproc_atmos_mpas_netcdf_with_format(
+    file_dir: impl AsRef<Path>,
+    nxp: usize,
+    step: usize,
+    mode_grid: &str,
+    mesh_type: &str,
+    output_format: &str,
+    container: MpasNetcdfFormat,
 ) -> io::Result<MpasFullMeshPipelineReport> {
     if !matches!(mesh_type.trim(), "atmos" | "atmosmesh") {
         return Err(io::Error::new(
@@ -120,9 +166,10 @@ pub fn write_mask_postproc_atmos_mpas_netcdf(
     let cellwidth = file_dir
         .join("result")
         .join(format!("cellwidth_NXP{nxpc}_global.nc4"));
-    let mesh_output = file_dir
-        .join("result")
-        .join(format!("MPASOUT_NXP{nxpc}_global.nc4"));
+    let mesh_output = file_dir.join("result").join(format!(
+        "MPASOUT_NXP{nxpc}_global.{}",
+        container.file_extension()
+    ));
     let graph_output = file_dir
         .join("result")
         .join(format!("MPASOUT_NXP{nxpc}_global.graph.info"));
@@ -134,13 +181,14 @@ pub fn write_mask_postproc_atmos_mpas_netcdf(
         &quality_dir,
     )?;
     let quality = admit_atmos_final_gridfile(&gridfile, &quality_dir)?;
-    let mut report = write_mpas_mesh_from_netcdf_inputs(
+    let mut report = write_mpas_mesh_from_netcdf_inputs_with_format(
         &gridfile,
         &cellwidth,
         stage.path(&mesh_output)?,
         stage.path(&graph_output)?,
         nxp,
         step,
+        container,
     )?;
     report.mesh.output = mesh_output;
     report.graph_info.output = graph_output;

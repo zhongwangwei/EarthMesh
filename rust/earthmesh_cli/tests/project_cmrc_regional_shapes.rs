@@ -268,6 +268,7 @@ fn project(
     p.expert.niter = Some(1);
     p.delivery = ProjectDeliveryConfig {
         colm_mesh: colm_ppd.map(|pixels_per_degree| ColmMeshDeliveryConfig { pixels_per_degree }),
+        ..ProjectDeliveryConfig::default()
     };
     p
 }

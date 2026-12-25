@@ -37,21 +37,47 @@ fn get_area_adapter_rejects_invalid_vertices_on_cell_ids() {
 }
 
 fn area_fixture_mesh() -> earthmesh_cli::unstructured_mesh_support::UnstructuredMesh {
+    // Regular spherical tetrahedron (1 placeholder cell row at index 0, 4 physical cells at 1..5).
+    const TET_LAT: f64 = 35.264_389_682_754_654;
     earthmesh_cli::unstructured_mesh_support::UnstructuredMesh {
         m_points: vec![
             earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
             earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 1.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 1.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 1.0, lat: 1.0 },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 45.0,
+                lat: -TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -45.0,
+                lat: TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 135.0,
+                lat: TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -135.0,
+                lat: -TET_LAT,
+            },
         ],
         w_points: vec![
             earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 2.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 2.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 2.0, lat: 2.0 },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 45.0,
+                lat: TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -45.0,
+                lat: -TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 135.0,
+                lat: -TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -135.0,
+                lat: TET_LAT,
+            },
         ],
         m_to_w: vec![
             [1, 1, 1],

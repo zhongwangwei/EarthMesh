@@ -7,7 +7,8 @@ use earthmesh_refine_certified::requirement::heterogeneity::Statistic;
 use earthmesh_refine_certified::AngleContractId;
 
 pub use earthmesh_refine_certified::construction::{
-    CertifiedDelivery, CertifiedMode, CertifiedRunOptions, DualRepairMode, DualRepairOptions,
+    CertifiedDelivery, CertifiedMode, CertifiedRunOptions, CvsmRunOptions, DualRepairMode,
+    DualRepairOptions,
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -64,9 +65,10 @@ pub fn read_certified_options(contents: &str) -> io::Result<CertifiedRunOptions>
                     "reverse_coarsening" => CertifiedMode::ReverseCoarsening,
                     "stretched_mother" => CertifiedMode::StretchedMother,
                     "equidistributed_mother" => CertifiedMode::EquidistributedMother,
+                    "density_scvt" => CertifiedMode::DensityScvt,
                     other => {
                         return Err(invalid(format!(
-                    "certified mode must be safe_mother_only, reverse_coarsening, stretched_mother or equidistributed_mother, got {other}"
+                    "certified mode must be safe_mother_only, reverse_coarsening, stretched_mother, equidistributed_mother or density_scvt, got {other}"
                 )))
                     }
                 }
@@ -147,6 +149,72 @@ pub fn read_certified_options(contents: &str) -> io::Result<CertifiedRunOptions>
     {
         return Err(invalid(
             "certified maximum_cells, gradation_rings_per_level, and search_budget must be positive",
+        ));
+    }
+    Ok(options)
+}
+
+/// Parse `&cvsm` options for the independent CVSM backend.
+pub fn read_cvsm_options(contents: &str) -> io::Result<CvsmRunOptions> {
+    if !namelist_has_section(contents, "cvsm") {
+        return Ok(CvsmRunOptions::default());
+    }
+    let mut options = CvsmRunOptions::default();
+    for assignment in namelist_assignments(contents, "cvsm")? {
+        match assignment.field.as_str() {
+            "uniform_only" => {
+                options.uniform_only = parse_bool(&assignment.field, &assignment.value)?;
+            }
+            "allow_heptagons" => {
+                options.allow_heptagons = match assignment.value.trim().to_ascii_lowercase().as_str()
+                {
+                    "auto" => None,
+                    other => Some(parse_bool(&assignment.field, other)?),
+                };
+            }
+            "allow_far_side_coarsening" => {
+                options.allow_far_side_coarsening =
+                    parse_bool(&assignment.field, &assignment.value)?;
+            }
+            "delivery" => {
+                options.delivery = match assignment.value.to_ascii_lowercase().as_str() {
+                    "tri" => CertifiedDelivery::Tri,
+                    "hex" => CertifiedDelivery::Hex,
+                    "coupled" => CertifiedDelivery::Coupled,
+                    other => {
+                        return Err(invalid(format!(
+                            "cvsm delivery must be tri, hex, or coupled, got {other}"
+                        )))
+                    }
+                }
+            }
+            "angle_contract" => {
+                options.angle_contract = match assignment.value.to_ascii_lowercase().as_str() {
+                    "legacy_strict_40_to_80" => AngleContractId::LegacyStrict40To80,
+                    "domain_quality_38_to_82_v1" => AngleContractId::DomainQuality38To82V1,
+                    other => {
+                        return Err(invalid(format!(
+                            "cvsm angle_contract must be legacy_strict_40_to_80 or domain_quality_38_to_82_v1, got {other}"
+                        )))
+                    }
+                }
+            }
+            "maximum_level" => {
+                options.maximum_level = parse_usize(&assignment.field, &assignment.value)?
+            }
+            "maximum_cells" => {
+                options.maximum_cells = parse_usize(&assignment.field, &assignment.value)?
+            }
+            "gradation_rings_per_level" => {
+                options.gradation_rings_per_level =
+                    parse_usize(&assignment.field, &assignment.value)?
+            }
+            other => return Err(invalid(format!("unknown &cvsm field '{other}'"))),
+        }
+    }
+    if options.maximum_cells == 0 || options.gradation_rings_per_level == 0 {
+        return Err(invalid(
+            "cvsm maximum_cells and gradation_rings_per_level must be positive",
         ));
     }
     Ok(options)
@@ -511,5 +579,30 @@ mod tests {
         assert!(read_certified_options("&certified\n NL%angle_contract='typo'\n/").is_err());
         assert!(read_certified_options("&certified\n NL%maximum_cells=0\n/").is_err());
         assert!(read_certified_options("&certified\n NL%extra=1\n/").is_err());
+    }
+
+    #[test]
+    fn parses_every_cvsm_option_and_rejects_unknown_values() {
+        assert_eq!(read_cvsm_options("").unwrap(), CvsmRunOptions::default());
+        let parsed = read_cvsm_options(
+            "&cvsm\n NL%uniform_only=.true.\n NL%allow_heptagons=.false.\n NL%allow_far_side_coarsening=.true.\n NL%delivery='tri'\n NL%angle_contract='legacy_strict_40_to_80'\n NL%maximum_level=6\n NL%maximum_cells=500000\n NL%gradation_rings_per_level=5\n/\n",
+        )
+        .unwrap();
+        assert!(parsed.uniform_only);
+        assert_eq!(parsed.allow_heptagons, Some(false));
+        assert!(parsed.allow_far_side_coarsening);
+        assert_eq!(parsed.delivery, CertifiedDelivery::Tri);
+        assert_eq!(parsed.angle_contract, AngleContractId::LegacyStrict40To80);
+        assert_eq!(parsed.maximum_level, 6);
+        assert_eq!(parsed.maximum_cells, 500_000);
+        assert_eq!(parsed.gradation_rings_per_level, 5);
+        assert_eq!(
+            read_cvsm_options("&cvsm\n NL%allow_heptagons='auto'\n/\n")
+                .unwrap()
+                .allow_heptagons,
+            None
+        );
+        assert!(read_cvsm_options("&cvsm\n NL%maximum_cells=0\n/\n").is_err());
+        assert!(read_cvsm_options("&cvsm\n NL%bogus=1\n/\n").is_err());
     }
 }

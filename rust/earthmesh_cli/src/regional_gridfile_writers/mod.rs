@@ -1,12 +1,17 @@
+mod boundary_snap;
 mod clean_ocean;
 mod fvcom;
 mod landtype;
 use earthmesh_delivery::gridfile_levels as levels;
 mod regional;
 
+pub use boundary_snap::{
+    snap_regional_tri_boundary_nodes, BoundarySnapOptions, BoundarySnapReport,
+};
 pub use clean_ocean::{
     write_clean_regional_ocean_fvcom, write_clean_regional_ocean_gridfile,
     write_clean_regional_ocean_gridfile_for_region,
+    write_clean_regional_ocean_gridfile_for_region_with_snap_options,
 };
 pub use landtype::{
     write_landtype_masked_gridfile, write_landtype_masked_gridfile_with_refine_levels,

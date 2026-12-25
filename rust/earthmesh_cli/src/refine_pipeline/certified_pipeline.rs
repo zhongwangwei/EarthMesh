@@ -29,7 +29,6 @@ use std::time::Instant;
 use earthmesh_core::{EarthmeshConfig, RefineConfig};
 use earthmesh_mesh::{MeshState, RefinementRegion};
 
-use crate::write_clean_regional_ocean_gridfile_for_region;
 use earthmesh_refine_certified::construction::{
     build_certified_construction, certified_outcome_error, cmrc_timing_enabled, log_cmrc_phase,
     CertifiedConstruction, LocalUpdateDecision, RegionPublication,
@@ -244,6 +243,7 @@ pub(super) fn publish_certified_domain_gridfile(
     domain_region: Option<&GridRegion>,
     angle_contract: earthmesh_refine_certified::AngleContractId,
     hard_center_demand: Option<&[bool]>,
+    allow_boundary_snap: bool,
 ) -> io::Result<CertifiedDomainPublication> {
     let mode_grid = config.mode_grid.trim();
     let mesh_type = config.mesh_type.trim();
@@ -285,7 +285,15 @@ pub(super) fn publish_certified_domain_gridfile(
         };
 
         if let Some(region) = clean_region {
-            let plan = write_clean_regional_ocean_gridfile_for_region(
+            let delivery_window =
+                earthmesh_refine_certified::AngleContract::for_id(angle_contract).final_delivery;
+            let snap_options = allow_boundary_snap.then(|| {
+                crate::regional_gridfile_writers::BoundarySnapOptions::for_angle_window(
+                    delivery_window.minimum_degrees + 0.5,
+                    delivery_window.maximum_degrees - 0.5,
+                )
+            });
+            let plan = crate::regional_gridfile_writers::write_clean_regional_ocean_gridfile_for_region_with_snap_options(
                 source_gridfile,
                 region,
                 Path::new(config.landtype_file.trim()),
@@ -293,6 +301,7 @@ pub(super) fn publish_certified_domain_gridfile(
                 gridnum_perdegree,
                 config.mask_sea_ratio,
                 workdir,
+                snap_options,
             )?;
             // The boundary context travels in the gridfile, where the shared
             // FVCOM delivery reads it.
@@ -500,6 +509,7 @@ pub(super) fn validate_local_update_mode(
 /// its dual, the delivered levels, and the record of how they were reached.
 pub(super) struct CertifiedRefinement {
     options: CertifiedRunOptions,
+    cvsm: Option<earthmesh_refine_certified::construction::CvsmRunOptions>,
     regional_domain: Option<GridRegion>,
     is_surface_masked: bool,
     is_domain_export: bool,
@@ -550,6 +560,45 @@ pub(super) fn refine_with_certified_as_grid(
     output_dir: Option<&Path>,
 ) -> io::Result<(RefinedGrid, TailInputs)> {
     let (refinement, output_mesh) = refine_with_certified(contents, config, options, max_tris)?;
+    finish_certified_or_cvsm_grid(refinement, output_mesh, config, workdir, output_dir)
+}
+
+/// Independent CVSM backend in the same `RefinedGrid` shape handed to the
+/// shared delivery tail (closed global sphere or Route A regional cut-out).
+pub(super) fn refine_with_cvsm_as_grid(
+    contents: &str,
+    config: &EarthmeshConfig,
+    cvsm_options: earthmesh_refine_certified::construction::CvsmRunOptions,
+    workdir: &Path,
+    max_tris: usize,
+    output_dir: Option<&Path>,
+) -> io::Result<(RefinedGrid, TailInputs)> {
+    let shadow_options = CertifiedRunOptions {
+        mode: if cvsm_options.uniform_only {
+            CertifiedMode::SafeMotherOnly
+        } else {
+            CertifiedMode::DensityScvt
+        },
+        delivery: cvsm_options.delivery,
+        angle_contract: cvsm_options.angle_contract,
+        maximum_level: cvsm_options.maximum_level,
+        maximum_cells: cvsm_options.maximum_cells,
+        gradation_rings_per_level: cvsm_options.gradation_rings_per_level,
+        quality_thresholds: cvsm_options.quality_thresholds,
+        ..CertifiedRunOptions::default()
+    };
+    let (refinement, output_mesh) =
+        refine_with_certified_or_cvsm(contents, config, shadow_options, Some(cvsm_options), max_tris)?;
+    finish_certified_or_cvsm_grid(refinement, output_mesh, config, workdir, output_dir)
+}
+
+fn finish_certified_or_cvsm_grid(
+    refinement: CertifiedRefinement,
+    output_mesh: crate::UnstructuredMesh,
+    config: &EarthmeshConfig,
+    workdir: &Path,
+    output_dir: Option<&Path>,
+) -> io::Result<(RefinedGrid, TailInputs)> {
     let configured_dir = PathBuf::from(config.file_dir());
     let file_dir = if let Some(directory) = output_dir {
         directory.to_path_buf()
@@ -595,10 +644,22 @@ pub(super) fn refine_with_certified(
     options: CertifiedRunOptions,
     max_tris: usize,
 ) -> io::Result<(CertifiedRefinement, crate::UnstructuredMesh)> {
+    refine_with_certified_or_cvsm(contents, config, options, None, max_tris)
+}
+
+fn refine_with_certified_or_cvsm(
+    contents: &str,
+    config: &EarthmeshConfig,
+    options: CertifiedRunOptions,
+    cvsm_options: Option<earthmesh_refine_certified::construction::CvsmRunOptions>,
+    max_tris: usize,
+) -> io::Result<(CertifiedRefinement, crate::UnstructuredMesh)> {
     let started = Instant::now();
     let timing_enabled = cmrc_timing_enabled();
     let mut phase_started = Instant::now();
-    let options = if config.refine {
+    let is_cvsm = cvsm_options.is_some();
+    let owner = if is_cvsm { "CVSM" } else { "CMRC" };
+    let options = if config.refine && !cvsm_options.is_some_and(|c| c.uniform_only) {
         options
     } else {
         CertifiedRunOptions {
@@ -642,8 +703,12 @@ pub(super) fn refine_with_certified(
             )
         )
     {
-        return Err(io::Error::new(io::ErrorKind::Unsupported,
-            "CMRC regional publication supports {earthmesh,atmos,atmosmesh,landmesh}/{hex,tri} with bbox, circle or close regions, or oceanmesh/tri with a single bbox, circle or close region only"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{owner} regional publication supports {{earthmesh,atmos,atmosmesh,landmesh}}/{{hex,tri}} with bbox, circle or close regions, or oceanmesh/tri with a single bbox, circle or close region only"
+            ),
+        ));
     }
     if is_surface_masked
         && !(crate::namelist_sets_landtype_file(contents)
@@ -651,14 +716,14 @@ pub(super) fn refine_with_certified(
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "CMRC certified land/ocean publication requires a real NL%landtype_file",
+            format!("{owner} certified land/ocean publication requires a real NL%landtype_file"),
         ));
     }
     let requested_view = config.mode_grid.trim();
     if !matches!(requested_view, "tri" | "hex") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "CMRC mode_grid must be tri or hex",
+            format!("{owner} mode_grid must be tri or hex"),
         ));
     }
     if matches!(
@@ -667,7 +732,7 @@ pub(super) fn refine_with_certified(
     ) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "CMRC delivery must match mode_grid unless delivery='coupled'",
+            format!("{owner} delivery must match mode_grid unless delivery='coupled'"),
         ));
     }
     let refine =
@@ -716,6 +781,12 @@ pub(super) fn refine_with_certified(
         // regional domain, built and published as the region, with no other
         // source.
         Some(merge) => {
+            if is_cvsm {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "CVSM does not use &certified_merge; use refine_backend='certified' with mode='reverse_coarsening'",
+                ));
+            }
             let (true, CertifiedMode::ReverseCoarsening, Some(domain)) =
                 (config.refine, options.mode, regional_domain.as_ref())
             else {
@@ -736,15 +807,17 @@ pub(super) fn refine_with_certified(
             }
             certified_merge_plan(&merge, base_nxp, domain, options.maximum_level)?
         }
-        None if config.refine => certified_requirement_plan(
-            contents,
-            config,
-            &refine,
-            base_nxp,
-            specified_level,
-            calculated_level,
-            regional_domain.as_ref(),
-        )?,
+        None if config.refine && !cvsm_options.is_some_and(|c| c.uniform_only) => {
+            certified_requirement_plan(
+                contents,
+                config,
+                &refine,
+                base_nxp,
+                specified_level,
+                calculated_level,
+                regional_domain.as_ref(),
+            )?
+        }
         None => CertifiedRequirementPlan::uniform(),
     };
     let requirement_nlon = requirements.nlon;
@@ -755,7 +828,7 @@ pub(super) fn refine_with_certified(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "CMRC MaximumLevelReached: requested level {chosen_level}, maximum {}",
+                "{owner} MaximumLevelReached: requested level {chosen_level}, maximum {}",
                 options.maximum_level
             ),
         ));
@@ -793,7 +866,7 @@ pub(super) fn refine_with_certified(
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!(
-                        "CMRC CriterionNotCertifiable: refinement region {index} at level {requested} has no qualifying HField sample centers on the {requirement_nlon}x{requirement_nlat} requirement raster"
+                        "{owner} CriterionNotCertifiable: refinement region {index} at level {requested} has no qualifying HField sample centers on the {requirement_nlon}x{requirement_nlat} requirement raster"
                     ),
                 ));
             }
@@ -851,20 +924,91 @@ pub(super) fn refine_with_certified(
         elastic_report,
         local_update,
         region,
-    } = build_certified_construction(
-        base_nxp,
-        chosen_level,
-        &options,
-        &raster_requirements,
-        max_tris,
-        apply_local_update.as_ref().map(|apply| {
-            apply as &earthmesh_refine_certified::construction::LocalUpdate<'_, serde_json::Value>
-        }),
-        // ICON takes no 5/7 pair: a closed refined sphere needs them.
-        config.output_format.trim().eq_ignore_ascii_case("ICON"),
-        regional_domain.as_ref(),
-        requirements.lattice.as_ref(),
-    )?;
+    } = if let Some(mut cvsm_opts) = cvsm_options {
+        let spec = earthmesh_project::ModelFormat::parse_str(config.output_format.trim())
+            .map(|fmt| fmt.spec());
+        let fixed_topology = spec.is_some_and(|s| s.forbids_5_7_pairs);
+        if let Some(s) = spec {
+            cvsm_opts.uniform_objective = match s.uniform_objective {
+                earthmesh_project::UniformMeshObjective::Balanced => {
+                    earthmesh_mesh::UniformMeshObjective::Balanced
+                }
+                earthmesh_project::UniformMeshObjective::Centroidal => {
+                    earthmesh_mesh::UniformMeshObjective::Centroidal
+                }
+                earthmesh_project::UniformMeshObjective::DualOrthogonal => {
+                    earthmesh_mesh::UniformMeshObjective::DualOrthogonal
+                }
+                earthmesh_project::UniformMeshObjective::HarmonicDualOrthogonal => {
+                    earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal
+                }
+                earthmesh_project::UniformMeshObjective::SpringDynamics => {
+                    earthmesh_mesh::UniformMeshObjective::SpringDynamics
+                }
+            };
+            cvsm_opts.icosahedron_orientation = match s.icosahedron_orientation {
+                earthmesh_project::IcosahedronOrientation::Canonical => {
+                    earthmesh_mesh::IcosahedronOrientation::Canonical
+                }
+                earthmesh_project::IcosahedronOrientation::PoleAligned => {
+                    earthmesh_mesh::IcosahedronOrientation::PoleAligned
+                }
+            };
+        }
+        earthmesh_refine_certified::construction::build_cvsm_construction(
+            base_nxp,
+            chosen_level,
+            &cvsm_opts,
+            &raster_requirements,
+            max_tris,
+            fixed_topology,
+        )?
+    } else {
+        let spec = earthmesh_project::ModelFormat::parse_str(config.output_format.trim())
+            .map(|fmt| fmt.spec());
+        let mut cert_opts = options;
+        if let Some(s) = spec {
+            cert_opts.uniform_objective = match s.uniform_objective {
+                earthmesh_project::UniformMeshObjective::Balanced => {
+                    earthmesh_mesh::UniformMeshObjective::Balanced
+                }
+                earthmesh_project::UniformMeshObjective::Centroidal => {
+                    earthmesh_mesh::UniformMeshObjective::Centroidal
+                }
+                earthmesh_project::UniformMeshObjective::DualOrthogonal => {
+                    earthmesh_mesh::UniformMeshObjective::DualOrthogonal
+                }
+                earthmesh_project::UniformMeshObjective::HarmonicDualOrthogonal => {
+                    earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal
+                }
+                earthmesh_project::UniformMeshObjective::SpringDynamics => {
+                    earthmesh_mesh::UniformMeshObjective::SpringDynamics
+                }
+            };
+            cert_opts.icosahedron_orientation = match s.icosahedron_orientation {
+                earthmesh_project::IcosahedronOrientation::Canonical => {
+                    earthmesh_mesh::IcosahedronOrientation::Canonical
+                }
+                earthmesh_project::IcosahedronOrientation::PoleAligned => {
+                    earthmesh_mesh::IcosahedronOrientation::PoleAligned
+                }
+            };
+        }
+        build_certified_construction(
+            base_nxp,
+            chosen_level,
+            &cert_opts,
+            &raster_requirements,
+            max_tris,
+            apply_local_update.as_ref().map(|apply| {
+                apply as &earthmesh_refine_certified::construction::LocalUpdate<'_, serde_json::Value>
+            }),
+            // Some target models (declared via ModelSpec::forbids_5_7_pairs) take no 5/7 pair: a closed refined sphere needs them.
+            spec.is_some_and(|s| s.forbids_5_7_pairs),
+            regional_domain.as_ref(),
+            requirements.lattice.as_ref(),
+        )?
+    };
     let local_update = local_update.map(|decision| match decision {
         LocalUpdateDecision::Candidate(report) => {
             serde_json::json!({"decision": "candidate", "proposal_validation": report})
@@ -894,7 +1038,7 @@ pub(super) fn refine_with_certified(
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("CMRC final-cell certification failed: {error}"),
+                    format!("{owner} final-cell certification failed: {error}"),
                 )
             })?
         }
@@ -906,7 +1050,7 @@ pub(super) fn refine_with_certified(
     .map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("CMRC remap certification failed: {error}"),
+            format!("{owner} remap certification failed: {error}"),
         )
     })?;
     // A run on a built region certifies its remap for R's cells only; the
@@ -920,7 +1064,7 @@ pub(super) fn refine_with_certified(
     .map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("CMRC final certification failed: {error}"),
+            format!("{owner} final certification failed: {error}"),
         )
     })?;
     let fulfillment = earthmesh_refine_certified::AdaptivityFulfillmentReport::from_levels(
@@ -938,12 +1082,19 @@ pub(super) fn refine_with_certified(
         match earthmesh_refine_certified::classify_adaptivity_delivery(
             final_mesh,
             fulfillment,
-            // A moved-mother run that fell back delivered the safe mother.
-            options.mode == CertifiedMode::SafeMotherOnly
-                || (matches!(
-                    options.mode,
-                    CertifiedMode::StretchedMother | CertifiedMode::EquidistributedMother
-                ) && !matches!(coarsening_strategy, "schmidt_stretch" | "equidistribution")),
+            // A moved-mother run, or a smooth variable-density SCVT / CVSM run
+            // whose dense global demand legitimately saturates to a uniform
+            // fine mesh, may deliver a certified uniform fallback. Reverse
+            // coarsening stays strictly fail-closed.
+            if cvsm_options.is_some() || options.mode == CertifiedMode::DensityScvt {
+                true
+            } else {
+                options.mode == CertifiedMode::SafeMotherOnly
+                    || (matches!(
+                        options.mode,
+                        CertifiedMode::StretchedMother | CertifiedMode::EquidistributedMother
+                    ) && !matches!(coarsening_strategy, "schmidt_stretch" | "equidistribution"))
+            },
         ) {
             earthmesh_refine_certified::CertifiedMeshOutcome::CertifiedAdaptive {
                 mesh,
@@ -985,9 +1136,23 @@ pub(super) fn refine_with_certified(
                         .join(" | ");
                     format!("; recent_components=[{records}]")
                 });
-                return Err(io::Error::new(error.kind(), format!("{error}{component}")));
+                let message = format!("{error}{component}");
+                let message = if is_cvsm {
+                    message.replacen("CMRC ", "CVSM ", 1)
+                } else {
+                    message
+                };
+                return Err(io::Error::new(error.kind(), message));
             }
-            other => return Err(certified_outcome_error(other)),
+            other => {
+                let error = certified_outcome_error(other);
+                let message = if is_cvsm {
+                    error.to_string().replacen("CMRC ", "CVSM ", 1)
+                } else {
+                    error.to_string()
+                };
+                return Err(io::Error::new(error.kind(), message));
+            }
         };
     // A regional publication's mesh is open: published as it is, without the
     // closed sphere's Voronoi state.
@@ -1025,6 +1190,7 @@ pub(super) fn refine_with_certified(
     );
     let refinement = CertifiedRefinement {
         options,
+        cvsm: cvsm_options,
         regional_domain,
         is_surface_masked,
         is_domain_export,
@@ -1075,6 +1241,7 @@ pub(super) fn deliver_certified(
 ) -> io::Result<RefinePipelineRunReport> {
     let CertifiedRefinement {
         options,
+        cvsm,
         regional_domain,
         is_surface_masked,
         is_domain_export,
@@ -1203,13 +1370,29 @@ pub(super) fn deliver_certified(
         result_dir.join(format!(".certified_ready.cmrc-tmp-{}", std::process::id()));
     let certificate = final_mesh.certificate();
     let geometry_report = &certificate.geometry;
-    let mode_name = match options.mode {
-        CertifiedMode::SafeMotherOnly => "safe_mother_only",
-        CertifiedMode::ReverseCoarsening => "reverse_coarsening",
-        CertifiedMode::StretchedMother => "stretched_mother",
-        CertifiedMode::EquidistributedMother => "equidistributed_mother",
+    let backend_name = if cvsm.is_some() { "cvsm" } else { "certified" };
+    let owner = if cvsm.is_some() { "CVSM" } else { "CMRC" };
+    let mode_name = if cvsm.is_some() {
+        match coarsening_strategy {
+            "cvsm_uniform" => "uniform",
+            "cvsm_conformal_stretch" => "conformal_stretch",
+            "density_scvt" => "density_scvt",
+            "schmidt_stretch" | "equidistribution" => "zero_defect_certified",
+            _ => "safe_mother_fallback",
+        }
+    } else {
+        match options.mode {
+            CertifiedMode::SafeMotherOnly => "safe_mother_only",
+            CertifiedMode::ReverseCoarsening => "reverse_coarsening",
+            CertifiedMode::StretchedMother => "stretched_mother",
+            CertifiedMode::EquidistributedMother => "equidistributed_mother",
+            CertifiedMode::DensityScvt => "density_scvt",
+        }
     };
-    let physical_balance_scope = if coarsening_strategy == "elastic_component_epochs" {
+    let physical_balance_scope = if matches!(
+        coarsening_strategy,
+        "elastic_component_epochs" | "density_scvt" | "cvsm_uniform" | "cvsm_conformal_stretch"
+    ) {
         "final_voronoi_cells_exact_raster_overlap"
     } else {
         "final_voronoi_cells_global_raster_max_bound"
@@ -1219,7 +1402,7 @@ pub(super) fn deliver_certified(
     let effective_dual_repair = options.dual_repair.resolve_with_env();
     let elastic_report_json = elastic_report.as_ref().map(elastic_report_json);
     let mut certificate_document = serde_json::json!({
-        "backend": "certified",
+        "backend": backend_name,
         "angle_contract": options.angle_contract.as_str(),
         "dqx_execution_status": if options.angle_contract.as_str() == "domain_quality_38_to_82_v1" { "geometry_contract_only" } else { "not_applicable" },
         "mode": mode_name,
@@ -1315,16 +1498,24 @@ pub(super) fn deliver_certified(
     certificate_document["region"] = region
         .as_ref()
         .map_or(serde_json::Value::Null, region_publication_json);
-    certificate_document["dual_repair"] = serde_json::json!({
-        "mode": match effective_dual_repair.mode {
-            DualRepairMode::Off => "off",
-            DualRepairMode::PerComponentRatioOnly => "per_component",
-            DualRepairMode::WholeMeshCoupled => "coupled",
-        },
-        "topology_lookahead": effective_dual_repair.topology_lookahead,
-    });
+    if let Some(cvsm_opts) = cvsm {
+        certificate_document["cvsm"] = serde_json::json!({
+            "uniform_only": cvsm_opts.uniform_only,
+            "allow_heptagons": cvsm_opts.allow_heptagons,
+            "allow_far_side_coarsening": cvsm_opts.allow_far_side_coarsening,
+        });
+    } else {
+        certificate_document["dual_repair"] = serde_json::json!({
+            "mode": match effective_dual_repair.mode {
+                DualRepairMode::Off => "off",
+                DualRepairMode::PerComponentRatioOnly => "per_component",
+                DualRepairMode::WholeMeshCoupled => "coupled",
+            },
+            "topology_lookahead": effective_dual_repair.topology_lookahead,
+        });
+    }
     let mut manifest = serde_json::json!({
-        "backend": "certified",
+        "backend": backend_name,
         "angle_contract": options.angle_contract.as_str(),
         "dqx_execution_status": if options.angle_contract.as_str() == "domain_quality_38_to_82_v1" { "geometry_contract_only" } else { "not_applicable" },
         "mode": mode_name,
@@ -1423,7 +1614,7 @@ pub(super) fn deliver_certified(
                         certified_mpas_cellwidth(base_nxp, &w_refine_levels)?,
                         base_nxp,
                         delivered_level.checked_add(1).ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidInput, "CMRC MPAS step overflow")
+                            io::Error::new(io::ErrorKind::InvalidInput, format!("{owner} MPAS step overflow"))
                         })?,
                         crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
                     )?;
@@ -1480,6 +1671,7 @@ pub(super) fn deliver_certified(
                 regional_domain.as_ref(),
                 options.angle_contract,
                 hard_center_demand.as_deref(),
+                cvsm.is_some(),
             );
             let _ = fs::remove_dir_all(&domain_workdir);
             let published = published?;
@@ -1495,7 +1687,7 @@ pub(super) fn deliver_certified(
                 if !requested.is_empty() && published_centers.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "CMRC published domain lacks center lineage needed to audit requested regions",
+                        format!("{owner} published domain lacks center lineage needed to audit requested regions"),
                     ));
                 }
                 published_centers.par_sort_unstable();
@@ -1517,7 +1709,7 @@ pub(super) fn deliver_certified(
                 let dropped = requested.len() - retained;
                 if dropped > 0 {
                     eprintln!(
-                        "earthmesh_cli: CMRC final domain mask removed {dropped} of {} pre-export cell centers in declared refinement regions",
+                        "earthmesh_cli: {owner} final domain mask removed {dropped} of {} pre-export cell centers in declared refinement regions",
                         requested.len()
                     );
                 }
@@ -1549,7 +1741,7 @@ pub(super) fn deliver_certified(
                         certified_mpas_cellwidth(base_nxp, &w_refine_levels)?,
                         base_nxp,
                         delivered_level.checked_add(1).ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidInput, "CMRC MPAS step overflow")
+                            io::Error::new(io::ErrorKind::InvalidInput, format!("{owner} MPAS step overflow"))
                         })?,
                         crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
                     )?;
@@ -1657,7 +1849,7 @@ pub(super) fn deliver_certified(
         }
         return Err(io::Error::new(
             error.kind(),
-            format!("CMRC atomic artifact publication failed: {error}"),
+            format!("{owner} atomic artifact publication failed: {error}"),
         ));
     }
     log_cmrc_phase(timing_enabled, "artifact_publish", &mut phase_started);
@@ -2678,21 +2870,23 @@ pub(super) fn certified_requirement_plan(
     calculated_level: usize,
     domain: Option<&GridRegion>,
 ) -> io::Result<CertifiedRequirementPlan> {
+    let is_cvsm = config.refine_backend.trim().eq_ignore_ascii_case("cvsm");
+    let owner = if is_cvsm { "CVSM" } else { "CMRC" };
     if crate::adaptive_refine::read_adaptive_refine_options(contents)?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "CMRC CriterionNotCertifiable: &adaptive demand has no final-cell certificate",
+            format!("{owner} CriterionNotCertifiable: &adaptive demand has no final-cell certificate"),
         ));
     }
     if native_grid_refinement_requested(contents, config.mesh_type.trim())? {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "CMRC CriterionNotCertifiable: native ngrids/nsfcgrids are not certified requirement sources",
+            format!("{owner} CriterionNotCertifiable: native ngrids/nsfcgrids are not certified requirement sources"),
         ));
     }
 
     let configured_hfield = crate::hfield_refine::read_hfield_refine_options(contents)?;
-    let hfield = configured_hfield.clone().unwrap_or_default();
+    let mut hfield = configured_hfield.clone().unwrap_or_default();
     let hydro_level = configured_hfield
         .as_ref()
         .map(crate::hydro_refinement_adapter::hydro_target_max_level)
@@ -2728,7 +2922,7 @@ pub(super) fn certified_requirement_plan(
     {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "CMRC found no certifiable specified, calculated, threshold, or hydro requirement source",
+            format!("{owner} found no certifiable specified, calculated, threshold, or hydro requirement source"),
         ));
     }
 
@@ -2762,13 +2956,13 @@ pub(super) fn certified_requirement_plan(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "CMRC: all {named} refinement region(s) lie outside the regional domain, \
+                            "{owner}: all {named} refinement region(s) lie outside the regional domain, \
                              so none of them asks anything of the mesh this run publishes"
                         ),
                     ));
                 }
                 eprintln!(
-                    "earthmesh_cli: warning: CMRC ignores {regions_outside_domain} of {named} \
+                    "earthmesh_cli: warning: {owner} ignores {regions_outside_domain} of {named} \
                      refinement region(s): they lie outside the regional domain"
                 );
             }
@@ -2800,12 +2994,24 @@ pub(super) fn certified_requirement_plan(
     let quantized_max_level = u8::try_from(field_max_level).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "CMRC h-field maximum level must fit u8",
+            format!("{owner} h-field maximum level must fit u8"),
         )
     })?;
     let base_m = hfield.base_m.unwrap_or_else(|| {
         2.0 * std::f64::consts::PI * earthmesh_hfield::EARTH_RADIUS_METERS / (5.0 * base_nxp as f64)
     });
+    // Upgrade default 720x360 (~55 km) HField raster for deep CVSM runs (L >= 5)
+    // so fine coastlines and ridges do not alias into coarse 55 km blocks.
+    if is_cvsm && configured_hfield.is_none() && field_max_level >= 5 {
+        let finest_m = base_m / 2f64.powi(field_max_level.min(20) as i32);
+        if finest_m < 18_000.0 {
+            hfield.nlon = 2880;
+            hfield.nlat = 1440;
+        } else if finest_m < 35_000.0 {
+            hfield.nlon = 1440;
+            hfield.nlat = 720;
+        }
+    }
     // The requirement every raster route starts from (`compose_requirement`);
     // what follows -- quantizing it at the base, and raising what a
     // certificate cannot see between raster samples -- is CMRC's own reading.

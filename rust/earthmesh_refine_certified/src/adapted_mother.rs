@@ -8,7 +8,7 @@ use crate::{
     equidistributed_mother::equidistributed_certified_mother,
     outcome::GeometryCertifiedMotherGrid,
     requirement::{FinalCellRequirementCertificate, RasterLevelField},
-    stretched_mother::stretched_certified_mother,
+    stretched_mother::stretched_certified_mother_with_config,
 };
 
 /// A moved mother that passed every final certificate.
@@ -32,15 +32,37 @@ pub fn adapted_certified_mother(
     angle_contract: AngleContractId,
     max_cells: usize,
 ) -> Result<AdaptedMother, Vec<String>> {
-    let safe = base_subdivision
-        .checked_shl(chosen_level as u32)
-        .unwrap_or(usize::MAX);
-    let schmidt = stretched_certified_mother(
+    adapted_certified_mother_with_config(
         base_subdivision,
         chosen_level,
         raster,
         angle_contract,
         max_cells,
+        earthmesh_mesh::UniformMeshObjective::Balanced,
+        earthmesh_mesh::IcosahedronOrientation::PoleAligned,
+    )
+}
+
+pub fn adapted_certified_mother_with_config(
+    base_subdivision: usize,
+    chosen_level: usize,
+    raster: &RasterLevelField,
+    angle_contract: AngleContractId,
+    max_cells: usize,
+    uniform_objective: earthmesh_mesh::UniformMeshObjective,
+    orientation: earthmesh_mesh::IcosahedronOrientation,
+) -> Result<AdaptedMother, Vec<String>> {
+    let safe = base_subdivision
+        .checked_shl(chosen_level as u32)
+        .unwrap_or(usize::MAX);
+    let schmidt = stretched_certified_mother_with_config(
+        base_subdivision,
+        chosen_level,
+        raster,
+        angle_contract,
+        max_cells,
+        uniform_objective,
+        orientation,
     );
     // Only a mother coarser than the stretch's is worth equidistributing.
     let below = schmidt

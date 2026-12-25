@@ -28,6 +28,36 @@ fn mpas_full_builder_composes_geometry_payload_and_writer() {
     assert_eq!(mpas.weights_on_edge[2].len(), 20);
     assert!(mpas.nominal_min_dc > 0.0);
 
+    // Every closed cell's accumulated kiteAreasOnVertex (indexed by cellsOnVertex)
+    // must match areaCell, and each vertex's kites must sum to areaTriangle.
+    let mut kite_sum_by_cell = vec![0.0_f64; mpas.area_cell.len()];
+    for v in 1..mpas.cells_on_vertex.len() {
+        let tri_sum: f64 = mpas.kite_areas_on_vertex[v].iter().sum();
+        let tri_rel = (tri_sum - mpas.area_triangle[v]).abs() / mpas.area_triangle[v].max(1.0e-30);
+        assert!(
+            tri_rel < 1.0e-9,
+            "vertex {v} kite sum {tri_sum} != areaTriangle {} (rel={tri_rel})",
+            mpas.area_triangle[v]
+        );
+        for slot in 0..3 {
+            let cell_id = mpas.cells_on_vertex[v][slot];
+            if cell_id > 0 {
+                // `cells_on_vertex` stores 1-based file ids; payload row 0 is the single placeholder.
+                let row = cell_id as usize;
+                kite_sum_by_cell[row] += mpas.kite_areas_on_vertex[v][slot];
+            }
+        }
+    }
+    for c in 1..mpas.area_cell.len() {
+        let rel = (kite_sum_by_cell[c] - mpas.area_cell[c]).abs() / mpas.area_cell[c].max(1.0e-30);
+        assert!(
+            rel < 1.0e-9,
+            "cell {c} kite sum {} != areaCell {} (rel={rel})",
+            kite_sum_by_cell[c],
+            mpas.area_cell[c]
+        );
+    }
+
     let output = root.join("MPASOUT_NXP0009_global.nc4");
     let report =
         earthmesh_cli::write_mpas_mesh_netcdf(&output, &mpas).expect("write full MPAS mesh");
@@ -96,22 +126,49 @@ fn canonical_single_placeholder_fixture_mesh(
 }
 
 fn closed_fixture_mesh() -> earthmesh_cli::unstructured_mesh_support::UnstructuredMesh {
+    // Regular spherical tetrahedron (all four primal faces strictly non-inverted;
+    // each dual vertex sits at the antipode of the opposite cell center).
+    const TET_LAT: f64 = 35.264_389_682_754_654;
     earthmesh_cli::unstructured_mesh_support::UnstructuredMesh {
         m_points: vec![
             earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
             earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.2, lat: 0.2 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.8, lat: 0.2 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.2, lat: 0.8 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.8, lat: 0.8 },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 45.0,
+                lat: -TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -45.0,
+                lat: TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 135.0,
+                lat: TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -135.0,
+                lat: -TET_LAT,
+            },
         ],
         w_points: vec![
             earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
             earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 1.0, lat: 0.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 0.0, lat: 1.0 },
-            earthmesh_cli::coordinate_types::LonLatPoint { lon: 1.0, lat: 1.0 },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 45.0,
+                lat: TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -45.0,
+                lat: -TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: 135.0,
+                lat: -TET_LAT,
+            },
+            earthmesh_cli::coordinate_types::LonLatPoint {
+                lon: -135.0,
+                lat: TET_LAT,
+            },
         ],
         m_to_w: vec![
             [1, 1, 1],

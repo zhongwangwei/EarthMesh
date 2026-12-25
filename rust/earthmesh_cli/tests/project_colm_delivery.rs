@@ -137,6 +137,7 @@ fn project_cli_colm_mesh_delivery_emits_only_after_successful_project_gate() {
             colm_mesh: Some(ColmMeshDeliveryConfig {
                 pixels_per_degree: 1,
             }),
+            ..ProjectDeliveryConfig::default()
         };
 
         let output = run_project(&root, &project);

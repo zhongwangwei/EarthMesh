@@ -212,7 +212,7 @@ fn create_malformed(path: &Path, case: &str) {
         "earthmesh_hfield_max_level",
         match case {
             "level_zero" => 0_i32,
-            "level_six" => 6_i32,
+            "level_twenty_one" => 21_i32,
             _ => 5_i32,
         },
     )
@@ -295,7 +295,7 @@ fn rejects_malformed_hfield_headers_and_values() {
         "zero_base",
         "nan_base",
         "level_zero",
-        "level_six",
+        "level_twenty_one",
         "bad_semantics",
     ] {
         let root = root(case);
@@ -317,7 +317,7 @@ fn invalid_hfield_metadata_does_not_overwrite_existing_gridfile() {
     write_gridfile(&output, Some(&old));
     let before = fs::read(&output).unwrap();
     let mut invalid = old;
-    invalid.max_level = 6;
+    invalid.max_level = 21;
 
     let err = earthmesh_cli::unstructured_mesh_io::write_unstructured_mesh_netcdf_with_metadata(
         &output,

@@ -1,4 +1,4 @@
-use crate::certified_options::read_certified_options;
+use crate::certified_options::{read_certified_options, read_cvsm_options};
 use crate::final_quality_non_negative_usize;
 use crate::gridfile_mesh_from_one_based_state;
 use crate::initial_triangulation_from_gridfile;
@@ -50,7 +50,9 @@ use rayon::prelude::*;
 
 use super::outputs::{write_refined_outputs, MethodCMetadataSlices};
 
-use super::certified_pipeline::{deliver_certified, refine_with_certified_as_grid};
+use super::certified_pipeline::{
+    deliver_certified, refine_with_certified_as_grid, refine_with_cvsm_as_grid,
+};
 
 const REMAP_CSV_CHUNK_ROWS: usize = 4096;
 
@@ -146,8 +148,8 @@ pub(super) fn run_refine_pipeline_in_workspace(
         ));
     }
     let (refined, inputs) = match backend {
-        // CMRC builds its own certified mother grid rather than refining the
-        // shared source mesh, so it skips that preparation.
+        // CMRC and CVSM build their own certified mother grids rather than
+        // refining the shared source mesh, so they skip that preparation.
         RefinementBackend::Certified => {
             let mut certified_options = read_certified_options(&contents)?;
             certified_options.quality_thresholds =
@@ -156,6 +158,18 @@ pub(super) fn run_refine_pipeline_in_workspace(
                 &contents,
                 &config,
                 certified_options,
+                workdir,
+                max_tris,
+                output_dir,
+            )?
+        }
+        RefinementBackend::Cvsm => {
+            let mut cvsm_options = read_cvsm_options(&contents)?;
+            cvsm_options.quality_thresholds = crate::quality_thresholds_from_namelist(&quality);
+            refine_with_cvsm_as_grid(
+                &contents,
+                &config,
+                cvsm_options,
                 workdir,
                 max_tris,
                 output_dir,
@@ -917,6 +931,7 @@ fn refine_from_shared_source(
                         adaptive_run,
                         lepp_hard_regions: Vec::new(),
                         icon_nest: None,
+                        stretch_plan: None,
                     },
                     diagnostics: BackendDiagnostics {
                         state: Some(state),
@@ -931,7 +946,9 @@ fn refine_from_shared_source(
                 }
             }
         }
-        RefinementBackend::Certified => unreachable!("CMRC does not refine the shared source mesh"),
+        RefinementBackend::Certified | RefinementBackend::Cvsm => {
+            unreachable!("CMRC/CVSM do not refine the shared source mesh")
+        }
     };
     Ok((
         refined,
@@ -996,6 +1013,7 @@ fn finish_refined(
                 adaptive_run,
                 lepp_hard_regions,
                 icon_nest,
+                stretch_plan,
             },
         diagnostics:
             BackendDiagnostics {
@@ -1296,7 +1314,12 @@ fn finish_refined(
             lepp_targets.as_ref().map(|targets| {
                 targets as &dyn crate::refinement_demand::width::ResolvedTargetWidths
             }),
-        )?,
+        )?
+        .or_else(|| {
+            stretch_plan.map(|(focus, factor)| {
+                crate::refinement_demand::width::NominalDemandWidth::schmidt_stretch(focus, factor)
+            })
+        }),
         hard_center_demand.as_deref(),
         "",
         native_cartesian_xy,
@@ -1467,7 +1490,14 @@ fn finish_refined(
                     .as_ref()
                     .map(|(report, _, base_m, _)| (report, *base_m)),
                 None,
-            )?,
+            )?
+            .or_else(|| {
+                stretch_plan.map(|(focus, factor)| {
+                    crate::refinement_demand::width::NominalDemandWidth::schmidt_stretch(
+                        focus, factor,
+                    )
+                })
+            }),
             hard_center_demand.as_deref(),
             "_lepp",
             native_cartesian_xy,
@@ -1852,6 +1882,8 @@ pub(super) struct RefinedDemandRecord {
     pub(super) lepp_hard_regions: Vec<earthmesh_mesh::RefinementRegion>,
     /// The demand an `icon_nest` run serves with nests cut in the tail.
     pub(super) icon_nest: Option<super::icon_nest::IconNestDemand>,
+    /// The analytic Schmidt stretch `(focus, factor)` when `refine_backend = stretch`.
+    pub(super) stretch_plan: Option<([f64; 3], f64)>,
 }
 
 /// A backend's own account of the run. Reported and archived, not interpreted.
@@ -2783,6 +2815,7 @@ fn refine_with_stretch(
         demand: RefinedDemandRecord {
             hfield_context: hfield,
             adaptive_run,
+            stretch_plan: Some((focus, factor)),
             ..RefinedDemandRecord::default()
         },
         diagnostics: BackendDiagnostics {
@@ -4122,7 +4155,10 @@ fn effective_refinement_spring_iterations(backend: RefinementBackend, requested:
     // run refines nothing in place, so there is nothing to smooth.
     if matches!(
         backend,
-        RefinementBackend::Certified | RefinementBackend::Stretch | RefinementBackend::IconNest
+        RefinementBackend::Certified
+            | RefinementBackend::Cvsm
+            | RefinementBackend::Stretch
+            | RefinementBackend::IconNest
     ) {
         0
     } else {

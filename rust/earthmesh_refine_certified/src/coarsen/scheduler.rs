@@ -924,26 +924,8 @@ fn run_elastic_component_epochs_impl(
         let edge_sites = region
             .map(|region| region.scope.geometry_scope(grid, state.mesh()).edge_sites)
             .unwrap_or_default();
-        let mut fixed_sites = edge_sites.clone();
-        {
-            let mesh_ref = &state.mesh().mesh;
-            let source_slots = &state.mesh().source_vertex_slots;
-            let delivered = state.source_delivered_levels();
-            let site_level = |site: usize| -> Option<usize> {
-                source_slots
-                    .get(site)
-                    .copied()
-                    .flatten()
-                    .and_then(|source| delivered.get(source).copied().flatten())
-            };
-            for site in mesh_ref.active_vertex_slots() {
-                if !edge_sites.contains(&site) && site_level(site) == Some(config.max_level) {
-                    fixed_sites.insert(site);
-                }
-            }
-        }
         let mut working_mesh = state.mesh().mesh.clone();
-        let pre_repair_positions = working_mesh.vertices().to_vec();
+        let pre_repair_mesh = working_mesh.clone();
         let n_verts = working_mesh.vertices().len();
         let mut site_cell_id: Vec<Option<usize>> = vec![None; n_verts];
         let mut site_delivered_level: Vec<Option<usize>> = vec![None; n_verts];
@@ -960,6 +942,58 @@ fn run_elastic_component_epochs_impl(
                     .and_then(|source| delivered.get(source).copied().flatten());
                 site_certifies[site] =
                     region.is_none_or(|region| region.scope.certifies(state.mesh(), site));
+            }
+        }
+        // Build fixed_sites:
+        // - Always freeze edge_sites.
+        // - For regional/on-demand builds, freeze non-certified frame sites and sites
+        //   sharing a triangle with any edge_site so the frame border stays exact.
+        // - Keep only deep-core max_level sites (> MAX_LEVEL_TRANSITION_RINGS hops from
+        //   any coarser site) frozen; allow the outer max_level transition halo to ease
+        //   gradually into coarser levels while certify_local enforces delivered >= required.
+        let mut fixed_sites = edge_sites.clone();
+        {
+            let mut vertex_neighbors: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+            for face in working_mesh.active_triangle_slots() {
+                let tri = working_mesh.triangles()[face];
+                let touches_edge = tri.iter().any(|v| edge_sites.contains(v));
+                if region.is_some() && touches_edge {
+                    for &v in &tri {
+                        fixed_sites.insert(v);
+                    }
+                }
+                for &a in &tri {
+                    for &b in &tri {
+                        if a != b {
+                            vertex_neighbors[a].push(b);
+                        }
+                    }
+                }
+            }
+            if region.is_some() {
+                for site in working_mesh.active_vertex_slots() {
+                    if !site_certifies[site] {
+                        fixed_sites.insert(site);
+                    }
+                }
+            }
+            let seeds: Vec<usize> = working_mesh
+                .active_vertex_slots()
+                .filter(|&site| site_delivered_level[site].is_some_and(|lvl| lvl < config.max_level))
+                .collect();
+            let dist = super::dual_repair::weighted_transition_distances(
+                &vertex_neighbors,
+                &site_delivered_level,
+                seeds,
+                super::dual_repair::MAX_WEIGHTED_BAND_DISTANCE,
+            );
+            for site in working_mesh.active_vertex_slots() {
+                if !edge_sites.contains(&site)
+                    && site_delivered_level[site] == Some(config.max_level)
+                    && dist[site] > super::dual_repair::MAX_WEIGHTED_BAND_DISTANCE
+                {
+                    fixed_sites.insert(site);
+                }
             }
         }
         let whole_cells = region.map_or_else(
@@ -1025,17 +1059,143 @@ fn run_elastic_component_epochs_impl(
             }
             Ok(())
         };
-        let accepted = super::dual_repair::repair_dual_edges_whole_mesh(
-            &mut working_mesh,
+        let pre_summary = super::dual_repair::dual_quality_summary(
+            &working_mesh,
             &edge_sites,
-            &fixed_sites,
-            config.angle_contract,
             &config.quality_thresholds,
-            timing_enabled,
-            &mut certify_local,
         );
+        let mut accepted = 0usize;
+        let mut best_attempt: Option<((usize, i64), usize, earthmesh_mesh::MeshState)> = None;
+        let attempts = [
+            (4usize, 25usize, 15usize, true, 1.0_f64),
+            (2, 20, 12, true, 0.6),
+            (1, 40, 20, false, 1.0),
+            (0, 0, 0, false, 1.0),
+        ];
+        for (attempt_idx, &(macro_cycles, spring_iters, cvt_iters, allow_flips, step_scale)) in
+            attempts.iter().enumerate()
+        {
+            if attempt_idx > 0 {
+                working_mesh = pre_repair_mesh.clone();
+            }
+            let (stage_a_moves, stage_a_flips) =
+                super::dual_repair::relax_transition_zones_whole_mesh(
+                    &mut working_mesh,
+                    &edge_sites,
+                    &fixed_sites,
+                    &site_delivered_level,
+                    config.angle_contract,
+                    macro_cycles,
+                    spring_iters,
+                    cvt_iters,
+                    allow_flips,
+                    step_scale,
+                    timing_enabled,
+                    &mut certify_local,
+                );
+            let mut stage_b_thresholds = config.quality_thresholds;
+            if stage_a_moves > 0 || stage_a_flips > 0 {
+                if let Some(stage_a_adj) =
+                    super::dual_repair::max_adjacent_resolution_ratio(&working_mesh, &edge_sites)
+                {
+                    stage_b_thresholds.max_adjacent_resolution_ratio_warn = (stage_a_adj + 0.015)
+                        .min(config.quality_thresholds.max_adjacent_resolution_ratio_warn);
+                }
+            }
+            let stage_b_moves = if stage_a_moves > 0 || stage_a_flips > 0 {
+                super::dual_repair::repair_dual_edges_post_relaxation(
+                    &mut working_mesh,
+                    &edge_sites,
+                    &fixed_sites,
+                    config.angle_contract,
+                    &stage_b_thresholds,
+                    timing_enabled,
+                    &mut certify_local,
+                )
+            } else {
+                super::dual_repair::repair_dual_edges_whole_mesh(
+                    &mut working_mesh,
+                    &edge_sites,
+                    &fixed_sites,
+                    config.angle_contract,
+                    &stage_b_thresholds,
+                    timing_enabled,
+                    &mut certify_local,
+                )
+            };
+            let stage_c_adj_cap =
+                super::dual_repair::max_adjacent_resolution_ratio(&working_mesh, &edge_sites)
+                    .map_or(adj_limit, |a| a.min(adj_limit));
+            let stage_c_moves = super::dual_repair::polish_cvt_strict_whole_mesh(
+                &mut working_mesh,
+                &edge_sites,
+                &fixed_sites,
+                &site_delivered_level,
+                config.angle_contract,
+                &config.quality_thresholds,
+                stage_c_adj_cap,
+                timing_enabled,
+                &mut certify_local,
+            );
+            let post_summary = super::dual_repair::dual_quality_summary(
+                &working_mesh,
+                &edge_sites,
+                &config.quality_thresholds,
+            );
+            let is_relaxed = macro_cycles > 0 && (spring_iters > 0 || cvt_iters > 0 || allow_flips);
+            let (non_regressing, zero_warnings, rank_key) = match (pre_summary, post_summary) {
+                (Some(pre), Some(post)) => {
+                    let total_w = post.ratio_warnings + post.cv_warnings + post.adj_warnings;
+                    let nr = post.ratio_warnings <= pre.ratio_warnings
+                        && post.cv_warnings <= pre.cv_warnings
+                        && post.adj_warnings <= pre.adj_warnings
+                        && post.max_adj <= adj_limit;
+                    let zw = total_w == 0 && post.max_adj <= adj_limit;
+                    (nr, zw, (total_w, (post.max_adj * 1.0e6).round() as i64))
+                }
+                _ => (false, false, (usize::MAX, i64::MAX)),
+            };
+            let short_circuit = if is_relaxed {
+                zero_warnings
+            } else {
+                non_regressing
+            };
+            if timing_enabled {
+                eprintln!(
+                    "earthmesh_cli: cmrc_detail phase=post_epoch_relax_attempt idx={attempt_idx} \
+                     cycles={macro_cycles} spring={spring_iters} cvt={cvt_iters} flips={stage_a_flips} scale={step_scale:.2} \
+                     moves=({stage_a_moves},{stage_b_moves},{stage_c_moves}) \
+                     non_regressing={non_regressing} zero_warnings={zero_warnings} \
+                     pre={pre_summary:?} post={post_summary:?}"
+                );
+            }
+            if non_regressing
+                && best_attempt
+                    .as_ref()
+                    .is_none_or(|(best_key, _, _)| rank_key < *best_key)
+            {
+                best_attempt = Some((
+                    rank_key,
+                    stage_a_moves + stage_a_flips + stage_b_moves + stage_c_moves,
+                    working_mesh.clone(),
+                ));
+            }
+            if short_circuit {
+                accepted = stage_a_moves + stage_a_flips + stage_b_moves + stage_c_moves;
+                break;
+            }
+            if attempt_idx + 1 == attempts.len() {
+                if let Some((_, best_moves, best_mesh)) = best_attempt.take() {
+                    working_mesh = best_mesh;
+                    accepted = best_moves;
+                } else {
+                    working_mesh = pre_repair_mesh.clone();
+                    accepted = 0;
+                }
+            }
+        }
         if accepted > 0 {
-            if let Err(reason) = state.sync_mesh_positions(working_mesh.vertices()) {
+            if let Err(reason) = state.sync_mesh_state(&working_mesh) {
                 return ElasticCmrcOutcome::InvalidInput { reason };
             }
             let adj_ok =
@@ -1073,7 +1233,7 @@ fn run_elastic_component_epochs_impl(
                             "earthmesh_cli: cmrc_detail phase=post_epoch_dual_repair_global_rejected reason={reason}"
                         );
                     }
-                    if let Err(sync_err) = state.sync_mesh_positions(&pre_repair_positions) {
+                    if let Err(sync_err) = state.sync_mesh_state(&pre_repair_mesh) {
                         return ElasticCmrcOutcome::InvalidInput { reason: sync_err };
                     }
                 }

@@ -4,6 +4,7 @@ pub mod certificate;
 pub mod coarsen;
 mod config;
 pub mod construction;
+mod density_scvt;
 mod equidistributed_mother;
 mod fingerprint;
 mod mother_geometry;
@@ -35,7 +36,12 @@ pub use outcome::{
     FinalCertificationEvidence, GeometryCertifiedMotherGrid, SafeFallbackReason,
 };
 
-pub use adapted_mother::{adapted_certified_mother, AdaptedMother};
+pub use adapted_mother::{
+    adapted_certified_mother, adapted_certified_mother_with_config, AdaptedMother,
+};
+pub use density_scvt::{
+    density_scvt_certified_mesh, density_scvt_certified_mesh_with_config, DensityScvtMesh,
+};
 pub use equidistributed_mother::{equidistributed_certified_mother, EquidistributedMother};
 pub use requirement::{
     certify_final_cell_requirements, certify_final_cell_requirements_from_raster,
@@ -45,4 +51,8 @@ pub use requirement::{
     FinalCellRequirementReport, FinalCellRequirementResiduals, RasterLevelField,
     RequirementWitness, SourceLevelField, TargetLevelField,
 };
-pub use stretched_mother::{stretched_certified_mother, StretchedMother};
+pub use stretched_mother::{
+    stretched_certified_mother, stretched_certified_mother_fixed_cells,
+    stretched_certified_mother_fixed_cells_with_config, stretched_certified_mother_with_config,
+    StretchedMother,
+};

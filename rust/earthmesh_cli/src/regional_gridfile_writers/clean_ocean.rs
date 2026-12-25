@@ -86,6 +86,34 @@ pub fn write_clean_regional_ocean_gridfile_for_region(
     mask_sea_ratio: f64,
     work_dir: &Path,
 ) -> io::Result<MaskPostprocDomainIoPlan> {
+    write_clean_regional_ocean_gridfile_for_region_with_snap_options(
+        global_gridfile,
+        region,
+        landtype_file,
+        nxp,
+        gridnum_perdegree,
+        mask_sea_ratio,
+        work_dir,
+        Some(super::boundary_snap::BoundarySnapOptions::default()),
+    )
+}
+
+/// Same as [`write_clean_regional_ocean_gridfile_for_region`] with explicit
+/// optional boundary-snapping options. `None` disables snapping by default
+/// (preserving exact parent coordinates for CMRC lineage audits) unless
+/// `EARTHMESH_BOUNDARY_SNAP=1` is set; `EARTHMESH_BOUNDARY_SNAP=0` always
+/// disables snapping.
+#[allow(clippy::too_many_arguments)]
+pub fn write_clean_regional_ocean_gridfile_for_region_with_snap_options(
+    global_gridfile: &Path,
+    region: &GridRegion,
+    landtype_file: &Path,
+    nxp: usize,
+    gridnum_perdegree: usize,
+    mask_sea_ratio: f64,
+    work_dir: &Path,
+    snap_options: Option<super::boundary_snap::BoundarySnapOptions>,
+) -> io::Result<MaskPostprocDomainIoPlan> {
     let nlons_source = gridnum_perdegree.checked_mul(360).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -200,14 +228,40 @@ pub fn write_clean_regional_ocean_gridfile_for_region(
         report.renewal.is_in_domain_ustr.len(),
         &source_levels,
     )?;
-    if final_metadata.m.is_some()
+    let mut final_mesh = report.finalization.mesh;
+    let effective_snap = match std::env::var("EARTHMESH_BOUNDARY_SNAP").ok().as_deref() {
+        Some("0") => None,
+        Some("1") => Some(snap_options.unwrap_or_default()),
+        _ => snap_options,
+    };
+    let snapped = if let Some(opts) = effective_snap {
+        let snap_report =
+            super::boundary_snap::snap_regional_tri_boundary_nodes(&mut final_mesh, region, opts);
+        if snap_report.snapped_nodes > 0 {
+            eprintln!(
+                "earthmesh_cli: boundary_snap boundary={} snapped={} corners={} rejected={} smoothed_interior={}",
+                snap_report.boundary_nodes,
+                snap_report.snapped_nodes,
+                snap_report.snapped_corners,
+                snap_report.rejected_nodes,
+                snap_report.smoothed_interior_nodes
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if snapped
+        || final_metadata.m.is_some()
         || final_metadata.w.is_some()
         || final_metadata.mpas.is_some()
         || final_metadata.hfield.is_some()
     {
         write_unstructured_mesh_netcdf_with_metadata(
             &plan.result_gridfile,
-            &report.finalization.mesh,
+            &final_mesh,
             final_metadata.slices(),
         )?;
     }

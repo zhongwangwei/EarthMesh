@@ -126,10 +126,9 @@ fn normalized_lon_rad(lon_rad: f64) -> f64 {
 }
 
 fn rounded_pair(lon_rad: f64, lat_rad: f64) -> (i64, i64) {
-    (
-        (normalized_lon_rad(lon_rad) * 1.0e12).round() as i64,
-        (lat_rad * 1.0e12).round() as i64,
-    )
+    let tau_q = (std::f64::consts::TAU * 1.0e11).round() as i64;
+    let lon_q = ((normalized_lon_rad(lon_rad) * 1.0e11).round() as i64).rem_euclid(tau_q);
+    (lon_q, (lat_rad * 1.0e11).round() as i64)
 }
 
 fn read_f64(file: &netcdf::File, name: &str) -> Vec<f64> {

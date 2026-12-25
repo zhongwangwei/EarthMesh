@@ -12,7 +12,9 @@ use coordinate_types::{GridRegion, LonLatPoint, PreparedGridRegion};
 pub use earthmesh_geometry::coordinate_types;
 pub(crate) use mask_source_discovery::{source_extension, unsupported_mask_source};
 mod certified_options;
-pub use certified_options::{quality_thresholds_from_namelist, read_certified_options};
+pub use certified_options::{
+    quality_thresholds_from_namelist, read_certified_options, read_cvsm_options,
+};
 use earthmesh_delivery::fs_support;
 use earthmesh_delivery::json_support;
 pub use earthmesh_delivery::unstructured_mesh_support;
@@ -31,7 +33,7 @@ pub(crate) use json_support::{
 use merit_tile_selection::MeritLonLatBbox;
 pub(crate) use unstructured_mesh_support::{
     gridfile_m_row_layout, gridfile_w_row_layout, mesh_row_for_canonical_id, unstructured_dimc,
-    validate_published_cell_degrees, validate_unstructured_mesh,
+    validate_published_cell_degrees,
 };
 use unstructured_mesh_support::{
     GridfileCellKind, GridfileMeshPoints, GridfileMetadataSlices, IapMeshReadPayload,
@@ -148,7 +150,6 @@ pub use earthmesh_inputs::area_judge_types;
 pub use earthmesh_inputs::getcontain_geometry;
 pub use earthmesh_inputs::getcontain_types;
 pub use earthmesh_inputs::lambert_mode4_io;
-pub(crate) use fvcom_mesh_writer::write_fvcom_ns_records;
 use fvcom_mesh_writer::{fvcom_mesh_2dm_output_path, FvcomMesh2dmWriteReport};
 use getcontain_types::{
     GetContainMeshKind, GetContainRefineFileRunConfig, GetContainRefineFileRunReport,
@@ -192,7 +193,8 @@ pub use earthmesh_delivery::mask_postproc_layout;
 pub use earthmesh_delivery::mask_postproc_ocean;
 pub use earthmesh_delivery::mask_postproc_patchtypes;
 use mask_postproc_atmos::{
-    write_mask_postproc_atmos_mpas_netcdf, write_mask_postproc_atmos_mpas_simple_netcdf,
+    write_mask_postproc_atmos_mpas_netcdf_with_format,
+    write_mask_postproc_atmos_mpas_simple_netcdf_with_format,
 };
 pub(crate) use mask_postproc_layout::ensure_leading_mask_postproc_placeholder;
 use mask_postproc_layout::{
@@ -223,7 +225,8 @@ pub use earthmesh_delivery::mpas_unstructured_mesh_builders;
 pub use earthmesh_delivery::open_boundary_sites;
 pub use earthmesh_delivery::quality_global_writer;
 use gridfile_output_writers::{
-    write_mpas_mesh_from_netcdf_inputs, write_mpas_simple_mesh_from_netcdf_inputs,
+    write_mpas_mesh_from_netcdf_inputs_with_format,
+    write_mpas_simple_mesh_from_netcdf_inputs_with_format,
 };
 pub use icon_writer::{
     validate_icon_nest_set, write_icon_from_final_gridfile,

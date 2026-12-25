@@ -110,9 +110,13 @@ fn project_cli_accepts_candidate_when_guarded_quality_strictly_improves() {
     // nothing to do; this exercises the repair and its selection.
     let project = project.replace("expert:\n", "expert:\n  hex_cell_evening: false\n");
     fs::write(&project_path, project).unwrap();
+    // Use the lightly relaxed 1-iteration legacy spring baseline rather than
+    // the converged default primal-dual mother grid so pass-2 Method-C repair
+    // strictly improves all guarded quality metrics.
     let output = support::output(
         Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
             .current_dir(&root)
+            .env("EARTHMESH_UNIFORM_OPTIMIZER", "legacy_spring")
             .args([
                 "--project",
                 project_path.to_str().unwrap(),

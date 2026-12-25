@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::super::cli_args::{parse_nonnegative_i32, parse_positive_usize, usage};
 use super::super::cli_mkgrd_output::{
@@ -45,6 +45,115 @@ pub(crate) fn run_mkgrd_or_project(
         let _ = message;
     }
     result
+}
+
+struct TempPathGuard(Option<PathBuf>);
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let result = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            let _ = result;
+        }
+    }
+}
+
+fn rewrite_mkgrd_mpas_netcdf_format(
+    input: &str,
+    format: earthmesh_project::MpasNetcdfFormat,
+) -> Result<String, String> {
+    let mut in_mkgrd = false;
+    let mut found_mkgrd = false;
+    let mut closed_mkgrd = false;
+    let mut out = String::with_capacity(input.len() + 48);
+    let assignment = format!("  NL%mpas_netcdf_format = '{}'\n", format.engine_str());
+
+    for chunk in input.split_inclusive('\n') {
+        let trimmed = chunk.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !found_mkgrd && (lower == "&mkgrd" || lower.starts_with("&mkgrd ") || lower.starts_with("&mkgrd\t")) {
+            in_mkgrd = true;
+            found_mkgrd = true;
+            out.push_str(chunk);
+            continue;
+        }
+        if in_mkgrd {
+            if trimmed == "/" {
+                out.push_str(&assignment);
+                out.push_str(chunk);
+                in_mkgrd = false;
+                closed_mkgrd = true;
+                continue;
+            }
+            let key = trimmed
+                .split_once('=')
+                .map(|(lhs, _)| lhs.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if key == "nl%mpas_netcdf_format" || key == "mpas_netcdf_format" {
+                continue;
+            }
+        }
+        out.push_str(chunk);
+    }
+
+    if !found_mkgrd || !closed_mkgrd {
+        return Err("cannot apply --mpas-format: namelist has no closed &mkgrd block".to_string());
+    }
+    earthmesh_core::EarthmeshConfig::from_mkgrd_namelist(&out)
+        .map_err(|err| format!("failed to validate namelist after --mpas-format override: {err}"))?;
+    Ok(out)
+}
+
+fn stage_namelist_with_mpas_format(
+    source_path: &str,
+    format: earthmesh_project::MpasNetcdfFormat,
+) -> Result<(String, PathBuf), String> {
+    let raw = fs::read_to_string(source_path)
+        .map_err(|err| format!("failed to read namelist {source_path}: {err}"))?;
+    let updated = rewrite_mkgrd_mpas_netcdf_format(&raw, format)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = format!(".earthmesh-mpas-fmt-{}-{nanos}.nml", std::process::id());
+    let source = Path::new(source_path);
+    let sibling_parent = match source.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => env::current_dir().map_err(|err| err.to_string())?,
+    };
+    let sibling_path = sibling_parent.join(&file_name);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&sibling_path)
+    {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(updated.as_bytes()).map_err(|err| {
+                let _ = fs::remove_file(&sibling_path);
+                format!("write staged namelist {}: {err}", sibling_path.display())
+            })?;
+            Ok((sibling_path.to_string_lossy().into_owned(), sibling_path))
+        }
+        Err(_) => {
+            let dir = env::temp_dir().join(format!(
+                "earthmesh-mpas-fmt-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir)
+                .map_err(|err| format!("create temp dir {}: {err}", dir.display()))?;
+            let path = dir.join("override.nml");
+            fs::write(&path, updated).map_err(|err| {
+                let _ = fs::remove_dir_all(&dir);
+                format!("write staged namelist {}: {err}", path.display())
+            })?;
+            Ok((path.to_string_lossy().into_owned(), dir))
+        }
+    }
 }
 
 /// Quality reports under a run directory, if the run got far enough to write
@@ -97,11 +206,21 @@ fn run_prepared_mkgrd(
     let mut mask_restart_max_iter: i32 = 0;
     let mut mask_postproc_num_vertex: Option<usize> = None;
     let mut quiet = false;
+    let mut cli_mpas_format: Option<earthmesh_project::MpasNetcdfFormat> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--quiet" => {
                 quiet = true;
+            }
+            "--mpas-format" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage("--mpas-format requires netcdf4 or cdf5"))?;
+                cli_mpas_format = Some(
+                    earthmesh_project::MpasNetcdfFormat::parse_str(&value)
+                        .map_err(|msg| usage(&msg))?,
+                );
             }
             "--max-tris" => {
                 let value = args
@@ -177,6 +296,28 @@ fn run_prepared_mkgrd(
             }
             "-h" | "--help" => return Err(usage("")),
             other => return Err(usage(&format!("unknown argument {other}"))),
+        }
+    }
+
+    let mut _mpas_override_cleanup = TempPathGuard(None);
+    if let Some(fmt) = cli_mpas_format {
+        if let Some(spec) = project.as_mut() {
+            if !matches!(
+                spec.config.target.model_format,
+                earthmesh_project::ModelFormat::Mpas
+                    | earthmesh_project::ModelFormat::MpasOcean
+                    | earthmesh_project::ModelFormat::MpasSimple
+            ) {
+                return Err(format!(
+                    "--mpas-format requires an MPAS target (Mpas, MpasOcean, or MpasSimple), got {:?}",
+                    spec.config.target.model_format
+                ));
+            }
+            spec.config.delivery.mpas_netcdf_format = Some(fmt);
+        } else {
+            let (staged_path, temp_dir) = stage_namelist_with_mpas_format(&namelist, fmt)?;
+            namelist = staged_path;
+            _mpas_override_cleanup.0 = Some(temp_dir);
         }
     }
 
@@ -294,6 +435,7 @@ fn run_prepared_mkgrd(
             if spec.config.refinement.backend.owns_quality_repair() {
                 let owner = match spec.config.refinement.backend {
                     earthmesh_project::RefinementBackend::Certified => "CMRC",
+                    earthmesh_project::RefinementBackend::Cvsm => "CVSM",
                     _ => unreachable!("only repair-owning backends enter this branch"),
                 };
                 let reason = match verdict {
@@ -609,120 +751,60 @@ fn run_prepared_mkgrd(
                         println!("{role}={}", path.display());
                         model_artifacts.insert(role, path);
                     }
-                } else if spec.config.target.model_format == earthmesh_project::ModelFormat::Icon {
-                    if spec.config.target.cell == earthmesh_project::MeshCellKind::Tri {
-                        let stem = gridfile.file_stem().unwrap_or_default().to_string_lossy();
-                        let output = gridfile
-                            .parent()
-                            .unwrap_or_else(|| std::path::Path::new("."))
-                            .join("standard")
-                            .join(format!("ICON_{stem}.nc4"));
-                        let nxp = usize::try_from(spec.config.try_lower()?.mkgrd.nxp)
-                            .map_err(|err| format!("project ICON NXP: {err}"))?;
-                        let parent = refinement_parent_gridfile(&report)
-                            .filter(|parent| *parent != gridfile);
-                        let icon = match parent {
-                            Some(parent) => {
-                                earthmesh_cli::write_icon_from_final_gridfile_with_parent(
-                                    gridfile, parent, &output, nxp,
-                                )
-                            }
-                            None => earthmesh_cli::write_icon_from_final_gridfile(
-                                gridfile, &output, nxp,
-                            ),
-                        };
-                        match icon {
-                            Ok(icon) => {
-                                if let Some(parent) = parent {
-                                    println!("icon_parent_gridfile={}", parent.display());
+                } else if spec.config.target.model_format != earthmesh_project::ModelFormat::CoLM {
+                    let parent = refinement_parent_gridfile(&report)
+                        .filter(|parent| *parent != gridfile);
+                    let nxp = usize::try_from(spec.config.try_lower()?.mkgrd.nxp)
+                        .ok()
+                        .filter(|&n| n > 0);
+                    let mpas_netcdf_format = spec
+                        .config
+                        .delivery
+                        .mpas_netcdf_format
+                        .unwrap_or_default();
+                    let registry = earthmesh_delivery::ModelDeliveryRegistry::default_registry();
+                    let outcome = registry
+                        .deliver(earthmesh_delivery::ModelDeliveryRequest {
+                            gridfile,
+                            parent,
+                            quality: &final_quality,
+                            format: spec.config.target.model_format,
+                            cell: spec.config.target.cell,
+                            nxp,
+                            mpas_netcdf_format,
+                            admitted_points: None,
+                            parent_topology_verified: false,
+                            defer_model_exports: false,
+                            policy: earthmesh_delivery::ModelDeliveryPolicy::StrictProject,
+                        })
+                        .map_err(|err| {
+                            format!(
+                                "project {} final delivery: {err}",
+                                spec.config.target.model_format.spec().canonical_name
+                            )
+                        })?;
+                    if let Some(reason) = outcome.skip_reason {
+                        eprintln!("earthmesh_cli: {reason}; native gridfile retained");
+                        if outcome.artifacts.is_empty()
+                            && spec.config.target.model_format == earthmesh_project::ModelFormat::Icon
+                            && spec.config.target.cell == earthmesh_project::MeshCellKind::Tri
+                        {
+                            adapter_skip_reason = Some(reason);
+                        }
+                    }
+                    for (key, val) in outcome.summary_kv {
+                        match key {
+                            "fvcom_boundary_status" => {
+                                if val == "no_open_chains_classified" {
+                                    eprintln!("earthmesh_cli: FVCOM has boundary edges but no classified open-boundary chains; boundary conditions and forcing are not certified by mesh export");
                                 }
-                                println!("icon_mesh_input={}", icon.output.display());
-                                model_artifacts.insert("icon_mesh_input", icon.output);
-                                println!(
-                                    "icon_cells={} icon_vertices={} icon_edges={} icon_global_grid={}",
-                                    icon.cells, icon.vertices, icon.edges, icon.global_grid
-                                );
+                                println!("{key}={val}");
                             }
-                            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                                let reason = format!("ICON adapter skipped: {err}");
-                                eprintln!("earthmesh_cli: {reason}; native gridfile retained");
-                                adapter_skip_reason = Some(reason);
-                            }
-                            Err(err) => return Err(format!("project ICON final delivery: {err}")),
+                            "icon_stats" | "fvcom_stats" => println!("{val}"),
+                            _ => println!("{key}={val}"),
                         }
-                    } else {
-                        eprintln!("earthmesh_cli: ICON specialized export requires triangular cells; grid-only delivery");
                     }
-                }
-                if spec.config.target.model_format == earthmesh_project::ModelFormat::Fvcom {
-                    if spec.config.target.cell == earthmesh_project::MeshCellKind::Tri {
-                        let stem = gridfile.file_stem().unwrap_or_default().to_string_lossy();
-                        let output = gridfile
-                            .parent()
-                            .unwrap_or_else(|| std::path::Path::new("."))
-                            .join("standard")
-                            .join(format!("FVCOM_{stem}.2dm"));
-                        let fvcom = earthmesh_cli::regional_gridfile_writers::write_fvcom_from_final_gridfile(gridfile, &output)
-                            .map_err(|err| format!("project FVCOM final delivery: {err}"))?;
-                        let boundary_status = if final_quality.topology.boundary_edge_count == 0 {
-                            "closed_mesh"
-                        } else if fvcom.boundary_segments > 0 {
-                            "open_chains_preserved"
-                        } else {
-                            eprintln!("earthmesh_cli: FVCOM has boundary edges but no classified open-boundary chains; boundary conditions and forcing are not certified by mesh export");
-                            "no_open_chains_classified"
-                        };
-                        println!("fvcom_boundary_status={boundary_status}");
-                        println!("fvcom_mesh_input={}", fvcom.output.display());
-                        model_artifacts.insert("fvcom_mesh_input", fvcom.output);
-                        println!(
-                            "fvcom_triangles={} fvcom_nodes={} fvcom_boundary_segments={}",
-                            fvcom.triangles, fvcom.nodes, fvcom.boundary_segments
-                        );
-                    } else {
-                        eprintln!("earthmesh_cli: FVCOM specialized export requires triangular cells; grid-only delivery");
-                    }
-                }
-                if matches!(
-                    spec.config.target.model_format,
-                    earthmesh_project::ModelFormat::Mpas
-                        | earthmesh_project::ModelFormat::MpasOcean
-                        | earthmesh_project::ModelFormat::MpasSimple
-                ) {
-                    if spec.config.target.cell == earthmesh_project::MeshCellKind::Hex {
-                        let stem = gridfile.file_stem().unwrap_or_default().to_string_lossy();
-                        let output = gridfile
-                            .parent()
-                            .unwrap_or_else(|| std::path::Path::new("."))
-                            .join("standard")
-                            .join(format!("MPAS_{stem}"));
-                        let parent = refinement_parent_gridfile(&report)
-                            .filter(|parent| *parent != gridfile);
-                        let delivery = if let Some(parent) = parent {
-                            earthmesh_cli::mpas_gridfile_writers::write_mpas_from_final_gridfile_with_parent(
-                                gridfile, parent, output, spec.config.target.model_format,
-                            )
-                        } else {
-                            earthmesh_cli::mpas_gridfile_writers::write_mpas_from_final_gridfile(
-                                gridfile,
-                                output,
-                                spec.config.target.model_format,
-                            )
-                        };
-                        let (mesh, graph) = delivery
-                            .map_err(|err| format!("project MPAS final delivery: {err}"))?;
-                        if let Some(parent) = parent {
-                            println!("mpas_parent_gridfile={}", parent.display());
-                        }
-                        println!("mpas_mesh_input={}", mesh.display());
-                        model_artifacts.insert("mpas_mesh_input", mesh);
-                        if let Some(graph) = graph {
-                            println!("mpas_graph_info={}", graph.display());
-                            model_artifacts.insert("mpas_graph_info", graph);
-                        }
-                    } else {
-                        eprintln!("earthmesh_cli: MPAS specialized export requires hexagonal cells; grid-only delivery");
-                    }
+                    model_artifacts.extend(outcome.artifacts);
                 }
                 if let Some(report) = write_project_colm_mesh_delivery(&spec.config, gridfile)? {
                     let pixels_per_degree = spec
@@ -981,6 +1063,13 @@ fn namelist_triangle_budget(namelist_source: &str) -> usize {
     {
         if let Ok(certified) = earthmesh_cli::read_certified_options(&contents) {
             budget = budget.max(certified.maximum_cells);
+        }
+    }
+    if config.refine_backend.trim().eq_ignore_ascii_case("cvsm")
+        || earthmesh_inputs::namelist_reader::namelist_has_section(&contents, "cvsm")
+    {
+        if let Ok(cvsm) = earthmesh_cli::read_cvsm_options(&contents) {
+            budget = budget.max(cvsm.maximum_cells);
         }
     }
 
