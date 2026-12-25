@@ -274,68 +274,71 @@ fn compute_edge_dv_and_angle(
     vertex_ids: [usize; 2],
     vertices_len: usize,
     edge_point: CartesianPoint,
-    lat_v0_deg: f64,
-    lat_v1_deg: f64,
+    _lat_v0_deg: f64,
+    _lat_v1_deg: f64,
     lon_edge_deg: f64,
     lat_edge_deg: f64,
 ) -> Option<(f64, f64)> {
-    let pi = std::f64::consts::PI;
     let dv = arc_length_unit_sphere(vertex1, vertex2);
     if dv == 0.0 || vertex_ids[0] >= vertices_len || vertex_ids[1] >= vertices_len {
         return None;
     }
 
-    let mut angle = (deg_to_rad(lat_v1_deg) - deg_to_rad(lat_v0_deg)) / dv;
-    angle = angle.clamp(-1.0, 1.0).acos();
-
-    let r_xy_sq = edge_point.x * edge_point.x + edge_point.y * edge_point.y;
-    let mut fast_sign = None;
-    if r_xy_sq > 1.0e-5 {
-        let r_xy = r_xy_sq.sqrt();
-        // Exact unit-sphere displacement north by +0.05 deg from unit `edge_point`, avoiding 3 trig calls.
-        const COS_NORTH_STEP: f64 = 0.9999996192282494_f64;
-        const SIN_NORTH_STEP: f64 = 0.0008726645152351495_f64;
-        let scale_xy = COS_NORTH_STEP - (edge_point.z / r_xy) * SIN_NORTH_STEP;
-        let north_point = CartesianPoint::new(
-            scale_xy * edge_point.x,
-            scale_xy * edge_point.y,
-            edge_point.z * COS_NORTH_STEP + r_xy * SIN_NORTH_STEP,
-        );
-        let ab = vector_between(edge_point, north_point);
-        let ac = vector_between(edge_point, vertex2);
-        let mab_sq = dot(ab, ab);
-        let mac_sq = dot(ac, ac);
-        let cross_dot = dot(cross(ab, ac), edge_point);
-        if mab_sq > 0.0 && mac_sq > 1.0e-20 && cross_dot * cross_dot > 1.0e-18 * mab_sq * mac_sq {
-            fast_sign = Some(if cross_dot >= 0.0 { 1.0 } else { -1.0 });
-        }
+    let e_mag = magnitude(edge_point);
+    if !e_mag.is_finite() || e_mag <= 0.0 {
+        return None;
     }
-    let sign = match fast_sign {
-        Some(s) => s,
-        None => {
-            let lon_north = deg_to_rad(lon_edge_deg);
-            let lat_north = deg_to_rad(lat_edge_deg + 0.05);
-            let north_point = CartesianPoint::new(
-                lat_north.cos() * lon_north.cos(),
-                lat_north.cos() * lon_north.sin(),
-                lat_north.sin(),
-            );
-            let mut s = plane_angle_signed(edge_point, north_point, vertex2, edge_point)?;
-            if s.abs() > 1.0e-14 {
-                s /= s.abs();
-            } else {
-                s = 1.0;
-            }
-            s
-        }
+    let e = CartesianPoint::new(
+        edge_point.x / e_mag,
+        edge_point.y / e_mag,
+        edge_point.z / e_mag,
+    );
+
+    // Exact unit tangent vector at `e` along the great circle from `vertex1` to `vertex2`.
+    let m = cross(vertex1, vertex2);
+    let mut t_raw = cross(m, e);
+    let mut t_mag = magnitude(t_raw);
+    if !t_mag.is_finite() || t_mag <= 1.0e-14 {
+        let chord = vector_between(vertex1, vertex2);
+        let proj = dot(chord, e);
+        t_raw = CartesianPoint::new(
+            chord.x - proj * e.x,
+            chord.y - proj * e.y,
+            chord.z - proj * e.z,
+        );
+        t_mag = magnitude(t_raw);
+    }
+    if !t_mag.is_finite() || t_mag <= 1.0e-14 {
+        return None;
+    }
+    let t_hat = CartesianPoint::new(t_raw.x / t_mag, t_raw.y / t_mag, t_raw.z / t_mag);
+
+    // Exact local right-handed ENU basis (east, north) at `e`.
+    let r_xy_sq = e.x * e.x + e.y * e.y;
+    let (east, north) = if r_xy_sq > 1.0e-24 {
+        let r_xy = r_xy_sq.sqrt();
+        (
+            CartesianPoint::new(-e.y / r_xy, e.x / r_xy, 0.0),
+            CartesianPoint::new(-e.z * e.x / r_xy, -e.z * e.y / r_xy, r_xy),
+        )
+    } else {
+        let lon = deg_to_rad(lon_edge_deg);
+        let lat = deg_to_rad(lat_edge_deg);
+        (
+            CartesianPoint::new(-lon.sin(), lon.cos(), 0.0),
+            CartesianPoint::new(
+                -lat.sin() * lon.cos(),
+                -lat.sin() * lon.sin(),
+                lat.cos(),
+            ),
+        )
     };
 
-    angle *= sign;
-    if angle > pi {
-        angle -= 2.0 * pi;
-    }
-    if angle < -pi {
-        angle += 2.0 * pi;
+    // MPAS convention: n_hat = cos(angleEdge)*east + sin(angleEdge)*north and
+    // right-hand rule e x n_hat = t_hat => t_hat = cos(angleEdge)*north - sin(angleEdge)*east.
+    let angle = (-dot(t_hat, east)).atan2(dot(t_hat, north));
+    if !angle.is_finite() {
+        return None;
     }
     Some((dv, angle))
 }
@@ -588,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_north_sign_matches_reference_plane_angle_across_spheres() {
+    fn exact_spherical_bearing_matches_cell_normal_and_apis_across_spheres() {
         let mut vertex_ll = vec![LonLatDegrees::new(0.0, 0.0); 2];
         let mut cell_ll = vec![LonLatDegrees::new(0.0, 0.0); 2];
         let mut edge_ll = vec![LonLatDegrees::new(0.0, 0.0); 2];
@@ -602,41 +605,67 @@ mod tests {
             let bits = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
             (bits >> 11) as f64 / ((1u64 << 53) as f64)
         };
+        let to_xyz_one = |ll: LonLatDegrees| lonlat_degrees_to_unit_xyz(ll);
+        let mid_on_sphere = |a: CartesianPoint, b: CartesianPoint| -> (CartesianPoint, LonLatDegrees) {
+            let m = CartesianPoint::new(a.x + b.x, a.y + b.y, a.z + b.z);
+            let mag = magnitude(m);
+            let u = CartesianPoint::new(m.x / mag, m.y / mag, m.z / mag);
+            let lat = u.z.clamp(-1.0, 1.0).asin().to_degrees();
+            let lon = u.y.atan2(u.x).to_degrees();
+            (u, LonLatDegrees::new(lon, lat))
+        };
         for _ in 0..200 {
             let lon0 = -180.0 + 360.0 * next_f64();
             let lat0 = -89.95 + 179.9 * next_f64();
             let lon1 = lon0 + (next_f64() - 0.5) * 0.5;
             let lat1 = (lat0 + (next_f64() - 0.5) * 0.5).clamp(-89.98, 89.98);
+            let ll0 = LonLatDegrees::new(lon0, lat0);
+            let ll1 = LonLatDegrees::new(lon1, lat1);
+            let v0_pt = to_xyz_one(ll0);
+            let v1_pt = to_xyz_one(ll1);
+            let (e_pt, e_ll) = mid_on_sphere(v0_pt, v1_pt);
             let clon0 = 0.5 * (lon0 + lon1) + (next_f64() - 0.5) * 0.2;
             let clat0 = (0.5 * (lat0 + lat1) + (next_f64() - 0.5) * 0.2).clamp(-89.98, 89.98);
             let clon1 = clon0 + 0.1;
             let clat1 = (clat0 - 0.1).clamp(-89.98, 89.98);
             let v0 = vertex_ll.len();
-            vertex_ll.push(LonLatDegrees::new(lon0, lat0));
-            vertex_ll.push(LonLatDegrees::new(lon1, lat1));
+            vertex_ll.push(ll0);
+            vertex_ll.push(ll1);
             let c0 = cell_ll.len();
             cell_ll.push(LonLatDegrees::new(clon0, clat0));
             cell_ll.push(LonLatDegrees::new(clon1, clat1));
-            let eid = edge_ll.len();
-            edge_ll.push(LonLatDegrees::new(0.5 * (lon0 + lon1), 0.5 * (lat0 + lat1)));
+            edge_ll.push(e_ll);
+            let _ = e_pt;
             voe.push([v0, v0 + 1]);
             coe.push([c0, c0 + 1]);
-            let _ = eid;
         }
-        // Include near-meridional and near-polar edges explicitly.
-        for (lon0, lat0, lon1, lat1) in [
-            (10.0, 20.0, 10.0, 20.5),
-            (10.0, 20.5, 10.0, 20.0),
-            (-179.9, 89.92, 0.1, 89.96),
-            (45.0, -89.93, 45.05, -89.91),
-        ] {
+        // Explicit cardinal (N, W, S, E) and near-polar edges.
+        let explicit_cases = [
+            // due north -> 0
+            (10.0, 20.0, 10.0, 20.5, Some(0.0)),
+            // due south -> +/- pi
+            (10.0, 20.5, 10.0, 20.0, None),
+            // due west at equator -> +pi/2 (n_hat points north)
+            (10.5, 0.0, 10.0, 0.0, Some(std::f64::consts::FRAC_PI_2)),
+            // due east at equator -> -pi/2 (n_hat points south)
+            (10.0, 0.0, 10.5, 0.0, Some(-std::f64::consts::FRAC_PI_2)),
+            // near-polar cross-pole & asymmetric edges
+            (-179.9, 89.92, 0.1, 89.96, None),
+            (45.0, 88.5, 110.0, 89.2, None),
+            (45.0, -89.93, 45.05, -89.91, None),
+        ];
+        let explicit_start = voe.len();
+        for (lon0, lat0, lon1, lat1, _) in explicit_cases {
+            let ll0 = LonLatDegrees::new(lon0, lat0);
+            let ll1 = LonLatDegrees::new(lon1, lat1);
+            let (_, e_ll) = mid_on_sphere(to_xyz_one(ll0), to_xyz_one(ll1));
             let v0 = vertex_ll.len();
-            vertex_ll.push(LonLatDegrees::new(lon0, lat0));
-            vertex_ll.push(LonLatDegrees::new(lon1, lat1));
+            vertex_ll.push(ll0);
+            vertex_ll.push(ll1);
             let c0 = cell_ll.len();
             cell_ll.push(LonLatDegrees::new(lon0 - 0.05, lat0));
             cell_ll.push(LonLatDegrees::new(lon0 + 0.05, lat0));
-            edge_ll.push(LonLatDegrees::new(0.5 * (lon0 + lon1), 0.5 * (lat0 + lat1)));
+            edge_ll.push(e_ll);
             voe.push([v0, v0 + 1]);
             coe.push([c0, c0 + 1]);
         }
@@ -653,35 +682,60 @@ mod tests {
             &verts, &cells, &edges, &voe, &coe, &vertex_ll, &edge_ll,
         )
         .unwrap();
+        let wrap_diff = |a: f64, b: f64| -> f64 {
+            let mut d = (a - b) % (2.0 * std::f64::consts::PI);
+            if d > std::f64::consts::PI {
+                d -= 2.0 * std::f64::consts::PI;
+            }
+            if d < -std::f64::consts::PI {
+                d += 2.0 * std::f64::consts::PI;
+            }
+            d.abs()
+        };
         for eid in 2..voe.len() {
             let [v0, v1] = voe[eid];
             let [c0, c1] = coe[eid];
             let dv = arc_length_unit_sphere(verts[v0], verts[v1]);
             let dc = arc_length_unit_sphere(cells[c0], cells[c1]);
-            let mut angle = ((deg_to_rad(vertex_ll[v1].lat_degrees)
-                - deg_to_rad(vertex_ll[v0].lat_degrees))
-                / dv)
-                .clamp(-1.0, 1.0)
-                .acos();
-            let lon_n = deg_to_rad(edge_ll[eid].lon_degrees);
-            let lat_n = deg_to_rad(edge_ll[eid].lat_degrees + 0.05);
+            let e = edges[eid];
+            let m = cross(verts[v0], verts[v1]);
+            let t_raw = cross(m, e);
+            let t_mag = magnitude(t_raw);
+            let t_hat = CartesianPoint::new(t_raw.x / t_mag, t_raw.y / t_mag, t_raw.z / t_mag);
+            let n_hat = cross(t_hat, e);
+            let lon = deg_to_rad(edge_ll[eid].lon_degrees);
+            let lat = deg_to_rad(edge_ll[eid].lat_degrees);
+            let east = CartesianPoint::new(-lon.sin(), lon.cos(), 0.0);
             let north = CartesianPoint::new(
-                lat_n.cos() * lon_n.cos(),
-                lat_n.cos() * lon_n.sin(),
-                lat_n.sin(),
+                -lat.sin() * lon.cos(),
+                -lat.sin() * lon.sin(),
+                lat.cos(),
             );
-            let mut s = plane_angle_signed(edges[eid], north, verts[v1], edges[eid]).unwrap();
-            s = if s.abs() > 1.0e-14 { s / s.abs() } else { 1.0 };
-            angle *= s;
-            if angle > std::f64::consts::PI {
-                angle -= 2.0 * std::f64::consts::PI;
-            }
-            if angle < -std::f64::consts::PI {
-                angle += 2.0 * std::f64::consts::PI;
-            }
+            let ref_angle = dot(n_hat, north).atan2(dot(n_hat, east));
             assert_eq!(out.dc_edge[eid].to_bits(), dc.to_bits());
             assert_eq!(out.dv_edge[eid].to_bits(), dv.to_bits());
-            assert_eq!(out.angle_edge[eid].to_bits(), angle.to_bits());
+            let err = wrap_diff(out.angle_edge[eid], ref_angle);
+            assert!(
+                err < 1.0e-12,
+                "eid={eid} lat={}: angle={} ref={} err={err:.3e}",
+                edge_ll[eid].lat_degrees,
+                out.angle_edge[eid],
+                ref_angle
+            );
+        }
+        for (k, (_, _, _, _, expected_opt)) in explicit_cases.iter().enumerate() {
+            let ang = out.angle_edge[explicit_start + k];
+            if let Some(expected) = expected_opt {
+                assert!(
+                    wrap_diff(ang, *expected) < 1.0e-12,
+                    "explicit case {k}: got {ang}, expected {expected}"
+                );
+            } else if k == 1 {
+                assert!(
+                    wrap_diff(ang, std::f64::consts::PI) < 1.0e-12,
+                    "due south case: got {ang}"
+                );
+            }
         }
 
         let prep_cells = crate::prepare_arc_points(&cells);

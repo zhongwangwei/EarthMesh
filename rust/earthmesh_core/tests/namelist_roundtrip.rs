@@ -913,3 +913,34 @@ fn datalayers_roundtrip_preserves_pipes_percents_and_enabled_flags() {
         assert!(err.contains("newline or NUL"), "{err}");
     }
 }
+
+#[test]
+fn mpas_netcdf_format_defaults_omitted_roundtrips_and_validates() {
+    let default_cfg = EarthmeshConfig::from_mkgrd_namelist(SAMPLE_MKGRD).expect("parse default");
+    assert_eq!(default_cfg.mpas_netcdf_format, "netcdf4");
+    let rendered_default = default_cfg.to_mkgrd_namelist();
+    assert!(
+        !rendered_default.contains("mpas_netcdf_format"),
+        "default netcdf4 must stay omitted for golden namelist parity:\n{rendered_default}"
+    );
+
+    for raw in ["'cdf5'", "'CDF5'"] {
+        let nml = SAMPLE_MKGRD.replace(
+            "NL%output_format = 'MPAS'",
+            &format!("NL%output_format = 'MPAS'\n  NL%mpas_netcdf_format = {raw}"),
+        );
+        let cfg = EarthmeshConfig::from_mkgrd_namelist(&nml).expect("parse cdf5");
+        assert_eq!(cfg.mpas_netcdf_format, "cdf5");
+        let rendered = cfg.to_mkgrd_namelist();
+        assert!(rendered.contains("NL%mpas_netcdf_format = 'cdf5'"), "{rendered}");
+        let reparsed = EarthmeshConfig::from_mkgrd_namelist(&rendered).expect("reparse cdf5");
+        assert_eq!(reparsed, cfg);
+    }
+
+    let bad = SAMPLE_MKGRD.replace(
+        "NL%output_format = 'MPAS'",
+        "NL%output_format = 'MPAS'\n  NL%mpas_netcdf_format = 'hdf4'",
+    );
+    let err = EarthmeshConfig::from_mkgrd_namelist(&bad).expect_err("reject invalid format");
+    assert!(err.contains("unsupported mpas_netcdf_format"), "{err}");
+}

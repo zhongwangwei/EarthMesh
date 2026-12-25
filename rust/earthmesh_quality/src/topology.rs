@@ -3446,11 +3446,13 @@ mod tests {
                     vertices: vec![0, 1, 2, 3],
                     refine_level: Some(0),
                     neighbors: vec![1],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![1, 4, 5, 2],
                     refine_level: Some(0),
                     neighbors: vec![0],
+                    center: None,
                 },
             ],
         }
@@ -3473,6 +3475,7 @@ mod tests {
                         ],
                         refine_level: Some(0),
                         neighbors: Vec::new(),
+                        center: None,
                     })
                 })
             })
@@ -3751,16 +3754,19 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 1, 3],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 1, 4],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
             ],
         };
@@ -3859,16 +3865,19 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 1, 3],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 1, 4],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
             ],
         };
@@ -3954,21 +3963,25 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 3, 1],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![1, 3, 2],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![2, 3, 0],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
             ],
         };
@@ -3985,11 +3998,13 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![2, 3, 4],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
             ],
         };
@@ -4007,16 +4022,19 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 2, 1],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 3, 4],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
             ],
         };
@@ -4033,26 +4051,31 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 1, 3],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 1, 4],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 5, 6],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![2, 3, 2, 4],
                     refine_level: None,
                     neighbors: vec![],
+                    center: None,
                 },
             ],
         };

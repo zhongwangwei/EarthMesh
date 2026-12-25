@@ -14,10 +14,10 @@ impl RefinementRegion {
 
     pub fn validate(&self) -> io::Result<()> {
         let level = self.level();
-        if !(1..=5).contains(&level) {
+        if !(1..=20).contains(&level) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Method-C refinement level {level} must be in 1..=5"),
+                format!("refinement level {level} must be in 1..=20"),
             ));
         }
         match self {
@@ -144,10 +144,10 @@ impl RefinementRegion {
 
     pub fn validate_cartesian_xy(&self) -> io::Result<()> {
         let level = self.level();
-        if !(1..=5).contains(&level) {
+        if !(1..=20).contains(&level) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Method-C refinement level {level} must be in 1..=5"),
+                format!("refinement level {level} must be in 1..=20"),
             ));
         }
         match self {

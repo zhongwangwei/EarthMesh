@@ -66,6 +66,15 @@ impl MethodCMesh {
             } else {
                 region.validate()?;
             }
+            if region.level() > 5 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Method-C refinement region level {} must be in 1..=5",
+                        region.level()
+                    ),
+                ));
+            }
         }
 
         let mut mesh = self.clone();

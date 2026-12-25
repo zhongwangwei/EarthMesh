@@ -55,3 +55,68 @@ pub fn gridinit_voronoi_state_canonical(
     grid_xyz2lonlat_one_based_state(&mut state.grid)?;
     Ok(state)
 }
+
+/// Build a globally uniform spherical Voronoi grid state directly at `nxp0`
+/// using `I_h` symmetry-reduced universal `Hybrid HR95 + SCVT` optimization in
+/// full `f64` precision.
+pub fn gridinit_voronoi_state_primal_dual(
+    nxp0: usize,
+    objective: PrimalDualObjective,
+    max_tris: usize,
+) -> io::Result<VoronoiGridState> {
+    let triangle_count = crate::icosahedron_counts_canonical(nxp0)
+        .map(|counts| counts.nwd - 1)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid icosahedron subdivision NXP {nxp0}"),
+            )
+        })?;
+    if triangle_count > max_tris {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "gridinit triangle count {triangle_count} exceeds max_tris {max_tris}"
+            ),
+        ));
+    }
+
+    let mesh = TriangularMesh::from_icosahedron_primal_dual(nxp0, objective)?;
+    let mut state =
+        voronoi_grid_from_triangular_mesh(&mesh, METHOD_C_CANONICAL_EARTH_RADIUS_METERS)?;
+    pcvt_adjust_voronoi_grid_state(&mut state)?;
+    grid_xyz2lonlat_one_based_state(&mut state.grid)?;
+    Ok(state)
+}
+
+/// Build a globally uniform spherical Voronoi grid state directly at `nxp0`
+/// using any [`UniformMeshObjective`] (including variational 3-term hybrids
+/// such as [`UniformMeshObjective::HarmonicDualOrthogonal`]) in pole-aligned
+/// orientation (`±90°, ±26.565°`).
+pub fn gridinit_voronoi_state_uniform(
+    nxp0: usize,
+    objective: UniformMeshObjective,
+    max_tris: usize,
+) -> io::Result<VoronoiGridState> {
+    let triangle_count = crate::icosahedron_counts_canonical(nxp0)
+        .map(|counts| counts.nwd - 1)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid icosahedron subdivision NXP {nxp0}"),
+            )
+        })?;
+    if triangle_count > max_tris {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("gridinit triangle count {triangle_count} exceeds max_tris {max_tris}"),
+        ));
+    }
+
+    let mesh = TriangularMesh::from_icosahedron_uniform_objective(nxp0, objective)?;
+    let mut state =
+        voronoi_grid_from_triangular_mesh(&mesh, METHOD_C_CANONICAL_EARTH_RADIUS_METERS)?;
+    pcvt_adjust_voronoi_grid_state(&mut state)?;
+    grid_xyz2lonlat_one_based_state(&mut state.grid)?;
+    Ok(state)
+}

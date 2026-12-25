@@ -475,6 +475,7 @@ mod tests {
                 vertices: (0..points.len()).collect(),
                 refine_level: None,
                 neighbors: Vec::new(),
+                center: None,
             }],
         }
     }
@@ -572,6 +573,7 @@ mod tests {
                         .into_iter()
                         .flatten()
                         .collect(),
+                    center: None,
                 })
                 .collect(),
         };

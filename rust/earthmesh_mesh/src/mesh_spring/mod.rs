@@ -146,14 +146,6 @@ impl TriangularMesh {
             std::mem::swap(&mut m_points, &mut next_m_points);
         }
 
-        // Canonical storage is default Fortran `real`: the spring workspace
-        // accumulates in r8, then writes the completed grid back through f32.
-        for point in m_points.iter_mut().skip(2) {
-            point.x = point.x as f32 as f64;
-            point.y = point.y as f32 as f64;
-            point.z = point.z as f32 as f64;
-        }
-
         let adjusted = Self {
             // Spring moves points; it does not create or merge rows, so the
             // ancestry carries over unchanged.
@@ -174,5 +166,24 @@ impl TriangularMesh {
         };
         adjusted.validate_topology()?;
         Ok(adjusted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_global_preserves_full_f64_precision() {
+        let mesh = TriangularMesh::from_icosahedron(4, 5, 1.0, 0.035).expect("spring mesh");
+        let has_sub_f32_precision = mesh.m_points.iter().skip(2).any(|p| {
+            p.x != (p.x as f32 as f64)
+                || p.y != (p.y as f32 as f64)
+                || p.z != (p.z as f32 as f64)
+        });
+        assert!(
+            has_sub_f32_precision,
+            "spring_global should keep full f64 precision without f32 truncation"
+        );
     }
 }

@@ -463,6 +463,47 @@ fn should_swap_vertices_on_edge_matches_canonical_cross_product_rule() {
 }
 
 #[test]
+fn should_swap_vertices_on_edge_uses_3d_right_hand_rule_near_poles() {
+    // Near the north pole, a cell pair across the pole or at high latitude can
+    // have a 2D lon-lat cross product with the wrong sign while 3D orientation
+    // dot(c1 x c2, v2 - v1) > 0 holds cleanly.
+    for (c1, c2, v1, v2) in [
+        // Two cells on opposite sides of the north pole along 0/180 lon;
+        // c1 x c2 points toward +y (90E), so v1 at -90E -> v2 at +90E is positive.
+        (
+            LonLatDegrees::new(0.0, 80.0),
+            LonLatDegrees::new(180.0, 80.0),
+            LonLatDegrees::new(-90.0, 82.0),
+            LonLatDegrees::new(90.0, 82.0),
+        ),
+        // High-latitude edge spanning 170 deg in longitude near the north pole.
+        (
+            LonLatDegrees::new(-85.0, 78.36),
+            LonLatDegrees::new(85.0, 78.36),
+            LonLatDegrees::new(0.0, 82.77),
+            LonLatDegrees::new(180.0, 82.77),
+        ),
+        // Asymmetric southern polar cap edge.
+        (
+            LonLatDegrees::new(10.0, -78.36),
+            LonLatDegrees::new(175.0, -78.36),
+            LonLatDegrees::new(92.0, -82.77),
+            LonLatDegrees::new(-88.0, -82.77),
+        ),
+    ] {
+        let p_c1 = lonlat_degrees_to_unit_xyz(c1);
+        let p_c2 = lonlat_degrees_to_unit_xyz(c2);
+        let p_v1 = lonlat_degrees_to_unit_xyz(v1);
+        let p_v2 = lonlat_degrees_to_unit_xyz(v2);
+        let orient = (p_c1.y * p_c2.z - p_c1.z * p_c2.y) * (p_v2.x - p_v1.x)
+            + (p_c1.z * p_c2.x - p_c1.x * p_c2.z) * (p_v2.y - p_v1.y)
+            + (p_c1.x * p_c2.y - p_c1.y * p_c2.x) * (p_v2.z - p_v1.z);
+        assert_eq!(should_swap_vertices_on_edge(c1, c2, v1, v2), orient <= 0.0);
+        assert_eq!(should_swap_vertices_on_edge(c1, c2, v2, v1), orient >= 0.0);
+    }
+}
+
+#[test]
 fn normalize_vertex_rotation_matches_canonical_min_cell_rotation() {
     assert_eq!(
         normalize_vertex_rotation([7, 3, 5], [70, 30, 50]),

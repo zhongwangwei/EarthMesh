@@ -289,6 +289,13 @@ pub use spherical_circumcenter::spherical_circumcenter_from_barycenter;
 pub use spherical_circumcenter::spherical_circumcenter_from_barycenter_with_radius;
 mod spherical_circumcenter_mesh;
 pub use spherical_circumcenter_mesh::circumcenter_spherical_mesh_one_based;
+mod spherical_primal_dual_opt;
+pub use spherical_primal_dual_opt::{
+    compute_hr95_energy_and_gradients, optimize_icosahedron_fundamental_f64,
+    optimize_icosahedron_fundamental_with_spring_f64, optimize_icosahedron_spring_fundamental_f64,
+    pole_aligned_icosahedron_rotation, rotate_point_so3, weighted_spherical_voronoi_centroid,
+    FundamentalIcosahedronTable, IcosahedronOrientation, PrimalDualObjective, UniformMeshObjective,
+};
 mod spring_edge_dynamics;
 pub use spring_edge_dynamics::{
     spring_apply_cell_displacements_one_based, spring_edge_adjustment_canonical,
@@ -347,7 +354,10 @@ pub use voronoi_grid::{
 mod voronoi_pcvt;
 pub use voronoi_pcvt::pcvt_adjust_voronoi_grid_state;
 mod voronoi_gridinit;
-pub use voronoi_gridinit::gridinit_voronoi_state_canonical;
+pub use voronoi_gridinit::{
+    gridinit_voronoi_state_canonical, gridinit_voronoi_state_primal_dual,
+    gridinit_voronoi_state_uniform,
+};
 mod primal_dual_mesh;
 pub use mesh_insertion::{
     DegreeForecast, Encroachment, InsertionError, InsertionReport, InsertionTransactionError,

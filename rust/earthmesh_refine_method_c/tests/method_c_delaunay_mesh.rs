@@ -378,11 +378,15 @@ fn method_c_global_spring_preserves_topology_radius_and_moves_fortran_pentagons(
         )) > 1.0e-3,
         "Method-C global spring should move the perturbed non-pentagon M point"
     );
-    for point in adjusted.m_points.iter().skip(2) {
-        assert_eq!(point.x, point.x as f32 as f64);
-        assert_eq!(point.y, point.y as f32 as f64);
-        assert_eq!(point.z, point.z as f32 as f64);
-    }
+    let has_sub_f32_precision = adjusted.m_points.iter().skip(2).any(|point| {
+        point.x != point.x as f32 as f64
+            || point.y != point.y as f32 as f64
+            || point.z != point.z as f32 as f64
+    });
+    assert!(
+        has_sub_f32_precision,
+        "global spring preserves full f64 precision without legacy f32 truncation"
+    );
 }
 
 #[test]

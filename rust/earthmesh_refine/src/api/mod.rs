@@ -16,6 +16,11 @@ pub enum RefinementBackend {
     /// Starts from a certified icosahedral mother grid and only coarsens a
     /// patch when the primal, dual, physical, and balance certificates pass.
     Certified,
+    /// Certified Variational Spherical Meshing (CVSM): uniform optimized
+    /// mother, certified conformal Schmidt stretch, zero-defect moved mother,
+    /// or minimal-defect variable-density SCVT under hard geometry,
+    /// requirement, and remap certificates.
+    Cvsm,
     /// Keeps the icosahedral grid's topology and moves its vertices toward
     /// the demand (a Schmidt stretch): every vertex stays of degree 5 or 6,
     /// which is what ICON can take. Finer toward the demand, coarser away.
@@ -32,6 +37,7 @@ impl RefinementBackend {
             Self::MethodC => "method_c",
             Self::RedGreen => "red_green",
             Self::Certified => "certified",
+            Self::Cvsm => "cvsm",
             Self::Stretch => "stretch",
             Self::IconNest => "icon_nest",
         }
@@ -43,6 +49,7 @@ impl RefinementBackend {
             "method_c" => Some(Self::MethodC),
             "red_green" => Some(Self::RedGreen),
             "certified" => Some(Self::Certified),
+            "cvsm" => Some(Self::Cvsm),
             "stretch" => Some(Self::Stretch),
             "icon_nest" => Some(Self::IconNest),
             _ => None,
@@ -57,7 +64,7 @@ impl RefinementBackend {
     pub fn serves_criteria_directly(self) -> bool {
         matches!(
             self,
-            Self::RedGreen | Self::Certified | Self::Stretch | Self::IconNest
+            Self::RedGreen | Self::Certified | Self::Cvsm | Self::Stretch | Self::IconNest
         )
     }
 }

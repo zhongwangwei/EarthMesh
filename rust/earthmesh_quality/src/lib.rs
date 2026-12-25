@@ -34,6 +34,7 @@ fn set_cflag(cell_flags: &[AtomicU8], ci: usize, bits: u8) {
 pub mod coupling;
 pub mod domain;
 pub mod io;
+pub mod operators;
 pub mod topology;
 
 /// Pass / warn / fail level for one gate or the whole report.
@@ -231,6 +232,9 @@ pub struct QualityCell {
     pub refine_level: Option<u32>,
     /// Adjacent cell indices; enables neighbor-reciprocity / orphan / transition metrics.
     pub neighbors: Vec<usize>,
+    /// Optional declared cell center (lon, lat) degrees; enables CVT centroid-offset
+    /// and exact primal-dual operator diagnostics.
+    pub center: Option<Point>,
 }
 
 /// Engine-agnostic mesh for quality analysis. `vertices` are (lon, lat) degrees.
@@ -557,6 +561,8 @@ pub struct MeshQualityReport {
     pub repair_cells: Vec<WorstCell>,
     /// Structured topology problems from [`topology::MeshTopologyValidator`].
     pub topology_issues: Vec<topology::TopologyIssue>,
+    /// Model-agnostic discrete spherical operator accuracy metrics (MPAS/ICON/FVCOM/CoLM).
+    pub operators: operators::UniversalOperatorMetrics,
     pub verdict: QualityLevel,
 }
 
@@ -2401,6 +2407,8 @@ pub fn compute_with_options(
     };
     let verdict = gate_verdict.worse(validator_level);
 
+    let operators = operators::compute_universal_operator_metrics(input, "");
+
     MeshQualityReport {
         mesh_name: String::new(),
         cell_view: String::new(),
@@ -2414,6 +2422,7 @@ pub fn compute_with_options(
         worst_cells,
         repair_cells,
         topology_issues,
+        operators,
         verdict,
     }
 }
@@ -3273,6 +3282,7 @@ mod tests {
             vertices: vec![a, b, c, d],
             refine_level: Some(0),
             neighbors: Vec::new(),
+            center: None,
         }
     }
 
@@ -3292,11 +3302,13 @@ mod tests {
                     vertices: vec![0, 1, 2, 3],
                     refine_level: Some(0),
                     neighbors: vec![1],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![1, 4, 5, 2],
                     refine_level: Some(0),
                     neighbors: vec![0],
+                    center: None,
                 },
             ],
         }
@@ -3310,6 +3322,7 @@ mod tests {
                 vertices: vec![0, 1, 2],
                 refine_level: None,
                 neighbors: vec![],
+                center: None,
             }],
         };
         let gate = |mesh: &QualityMeshInput, metric: &str| {
@@ -3554,6 +3567,7 @@ mod tests {
                 vertices: vec![cell_index * 3, cell_index * 3 + 1, cell_index * 3 + 2],
                 refine_level: Some(0),
                 neighbors: vec![cell_index ^ 1],
+                center: None,
             })
             .collect();
         let report = compute(
@@ -3593,11 +3607,13 @@ mod tests {
                         vertices: vec![0, 1, 2],
                         refine_level: Some(2),
                         neighbors: vec![],
+                        center: None,
                     },
                     QualityCell {
                         vertices: vec![3, 4, 5],
                         refine_level: Some(1),
                         neighbors: vec![],
+                        center: None,
                     },
                 ],
             },
@@ -3629,6 +3645,7 @@ mod tests {
                     vertices: vec![0, 1, 2, 3],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 }],
             },
             &QualityThresholds {
@@ -3657,6 +3674,7 @@ mod tests {
                     vertices: vec![0, 1, 2, 3],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 }],
             },
             &QualityThresholds::default(),
@@ -3839,11 +3857,13 @@ mod tests {
                     vertices: vec![0, 1, 3],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 1, 4],
                     refine_level: Some(0),
                     neighbors: vec![],
+                    center: None,
                 },
             ],
         };
@@ -3864,6 +3884,7 @@ mod tests {
                 vertices: vec![0, 1, 2],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             }],
         };
         let r = compute(&m, &QualityThresholds::default());
@@ -3905,6 +3926,7 @@ mod tests {
                 vertices: vec![0, 1, 2, 3],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             }],
         };
         let r = compute(&m, &QualityThresholds::default());
@@ -3944,6 +3966,7 @@ mod tests {
                 vertices: vec![0, 1, 2],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             }],
         };
         let report = compute(&m, &QualityThresholds::default());
@@ -3972,11 +3995,13 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     neighbors: vec![1],
                     refine_level: Some(0),
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![1, 0, 3],
                     neighbors: vec![0],
                     refine_level: Some(0),
+                    center: None,
                 },
             ],
         };
@@ -4017,6 +4042,7 @@ mod tests {
                 vertices: vec![0, 1, 2],
                 neighbors: Vec::new(),
                 refine_level: Some(0),
+                center: None,
             }],
         };
         let th = QualityThresholds {
@@ -4048,11 +4074,13 @@ mod tests {
                     vertices: vec![0, 1, 2],
                     neighbors: vec![1],
                     refine_level: Some(0),
+                    center: None,
                 },
                 QualityCell {
                     vertices: vec![0, 2, 3],
                     neighbors: vec![0],
                     refine_level: Some(0),
+                    center: None,
                 },
             ],
         };
@@ -4098,6 +4126,7 @@ mod tests {
                 vertices: quad(k as f64 * 3.0, 0.0, 2.0, &mut mv),
                 neighbors: Vec::new(),
                 refine_level: Some(0),
+                center: None,
             });
         }
         for k in 0..18 {
@@ -4105,6 +4134,7 @@ mod tests {
                 vertices: quad(20.0 + k as f64 * 0.2, 0.0, 0.1, &mut mv),
                 neighbors: Vec::new(),
                 refine_level: Some(2),
+                center: None,
             });
         }
         let multi_report = compute(
@@ -4131,12 +4161,14 @@ mod tests {
                 vertices: quad(30.0 + i as f64, 0.0, 0.2, &mut warn_mv),
                 neighbors: Vec::new(),
                 refine_level: Some(0),
+                center: None,
             });
         }
         warn_mc.push(QualityCell {
             vertices: quad(40.0, 0.0, 10.0, &mut warn_mv),
             neighbors: Vec::new(),
             refine_level: Some(0),
+            center: None,
         });
         let multi_warn_report = compute(
             &QualityMeshInput {
@@ -4222,24 +4254,28 @@ mod tests {
                 vertices: vec![0, 1, 2],
                 refine_level: Some(0),
                 neighbors: vec![1],
+                center: None,
             },
             // Clockwise winding -> negative_area_cell_count, plus >1 level jump vs cell 0.
             QualityCell {
                 vertices: vec![1, 2, 3],
                 refine_level: Some(2),
                 neighbors: vec![0],
+                center: None,
             },
             // Degenerate zero-area cell.
             QualityCell {
                 vertices: vec![4, 5, 6],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             // Non-finite coordinate cell.
             QualityCell {
                 vertices: vec![0, 1, 7],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
         ];
         let cells_without_neighbors: Vec<QualityCell> = cells_with_neighbors
@@ -4248,6 +4284,7 @@ mod tests {
                 vertices: c.vertices.clone(),
                 refine_level: c.refine_level,
                 neighbors: Vec::new(),
+                center: None,
             })
             .collect();
         let full = compute(
@@ -4332,11 +4369,13 @@ mod tests {
                 vertices: vec![0, 1, 4, 3],
                 refine_level: Some(0),
                 neighbors: vec![1],
+                center: None,
             },
             QualityCell {
                 vertices: vec![1, 2, 5, 4],
                 refine_level: Some(2),
                 neighbors: vec![0],
+                center: None,
             },
         ];
         let cells_without_neighbors: Vec<QualityCell> = cells_with_neighbors
@@ -4345,6 +4384,7 @@ mod tests {
                 vertices: c.vertices.clone(),
                 refine_level: c.refine_level,
                 neighbors: Vec::new(),
+                center: None,
             })
             .collect();
 
@@ -4420,30 +4460,35 @@ mod tests {
                 vertices: vec![0, 1, 2, 3],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             // Clockwise quad -> negative_area_cell_count
             QualityCell {
                 vertices: vec![3, 2, 1, 0],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             // Self-intersecting bowtie -> self_intersection_count + invalid_polygon_count
             QualityCell {
                 vertices: vec![0, 2, 1, 3],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             // Out-of-range latitude -> non_finite_cell_count
             QualityCell {
                 vertices: vec![0, 1, 4],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             // NaN coordinate -> non_finite_cell_count
             QualityCell {
                 vertices: vec![0, 1, 5],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
         ];
         let report = compute_with_options(
@@ -4486,26 +4531,31 @@ mod tests {
                 vertices: vec![0, 1, 7, 2, 3],
                 refine_level: Some(2),
                 neighbors: vec![1],
+                center: None,
             },
             QualityCell {
                 vertices: vec![1, 4, 5, 6, 3, 2, 7],
                 refine_level: Some(0),
                 neighbors: vec![0, 2, 3],
+                center: None,
             },
             QualityCell {
                 vertices: vec![4, 8, 9, 5],
                 refine_level: Some(1),
                 neighbors: vec![1, 3],
+                center: None,
             },
             QualityCell {
                 vertices: vec![5, 9, 10, 6],
                 refine_level: None,
                 neighbors: vec![1, 2],
+                center: None,
             },
             QualityCell {
                 vertices: vec![0, 1],
                 refine_level: Some(3),
                 neighbors: vec![],
+                center: None,
             },
         ];
         let thresholds = QualityThresholds {
@@ -4573,21 +4623,25 @@ mod tests {
                 vertices: vec![0, 1, 2],
                 neighbors: vec![1],
                 refine_level: Some(0),
+                center: None,
             },
             QualityCell {
                 vertices: vec![1, 3, 2],
                 neighbors: vec![0, 2],
                 refine_level: Some(2),
+                center: None,
             },
             QualityCell {
                 vertices: vec![1, 5, 4],
                 neighbors: vec![1, 3],
                 refine_level: Some(2),
+                center: None,
             },
             QualityCell {
                 vertices: vec![4, 5, 6],
                 neighbors: vec![2],
                 refine_level: None,
+                center: None,
             },
         ];
         let input = QualityMeshInput { vertices, cells };
@@ -4643,6 +4697,7 @@ mod tests {
                 vertices: vec![0, 1, 2, 3, 4, 5],
                 neighbors: Vec::new(),
                 refine_level: Some(0),
+                center: None,
             }],
         };
         let hex_th = QualityThresholds {

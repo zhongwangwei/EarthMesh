@@ -49,6 +49,10 @@ pub struct EarthmeshConfig {
     pub mask_patch_type: String,
     pub mask_patch_fprefix: String,
     pub output_format: String,
+    /// NetCDF container format for MPAS mesh exports (`"netcdf4"` default, or
+    /// `"cdf5"` for direct MPAS v8 SMIOL / PnetCDF compatibility). Written to
+    /// the namelist only when set to a non-default value.
+    pub mpas_netcdf_format: String,
     /// Keep native products for a caller that owns final model admission/export.
     /// Standalone namelists retain legacy model exports unless explicitly set.
     pub defer_model_exports: bool,
@@ -90,6 +94,7 @@ impl Default for EarthmeshConfig {
             mask_patch_type: "/tmp".to_string(),
             mask_patch_fprefix: "/tmp".to_string(),
             output_format: "/tmp".to_string(),
+            mpas_netcdf_format: "netcdf4".to_string(),
             defer_model_exports: false,
             coupling_fraction_method: "point_sample".to_string(),
             coupling_identify_coastline: false,
@@ -174,6 +179,10 @@ impl EarthmeshConfig {
                 "mask_patch_type" => config.mask_patch_type = parse_canonical_string(value),
                 "mask_patch_fprefix" => config.mask_patch_fprefix = parse_canonical_string(value),
                 "output_format" => config.output_format = parse_canonical_string(value),
+                "mpas_netcdf_format" => {
+                    config.mpas_netcdf_format =
+                        parse_canonical_string(value).trim().to_ascii_lowercase()
+                }
                 "defer_model_exports" => {
                     config.defer_model_exports = parse_canonical_bool(field, value)?
                 }
@@ -293,6 +302,12 @@ impl EarthmeshConfig {
             "  NL%output_format = {}\n",
             q(&self.output_format)
         ));
+        if !self.mpas_netcdf_format.eq_ignore_ascii_case("netcdf4") {
+            out.push_str(&format!(
+                "  NL%mpas_netcdf_format = {}\n",
+                q(&self.mpas_netcdf_format)
+            ));
+        }
         if self.defer_model_exports {
             out.push_str("  NL%defer_model_exports = .TRUE.\n");
         }
@@ -354,10 +369,10 @@ impl EarthmeshConfig {
         let refine_backend = self.refine_backend.trim().to_ascii_lowercase();
         if !matches!(
             refine_backend.as_str(),
-            "method_c" | "red_green" | "certified" | "stretch" | "icon_nest"
+            "method_c" | "red_green" | "certified" | "cvsm" | "stretch" | "icon_nest"
         ) {
             return Err(format!(
-                "unsupported refine_backend {}; expected method_c, red_green, certified, stretch, or icon_nest",
+                "unsupported refine_backend {}; expected method_c, red_green, certified, cvsm, stretch, or icon_nest",
                 self.refine_backend
             ));
         }
@@ -384,6 +399,16 @@ impl EarthmeshConfig {
             return Err(format!(
                 "unsupported output_format {}; expected CoLM, FVCOM, ICON, MPAS, MPAS-Ocean, or MPAS-Simple",
                 self.output_format
+            ));
+        }
+
+        if !matches!(
+            self.mpas_netcdf_format.trim().to_ascii_lowercase().as_str(),
+            "netcdf4" | "cdf5"
+        ) {
+            return Err(format!(
+                "unsupported mpas_netcdf_format {}; expected netcdf4 or cdf5",
+                self.mpas_netcdf_format
             ));
         }
 

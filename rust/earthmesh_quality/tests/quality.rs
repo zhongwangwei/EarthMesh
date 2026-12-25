@@ -21,11 +21,13 @@ fn two_square_mesh() -> QualityMeshInput {
                 vertices: vec![0, 1, 2, 3],
                 refine_level: Some(0),
                 neighbors: vec![1],
+                center: None,
             },
             QualityCell {
                 vertices: vec![1, 4, 5, 2],
                 refine_level: Some(0),
                 neighbors: vec![0],
+                center: None,
             },
         ],
     }
@@ -100,6 +102,7 @@ fn regular_cell(
         vertices: (start..start + sides).collect(),
         refine_level: Some(0),
         neighbors: vec![],
+        center: None,
     }
 }
 
@@ -140,6 +143,7 @@ fn coarse_spherical_cells_keep_exact_angles_and_compactness() {
                 vertices: vec![0, 1, 2],
                 refine_level: Some(2),
                 neighbors: vec![],
+                center: None,
             }],
         },
         &QualityThresholds::default(),
@@ -185,6 +189,7 @@ fn quality_reports_reflex_angle_for_local_concave_polygon() {
                 vertices: vec![0, 1, 2, 3, 4],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             }],
         },
         &QualityThresholds::default(),
@@ -224,11 +229,13 @@ fn topology_reports_euler_components_and_non_manifold_vertex_fan() {
                 vertices: vec![0, 1, 2],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             QualityCell {
                 vertices: vec![0, 3, 4],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
         ],
     };
@@ -304,6 +311,7 @@ fn polar_winding_uses_signed_spherical_orientation() {
             vertices: vec![0, 1, 2],
             refine_level: Some(0),
             neighbors: vec![],
+            center: None,
         }],
     };
     let ccw = compute(&mesh_for(ring.clone()), &QualityThresholds::default());
@@ -418,6 +426,7 @@ fn quality_reports_skew_shape_metrics() {
                 vertices: vec![0, 1, 2, 3, 4, 5],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             }],
         },
         &QualityThresholds::default(),
@@ -458,6 +467,7 @@ fn edge_cv_warning_populates_worst_cells() {
                 vertices: vec![0, 1, 2, 3, 4, 5],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             }],
         },
         &thresholds,
@@ -509,21 +519,25 @@ fn closed_cell_neighbor_mismatch_is_reported() {
                 vertices: vec![0, 1, 2],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             QualityCell {
                 vertices: vec![0, 3, 1],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             QualityCell {
                 vertices: vec![1, 3, 2],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             QualityCell {
                 vertices: vec![2, 3, 0],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
         ],
     };
@@ -549,6 +563,7 @@ fn worst_cells_geojson_output_for_bad_mesh() {
             vertices: vec![0, 1, 2, 3],
             refine_level: Some(0),
             neighbors: vec![],
+            center: None,
         }],
     };
     let r = compute(&m, &QualityThresholds::default());
@@ -651,11 +666,13 @@ fn invalid_worst_cells_do_not_hide_repairable_quality_targets() {
                 vertices: vec![0, 1, 2, 3],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
             QualityCell {
                 vertices: vec![4, 5, 6, 7, 8, 9],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             },
         ],
     };
@@ -690,6 +707,7 @@ fn quality_repair_plan_requests_one_level_above_the_measured_cell() {
             vertices: vec![0, 1, 2, 3],
             refine_level: Some(2),
             neighbors: Vec::new(),
+            center: None,
         }],
     };
     let report = compute(&input, &QualityThresholds::default());
@@ -744,6 +762,7 @@ fn quality_area_is_dateline_safe_and_spherical() {
             vertices: vec![0, 1, 2, 3],
             refine_level: Some(0),
             neighbors: vec![],
+            center: None,
         }],
     };
     let one_by_one_high_lat = QualityMeshInput {
@@ -856,6 +875,7 @@ fn quality_repair_plan_reports_an_assumed_level_zero_baseline() {
                 vertices: vec![0, 1, 2, 3, 4, 5],
                 refine_level: None,
                 neighbors: vec![],
+                center: None,
             }],
         },
         &thresholds,

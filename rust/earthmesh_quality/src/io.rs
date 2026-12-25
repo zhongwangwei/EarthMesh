@@ -428,6 +428,36 @@ pub fn to_summary_json(r: &MeshQualityReport) -> String {
         ));
     }
     s.push_str("  ],\n");
+    s.push_str("  \"operators\": {\n");
+    s.push_str(&format!(
+        "    \"interior_cell_count\": {},\n",
+        r.operators.interior_cell_count
+    ));
+    s.push_str(&format!(
+        "    \"interior_edge_count\": {},\n",
+        r.operators.interior_edge_count
+    ));
+    s.push_str(&format!(
+        "    \"edge_midpoint_skewness\": {},\n",
+        stat_json(&r.operators.edge_midpoint_skewness)
+    ));
+    s.push_str(&format!(
+        "    \"circumcenter_barycenter_offset\": {},\n",
+        stat_json(&r.operators.circumcenter_barycenter_offset)
+    ));
+    s.push_str(&format!(
+        "    \"centroid_offset\": {},\n",
+        stat_json(&r.operators.centroid_offset)
+    ));
+    s.push_str(&format!(
+        "    \"harmonic_laplacian_y22_l2\": {},\n",
+        num(r.operators.harmonic_laplacian_y22_l2)
+    ));
+    s.push_str(&format!(
+        "    \"harmonic_laplacian_y22_linf\": {}\n",
+        num(r.operators.harmonic_laplacian_y22_linf)
+    ));
+    s.push_str("  },\n");
     s.push_str("  \"topology_issues\": [\n");
     for (i, issue) in r.topology_issues.iter().enumerate() {
         let comma = if i + 1 < r.topology_issues.len() {
@@ -855,7 +885,7 @@ pub fn to_quality_repair_plan_json_capped(r: &MeshQualityReport, max_level: u8) 
             .refine_level
             .unwrap_or(0)
             .saturating_add(1)
-            .min(u32::from(max_level.min(5)));
+            .min(u32::from(max_level.min(20)));
         let comma = if index + 1 < repairable.len() {
             ","
         } else {
@@ -960,6 +990,31 @@ pub fn to_report_md(r: &MeshQualityReport) -> String {
         t.isolated_refined_cell_count,
         t.max_adjacent_resolution_ratio,
         t.transition_continuity_warning_count
+    ));
+    s.push_str("## Discrete Operator Accuracy (Cross-Model)\n\n");
+    s.push_str(&format!(
+        "- interior cells: {} · interior edges: {}\n",
+        r.operators.interior_cell_count, r.operators.interior_edge_count
+    ));
+    s.push_str(&format!(
+        "- HR95 edge-midpoint skewness (max / mean): {} / {}\n",
+        fixed_or_na(r.operators.edge_midpoint_skewness.max, 5),
+        fixed_or_na(r.operators.edge_midpoint_skewness.mean, 5)
+    ));
+    s.push_str(&format!(
+        "- circumcenter-barycenter offset (max / mean): {} / {}\n",
+        fixed_or_na(r.operators.circumcenter_barycenter_offset.max, 5),
+        fixed_or_na(r.operators.circumcenter_barycenter_offset.mean, 5)
+    ));
+    s.push_str(&format!(
+        "- CVT centroid offset (max / mean): {} / {}\n",
+        fixed_or_na(r.operators.centroid_offset.max, 5),
+        fixed_or_na(r.operators.centroid_offset.mean, 5)
+    ));
+    s.push_str(&format!(
+        "- FV Laplacian Y_2^2 relative error (L2 / L_inf): {} / {}\n\n",
+        fixed_or_na(r.operators.harmonic_laplacian_y22_l2, 6),
+        fixed_or_na(r.operators.harmonic_laplacian_y22_linf, 6)
     ));
     s.push_str("## Gates\n\n| Metric | Value | Level |\n|--------|-------|-------|\n");
     for gate in &r.gates {
