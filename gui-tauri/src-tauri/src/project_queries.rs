@@ -326,6 +326,10 @@ pub(crate) fn project_summary(yaml: String) -> Result<ProjectSummary, String> {
             .colm_mesh
             .as_ref()
             .map(|delivery| delivery.pixels_per_degree),
+        mpas_netcdf_format: cfg
+            .delivery
+            .mpas_netcdf_format
+            .map(|format| format.engine_str().to_string()),
         domain: domain.to_string(),
         domain_shape: domain_shape.to_string(),
         nxp,
@@ -381,6 +385,7 @@ pub(crate) fn project_summary(yaml: String) -> Result<ProjectSummary, String> {
             earthmesh_project::CertifiedMode::ReverseCoarsening => "reverse_coarsening",
             earthmesh_project::CertifiedMode::StretchedMother => "stretched_mother",
             earthmesh_project::CertifiedMode::EquidistributedMother => "equidistributed_mother",
+            earthmesh_project::CertifiedMode::DensityScvt => "density_scvt",
         }
         .to_string(),
         certified_delivery: match cfg.refinement.certified.delivery {
@@ -410,6 +415,27 @@ pub(crate) fn project_summary(yaml: String) -> Result<ProjectSummary, String> {
         .to_string(),
         certified_dual_topology_lookahead: cfg.refinement.certified.dual_topology_lookahead,
         certified_merge: cfg.refinement.certified.merge.clone(),
+        cvsm_uniform_only: cfg.refinement.cvsm.uniform_only,
+        cvsm_allow_heptagons: cfg.refinement.cvsm.allow_heptagons,
+        cvsm_allow_far_side_coarsening: cfg.refinement.cvsm.allow_far_side_coarsening,
+        cvsm_delivery: match cfg.refinement.cvsm.delivery {
+            earthmesh_project::CertifiedDeliveryMode::Tri => "tri",
+            earthmesh_project::CertifiedDeliveryMode::Hex => "hex",
+            earthmesh_project::CertifiedDeliveryMode::Coupled => "coupled",
+        }
+        .to_string(),
+        cvsm_angle_contract: match cfg.refinement.cvsm.angle_contract {
+            earthmesh_project::CertifiedAngleContract::LegacyStrict40To80 => {
+                "legacy_strict_40_to_80"
+            }
+            earthmesh_project::CertifiedAngleContract::DomainQuality38To82V1 => {
+                "domain_quality_38_to_82_v1"
+            }
+        }
+        .to_string(),
+        cvsm_maximum_level: cfg.refinement.cvsm.maximum_level,
+        cvsm_maximum_cells: cfg.refinement.cvsm.maximum_cells,
+        cvsm_gradation_rings_per_level: cfg.refinement.cvsm.gradation_rings_per_level,
         hydro_river_refine_enabled: hydro.is_some_and(|value| value.river_refinement_enabled),
         hydro_river_width_refine_enabled: hydro
             .is_some_and(HydroCoastConfig::river_width_refinement_active),
@@ -481,6 +507,7 @@ fn refinement_backend_id(backend: earthmesh_project::RefinementBackend) -> &'sta
         earthmesh_project::RefinementBackend::MethodC => "method_c",
         earthmesh_project::RefinementBackend::RedGreen => "red_green",
         earthmesh_project::RefinementBackend::Certified => "certified",
+        earthmesh_project::RefinementBackend::Cvsm => "cvsm",
         earthmesh_project::RefinementBackend::Stretch => "stretch",
         earthmesh_project::RefinementBackend::IconNest => "icon_nest",
     }
@@ -497,6 +524,7 @@ fn refinement_algorithm_id(cfg: &ProjectConfig) -> &'static str {
         earthmesh_project::RefinementBackend::MethodC => "method_c",
         earthmesh_project::RefinementBackend::RedGreen => "red_green",
         earthmesh_project::RefinementBackend::Certified => "certified",
+        earthmesh_project::RefinementBackend::Cvsm => "cvsm",
         earthmesh_project::RefinementBackend::Stretch => "stretch",
         earthmesh_project::RefinementBackend::IconNest => "icon_nest",
     }

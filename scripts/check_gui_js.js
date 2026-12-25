@@ -1755,9 +1755,9 @@ async function checkProjectEditAdmission() {
   const delivery = section(html, /(    const selectedModelForDelivery = [\s\S]*?)(?=    const layerIds =)/, 'CoLM delivery composition');
   const harness = new Function(`
     let _runArtifactEpoch=0,projectEditQueue=Promise.resolve(),projectLoadEpoch=0,baseProjectYaml=null,lastSummary=null,targetEdit=null,cellEdit=null;
-    let colmMeshDelivery={enabled:false,pixelsPerDegree:240},rejectSummary=false,clears=0,holdSummary=false,releaseSummary;
+    let colmMeshDelivery={enabled:false,pixelsPerDegree:240},mpasNetcdfFormat='netcdf4',rejectSummary=false,clears=0,holdSummary=false,releaseSummary;
     const layerEdits={},logs=[],elements={targetKindOutput:{value:'atmosphere'},targetModelOutput:{value:'MPAS'},targetCellOutput:{value:'hex'}};
-    elements.colmMeshEnabled={checked:false};elements.colmMeshPixelsPerDegree={value:'240',setCustomValidity(){}};
+    elements.colmMeshEnabled={checked:false};elements.colmMeshPixelsPerDegree={value:'240',setCustomValidity(){}};elements.mpasNetcdfFormat={value:'netcdf4'};
     const document={getElementById:id=>elements[id]},zh=()=>false,logLine=s=>logs.push(s);
     const compatibleTargetModels=()=>['MPAS','CoLM','FVCOM'],selectedTarget=()=>targetEdit||{kind:'atmosphere'};
     const updateEstimate=()=>{},wireExpertTargetStep=()=>{},clearRunArtifacts=()=>{clears++;_runArtifactEpoch++;};
@@ -1773,9 +1773,11 @@ async function checkProjectEditAdmission() {
       summary:async yaml=>{if(holdSummary){holdSummary=false;await new Promise(resolve=>releaseSummary=resolve);}if(rejectSummary)throw new Error('summary unavailable');validate(JSON.parse(yaml));return JSON.parse(yaml);},
       validate:async yaml=>validate(JSON.parse(yaml))
     };
-    async function invoke(command,{yaml,id,path,enabled,pixelsPerDegree}){
+    async function invoke(command,args={}){
+      const {yaml,id,path,enabled,pixelsPerDegree}=args;
       if(command==='project_summary')return JSON.parse(yaml);
       if(command==='set_colm_mesh_delivery')return JSON.stringify({...JSON.parse(yaml),colm_mesh_enabled:enabled,colm_mesh_pixels_per_degree:pixelsPerDegree});
+      if(command==='set_mpas_netcdf_format')return JSON.stringify({...JSON.parse(yaml),mpas_netcdf_format:args.format||'netcdf4'});
       if(command!=='set_layer_path')throw new Error(command);
       const cfg=JSON.parse(yaml),selected=cfg.layers.find(l=>l.id===id);
       if(!selected)throw new Error('unknown source');
@@ -1895,7 +1897,7 @@ async function checkTemplateAdmission() {
     const TPL=${section(html,/const TPL=(\[[\s\S]*?\n\]);/,'template cards')};
     let tpl=0,domainMode='global',regional=false,watershedPath='',closePath='',closeFormat='nml',hiddenDomainShape=null;
     let domainEdit=null,domainCloseBoundary={},resUnitIdx=1,resVal=3,maxPasses=3,targetEdit=null,cellEdit=null;
-    let specifiedRefine={enabled:false,algorithm:'certified',route:'discrete'},colmMeshDelivery={enabled:false,pixelsPerDegree:240};
+    let specifiedRefine={enabled:false,algorithm:'certified',route:'discrete'},colmMeshDelivery={enabled:false,pixelsPerDegree:240},mpasNetcdfFormat='netcdf4';
     let projectEditQueue=Promise.resolve(),backendReady=null,cur=1,clears=0,paints=0,focused=null;
     const layerEdits={},thresholdEdits={},criterionEdits={},metadataEdit={authors:['author'],description:'keep'};
     const qualityEdit={minAngle:31,policy:'warn',batchCells:1},expertEdit={},hydroRefine={coastBufferKm:50,riverWidthThresholdM:300,riverUpstreamAreaThresholdKm2:50000},thresholdRefine={enabled:false};
@@ -2101,7 +2103,7 @@ async function checkProjectReplacementOwnership() {
   const harness=new Function(`
     let _runArtifactEpoch=0,projectEditQueue=Promise.resolve(),projectLoadEpoch=0,projectActive=true,baseProjectYaml='accepted',lastSummary=null;
     let outputPath='',metadataEdit={},domainEdit=null,domainMode='global',regional=false,tpl=0;
-    let targetEdit=null,cellEdit=null,colmMeshDelivery={enabled:false,pixelsPerDegree:240},qualityEdit=null,maxPasses=null;
+    let targetEdit=null,cellEdit=null,colmMeshDelivery={enabled:false,pixelsPerDegree:240},mpasNetcdfFormat='netcdf4',qualityEdit=null,maxPasses=null;
     let domBbox=[],domCircle=[],domainSeaRatios={},watershedPath='',closePath='',closeFormat='nml',domainCloseBoundary=null,hiddenDomainShape=null;
     let expertEdit={},specifiedRefine={},hydroRefine={},thresholdRefine={},_hydroThresholds={};
     const DEFAULT_TPL=0,DEFAULT_BBOX=[108,120,18,26],DEFAULT_CIRCLE=[114,22,500],layerEdits={},thresholdEdits={},criterionEdits={};
@@ -2714,7 +2716,7 @@ async function checkAdaptiveCoastlineToggle() {
     let specifiedRefine={enabled:false,algorithm:'method_c',route:'adaptive',adaptiveMaxLevel:2,adaptiveCoastline:true};
     let _runArtifactEpoch=0,hasRun=true,runInfo={},_lastQuality={},_meshPreview={},_meshPreviewToken=0,_meshPreviewTimer;
     const backendReady=null,domainEdit=null,domainMode='global',baseProjectYaml=null,targetEdit=null,cellEdit=null;
-    const metadataEdit={},colmMeshDelivery={enabled:false},layerEdits={},thresholdEdits={},criterionEdits={},expertEdit={};
+    const metadataEdit={},colmMeshDelivery={enabled:false},mpasNetcdfFormat='netcdf4',layerEdits={},thresholdEdits={},criterionEdits={},expertEdit={};
     const hydroRefine={coastBufferKm:0,riverWidthThresholdM:0,riverUpstreamAreaThresholdKm2:0};
     const thresholdRefine={enabled:false},METHOD_C_MAX_REFINEMENT_LEVEL=5,maxPasses=2,qualityEdit=null;
     const currentResolution=()=>({nxp:80}),currentIntent=()=>'AtmosphereMpas',projectName=()=>'coastline-test';

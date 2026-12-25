@@ -9,6 +9,22 @@ hydro/coast tools, and Tauri desktop GUI.
 
 - Rust `mkgrd.x` build path for the active mesh engine.
 - Namelist execution for atmosphere, land, ocean, and coupled meshes.
+- **CVSM (Certified Variational Spherical Meshing)** peer backend
+  (`refinement.backend: Cvsm` / `&cvsm`): unified entry covering four physical
+  and topological quadrants (`uniform_only` optimized sphere, certified
+  conformal `Stretch` with `allow_far_side_coarsening`, zero-defect
+  `allow_heptagons: false` full-coverage certification, and variable-density
+  SCVT allowing 5–7 defect pairs), multi-threshold cascading, arbitrary
+  `1..=20` refinement levels, regional LAM cutout, and direct MPAS `CDF-5`
+  (`NC_64BIT_DATA`) output with full geometry/requirement/remap certificates.
+- Declarative `ModelSpec` uniform-sphere optimization (`Balanced` for
+  MPAS/CoLM/FVCOM; 3-term variational `HarmonicDualOrthogonal` with
+  `w_hr=4, w_cvt=0, w_sp=1, beta=0.94` for ICON) and universal
+  `IcosahedronOrientation::PoleAligned` (`±90°, ±26.565°`), unified across CVSM,
+  CMRC, Stretch, and `gridinit`.
+- Native CCW `cells_of_vertex` ICON export (`icon_writer.rs`), native
+  `.2dm` + `_grd.dat` + `_obc.dat` FVCOM export, and contract-guarded regional
+  boundary node snapping (`EARTHMESH_BOUNDARY_SNAP=0` opt-out).
 - Project YAML/JSON intent layer through `earthmesh_project`, used by the GUI and
   executable through `./mkgrd.x --project project.yaml`.
 - Mesh quality reports through `--mesh-quality`.
@@ -158,13 +174,21 @@ EarthMesh/
 |-- gui-tauri/                 # EarthMesh Studio desktop GUI
 |-- input/                     # small/default input references
 |-- rust/
+|   |-- earthmesh_boundary/    # boundary curves, coastal/domain clipping helpers
 |   |-- earthmesh_core/        # config, namelist parsing, run manifest support
+|   |-- earthmesh_delivery/    # CoLM/FVCOM/ICON/MPAS writers (incl. MPAS CDF-5)
 |   |-- earthmesh_geometry/    # geometry helpers
 |   |-- earthmesh_hfield/      # continuous target cell-width field
+|   |-- earthmesh_inputs/      # threshold, hydro, and HField demand ingestion
 |   |-- earthmesh_mesh/        # mesh kernels, incl. Method-C nested refinement
-|   |-- earthmesh_refine_redgreen/ # red-green refinement: any marked triangles
 |   |-- earthmesh_quality/     # mesh quality metrics and reports
-|   |-- earthmesh_refine_planner/ # experimental score-based planning crate
+|   |-- earthmesh_refine/      # shared refinement backend traits & contracts
+|   |-- earthmesh_refine_certified/ # CVSM (density-SCVT/multigrid) & CMRC kernels
+|   |-- earthmesh_refine_icon_nest/ # ICON nested grid generator
+|   |-- earthmesh_refine_method_c/  # Method-C & LEPP-Delaunay backends
+|   |-- earthmesh_refine_planner/   # experimental score-based planning crate
+|   |-- earthmesh_refine_redgreen/  # red-green refinement: any marked triangles
+|   |-- earthmesh_refine_stretch/   # conformal Schmidt stretch backend
 |   |-- earthmesh_project/     # v3 project schema and lowering
 |   `-- earthmesh_cli/         # mkgrd-compatible CLI and workflows
 `-- scripts/                   # local validation helpers
@@ -256,6 +280,28 @@ For questions or support, please contact:
 
 ## Revision History
 
+- Unreleased (post-alpha13 working tree) - Adds **CVSM (Certified Variational
+  Spherical Meshing)** as a peer refinement backend (`refinement.backend: Cvsm`
+  / `&cvsm`) alongside CMRC (`ReverseCoarsening`), Method-C, Red-Green, Stretch,
+  and IconNest, unifying uniform optimization, certified conformal stretch
+  (`allow_far_side_coarsening`), zero-defect full-coverage certification
+  (`allow_heptagons: false`), and variable-density SCVT (5–7 defect pairs) with
+  global/regional LAM cutout, multi-threshold cascading, arbitrary `1..=20`
+  CVSM refinement levels (with auto-upgraded `HField` resolution and
+  progressive octave-relaxed `dyadic_crystal` fallback), active-tile windowed
+  `SmoothSizeField` diffusion + bound-check/proxy calibration, and direct MPAS
+  `CDF-5` (`NC_64BIT_DATA`) output. Studio exposes the CVSM quadrant controls
+  and MPAS format selector; residual `"CMRC"` owner messages in CVSM demand
+  diagnostics are replaced with `"CVSM"`.
+  Also adds declarative `ModelSpec` uniform optimization (`UniformMeshObjective`
+  + universal `IcosahedronOrientation::PoleAligned`) unified across `CVSM`,
+  `CMRC`, `Stretch`, and `gridinit` (`gridinit_voronoi_state_uniform`), with a
+  3-term variational `HR95 + SCVT + harmonic edge spring` solver
+  (`HarmonicDualOrthogonal` as ICON default; `Balanced` retained for
+  MPAS/CoLM/FVCOM), full CCW `cells_of_vertex` winding in `icon_writer.rs`,
+  contract-guarded regional boundary node snapping (`boundary_snap.rs`), and
+  real-executable cross-model verification against UCAR MPAS `x1/x4/x6`, MPI-M
+  ICON `R02B04` (ICON 2025.10-2), Gmsh 5.0.0, and NOAA NGOFS2 (FVCOM 5.0.1).
 - 2026.12.19 - v3.0.0-alpha13 is the scale-and-hardening release (62 commits
   since v3.0.0-alpha12). Highlights: coupled CMRC `dual_repair` is enabled by
   default in the CLI and project schema and exposed in Studio, with patch-local

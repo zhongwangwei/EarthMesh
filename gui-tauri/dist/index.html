@@ -848,6 +848,7 @@ function renderStep(i){
           ${field(lang?"交付状态":"Delivery",`<b id="targetDeliveryOutput" style="font-size:15px"></b>`,lang?"通用 EarthMesh gridfile 始终保存":"canonical EarthMesh gridfile is always saved")}
           <div id="colmMeshDeliveryControls">${field(lang?"CoLM 网格输入":"CoLM mesh input",`<label style="display:flex;gap:8px;align-items:center;height:38px"><input type="checkbox" id="colmMeshEnabled"> <span>${lang?"导出 CoLM mesh NetCDF":"Export CoLM mesh NetCDF"}</span></label>`,lang?"显式开启；不从阈值源分辨率推断":"explicit opt-in; not inferred from threshold source resolution")}
           ${expertField(lang?"栅格分辨率 (像素/度)":"Raster resolution (px/degree)",`<input class="input" id="colmMeshPixelsPerDegree" type="number" min="1" step="1" value="240">`,lang?"建议 240；开启后必须为正整数":"suggested 240; required positive integer when enabled")}</div>
+          <div id="mpasFormatDeliveryControls">${field(lang?"MPAS 文件格式":"MPAS file format",`<select class="select" id="mpasNetcdfFormat"><option value="netcdf4">${lang?"NetCDF-4 (.nc4，默认)":"NetCDF-4 (.nc4, default)"}</option><option value="cdf5">${lang?"CDF-5 (.nc，MPAS v8 SMIOL 直读)":"CDF-5 (.nc, direct MPAS v8 SMIOL)"}</option></select>`,lang?"CDF-5 (NC_64BIT_DATA) 可免转换直接运行 MPAS v8":"CDF-5 (NC_64BIT_DATA) runs directly in MPAS v8 without nccopy")}</div>
           ${field(lang?"质量模式":"Quality mode",`<b id="targetQualityModeOutput" style="font-size:15px">${qualityModeLabel(null,templateDefaultCell())}</b>`,lang?"根据单元形状自动选择，不是额外参数":"selected automatically from cell shape; not a separate setting")}
         </div></div>
       <div class="expert"><span class="expert-tag">⚙ ${lang?"专家 — 基础网格构造":"EXPERT — base mesh construction"}</span>
@@ -2258,6 +2259,7 @@ if(MAP_WINDOW_MODE){
   let domainEdit = null;   // null | {kind:'global'} | {kind:'bbox', w,e,s,n,seaRatio} | {kind:'hidden', shape}
   let qualityEdit = null;  // null | { minAngle, policy, batchCells }
   let colmMeshDelivery = { enabled: false, pixelsPerDegree: 240 };
+  let mpasNetcdfFormat = "netcdf4";
 let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRefine: null, maxIterSpc: null, maxIterCal: null, halo: null, maxTransitionRow: null, setDisType: null, numRc: null, vertexPretectLayers: null, springStrategy: null, beta: null, relax: null, weakConcavEliminate: null, isolatedOcean: null };
   const defaultAlgorithmControls = () => ({
     leppMaxCycles: METHOD_C_DEFAULTS.max_cycles,
@@ -2280,7 +2282,15 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     certifiedRequirement: "discrete",
     certifiedMergeFinestM: null,
     certifiedMergeMinimumSamples: 4,
-    certifiedMergeCriteria: []
+    certifiedMergeCriteria: [],
+    cvsmUniformOnly: false,
+    cvsmAllowHeptagons: "auto",
+    cvsmAllowFarSideCoarsening: false,
+    cvsmDelivery: CERTIFIED_DEFAULTS.delivery,
+    cvsmAngleContract: CERTIFIED_DEFAULTS.angle_contract,
+    cvsmMaximumLevel: CERTIFIED_DEFAULTS.maximum_level,
+    cvsmMaximumCells: CERTIFIED_DEFAULTS.maximum_cells,
+    cvsmGradationRingsPerLevel: CERTIFIED_DEFAULTS.gradation_rings_per_level
   });
   let specifiedRefine = { ...defaultAlgorithmControls(), enabled: false, kind: "radius", lon: null, lat: null, radiusKm: null, circleCount: 0, w: null, e: null, s: null, n: null, path: null, closeBoundary: normalizeCloseBoundary(null), algorithm: "method_c", route: "adaptive", adaptiveMaxLevel: 0, adaptiveCoastline: true, hfieldEnabled: false, hfieldG: null, hfieldMaxLevel: null, hfieldBaseM: null };
   let metadataEdit = { authors: [], description: "" };
@@ -2403,10 +2413,11 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     const intIn = (v, lo, hi) => v == null || (Number.isInteger(v) && v >= lo && v <= hi);
     const positive = (v) => v == null || (typeof v === "number" && Number.isFinite(v) && v > 0);
     const route = r.route || "adaptive";
-    if (r.algorithm !== "certified" && route === "adaptive" && !intIn(r.adaptiveMaxLevel, 0, maxLevel)) {
+    const isDirectCertified = r.algorithm === "certified" || r.algorithm === "cvsm";
+    if (!isDirectCertified && route === "adaptive" && !intIn(r.adaptiveMaxLevel, 0, maxLevel)) {
       return z ? `点 + 半径的最大级必须是 0 至 ${maxLevel} 的整数。` : `Point + radius max level must be an integer 0…${maxLevel}.`;
     }
-    if (r.algorithm !== "certified" && route === "hfield") {
+    if (!isDirectCertified && route === "hfield") {
       if (!(r.hfieldG == null || (typeof r.hfieldG === "number" && r.hfieldG > 0 && r.hfieldG <= 1))) {
         return z ? "H 场梯度上限 g 必须在 0 与 1 之间。" : "H-field gradation g must be in (0, 1].";
       }
@@ -2444,6 +2455,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
          "leppMaximumInsertionsPerCycle", "leppMaximumPathLength", "leppMinimumTriangleAngleDeg"]
       : r.algorithm === "certified"
       ? ["certifiedMaximumLevel", "certifiedMaximumCells", "certifiedGradationRingsPerLevel", "certifiedSearchBudget"]
+      : r.algorithm === "cvsm"
+      ? ["cvsmMaximumLevel", "cvsmMaximumCells", "cvsmGradationRingsPerLevel"]
       : [];
     const bad = keys.find((key) => typeof r[key] === "string");
     if (bad) {
@@ -2518,6 +2531,11 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       enabled: colmDeliveryEnabled,
       pixelsPerDegree: colmDeliveryEnabled ? colmMeshDelivery.pixelsPerDegree : null
     });
+    const isMpasDeliveryModel = ["MPAS", "MPAS-Ocean", "MPAS-Simple"].includes(selectedModelForDelivery);
+    yaml = await invoke("set_mpas_netcdf_format", {
+      yaml,
+      format: isMpasDeliveryModel && mpasNetcdfFormat === "cdf5" ? "cdf5" : null
+    });
     const layerIds = Object.keys(layerEdits).sort((a,b) => Number(!!layerEdits[b].enabled) - Number(!!layerEdits[a].enabled));
     for (const id of layerIds) {
       const e = layerEdits[id];
@@ -2572,9 +2590,10 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     // CMRC's merge criteria are the requirement on their own: the specified
     // and threshold sources keep their settings but take no part.
     const mergeOn = refine.algorithm === "certified" && refine.certifiedRequirement === "merge";
-    const specifiedOn = !!refine.enabled && !mergeOn;
-    const thresholdSourceEnabled = !mergeOn && thresholdRefine.enabled && (hasEnabledThresholdLayer(summary) || hasEnabledHydroRefinement(summary));
-    const refinementEnabled = thresholdSourceEnabled || specifiedOn || mergeOn;
+    const cvsmUniformOn = refine.algorithm === "cvsm" && !!refine.cvsmUniformOnly;
+    const specifiedOn = !!refine.enabled && !mergeOn && !cvsmUniformOn;
+    const thresholdSourceEnabled = !mergeOn && !cvsmUniformOn && thresholdRefine.enabled && (hasEnabledThresholdLayer(summary) || hasEnabledHydroRefinement(summary));
+    const refinementEnabled = thresholdSourceEnabled || specifiedOn || mergeOn || cvsmUniformOn;
     const maxRefinePasses = METHOD_C_MAX_REFINEMENT_LEVEL;
     const requestedPasses = template && template.maxPasses != null ? template.maxPasses : maxPasses;
     const refinementPasses = refinementEnabled
@@ -2598,8 +2617,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       yaml = await applyCloseBoundary(yaml, "specified", refine.closeBoundary);
     }
 
-    const adaptiveOn = refine.algorithm !== "certified" && (refine.route || "adaptive") === "adaptive";
-    const hfieldOn = refine.algorithm !== "certified" && (refine.route || "adaptive") === "hfield";
+    const adaptiveOn = refine.algorithm !== "certified" && refine.algorithm !== "cvsm" && (refine.route || "adaptive") === "adaptive";
+    const hfieldOn = refine.algorithm !== "certified" && refine.algorithm !== "cvsm" && (refine.route || "adaptive") === "hfield";
     yaml = await invoke("set_adaptive_refinement", {
       yaml, enabled: adaptiveOn,
       maxLevel: adaptiveOn ? (refine.adaptiveMaxLevel ?? null) : null,
@@ -2656,6 +2675,19 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         } : null
       });
     }
+    if (refine.algorithm === "cvsm") {
+      yaml = await invoke("set_cvsm_options", {
+        yaml,
+        uniformOnly: !!refine.cvsmUniformOnly,
+        allowHeptagons: refine.cvsmAllowHeptagons === "auto" ? null : refine.cvsmAllowHeptagons === "true",
+        allowFarSideCoarsening: !!refine.cvsmAllowFarSideCoarsening,
+        delivery: refine.cvsmDelivery,
+        angleContract: refine.cvsmAngleContract,
+        maximumLevel: refine.cvsmMaximumLevel,
+        maximumCells: refine.cvsmMaximumCells,
+        gradationRingsPerLevel: refine.cvsmGradationRingsPerLevel
+      });
+    }
     // Validate active demands only after their consuming route is configured.
     yaml = await invoke("set_refinement", {
       yaml, enabled: refinementEnabled, thresholdEnabled: !!thresholdRefine.enabled && !mergeOn,
@@ -2683,6 +2715,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     setProjectTarget: (yaml, kind, modelFormat) => invoke("set_project_target", { yaml, kind, modelFormat }),
     setTargetCell: (yaml, cell) => invoke("set_target_cell", { yaml, cell }),
     setColmMeshDelivery: (yaml, enabled, pixelsPerDegree) => invoke("set_colm_mesh_delivery", { yaml, enabled, pixelsPerDegree }),
+    setMpasNetcdfFormat: (yaml, format) => invoke("set_mpas_netcdf_format", { yaml, format }),
     setThresholdCriterion: (yaml, id, enabled, value) => invoke("set_threshold_criterion", { yaml, id, enabled, value }),
     setDomainShapefile: (yaml, path, seaRatio) => invoke("set_domain_shapefile", { yaml, path, seaRatio }),
     setDomainClose: (yaml, path, format, seaRatio) => invoke("set_domain_close", { yaml, path, format, seaRatio }),
@@ -2707,6 +2740,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
   function commitProjectYaml(candidateYaml, onCommit) {
     const result = projectEditQueue.then(async () => {
       const deliveryDraft = colmMeshDelivery;
+      const mpasFormatDraft = mpasNetcdfFormat;
       let yaml, summary;
       try {
         yaml = await candidateYaml();
@@ -2721,6 +2755,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       targetEdit = { kind: summary.target_kind, modelFormat: summary.model_format };
       cellEdit = String(summary.cell || "").toLowerCase() === "tri" ? "tri" : "hex";
       if (colmMeshDelivery === deliveryDraft) colmMeshDelivery = { enabled: !!summary.colm_mesh_enabled, pixelsPerDegree: summary.colm_mesh_pixels_per_degree || 240 };
+      if (mpasNetcdfFormat === mpasFormatDraft) mpasNetcdfFormat = summary.mpas_netcdf_format || "netcdf4";
       for (const k of Object.keys(layerEdits)) delete layerEdits[k];
       (summary.layers || []).forEach((l) => { layerEdits[l.id] = { path: l.path || "", enabled: l.enabled }; });
       clearRunArtifacts();
@@ -3270,7 +3305,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     };
 
     const regionalRefine = sum.domain === "regional";
-    const nMax = METHOD_C_MAX_REFINEMENT_LEVEL;
+    const nMax = (typeof refinementBackend !== "undefined" && refinementBackend === "cvsm") ? 20 : METHOD_C_MAX_REFINEMENT_LEVEL;
     const refinementEnabled = (thresholdRefine.enabled && (hasEnabledThresholdLayer(sum) || hasEnabledHydroRefinement(sum))) || !!specifiedRefine.enabled;
     if (refinementEnabled) {
       if (maxPasses > nMax) maxPasses = nMax;
@@ -3328,31 +3363,35 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         ? "Red-Green：把标记三角形四分并闭合悬挂边；适合任意判据形状，最终邻接度由质量检查约束。"
         : "Red-Green: quarters marked triangles and closes hanging edges; accepts arbitrary criterion shapes, with final vertex degree enforced by quality checks.",
       stretch: z
-        ? "Stretch（拉伸）：不插点，保持二十面体网格的拓扑（每个顶点 5 或 6 条边），用 Schmidt 保角变换把顶点移向需求区——需求区变细、其余变粗，单元总数不变。主要用于全球 ICON（另见 ICON 嵌套）；其他格式也能用，但插点式加密通常更合适。只有一个焦点：离焦点超过 asin(2^-层级)（1 级 30°、2 级 14.5°）的需求无法满足，运行时会警告。"
-        : "Stretch: inserts nothing and keeps the icosahedral grid's topology (every vertex of degree 5 or 6), moving vertices toward the demand by a conformal Schmidt transformation -- finer there, coarser elsewhere, same cell count. Mainly for global ICON (see also ICON nest); other formats can use it, though cell-inserting refinement usually suits them better. One focus: demand farther than asin(2^-level) from it (30 deg for level 1, 14.5 for level 2) is not served, and the run warns.",
+        ? "Stretch（共形拉伸）：在 Hybrid HR95+SCVT 优化二十面体上施加精确球面 Schmidt 保角变换——保持 5/6 度数、零七边形、零钝角、单元总数不变；原生支持 MPAS（含 CDF-5）、ICON、FVCOM、CoLM，是单焦点全球变分辨率（如 x4/x6）的首选。焦点处最细、对跖侧等比变粗：离焦点超过 asin(2^-层级)（1 级 30°、2 级 14.5°）的需求无法满足，运行时会警告。"
+        : "Stretch: applies an exact conformal Schmidt transformation on the Hybrid HR95+SCVT icosahedron -- keeping degree 5/6, zero heptagons, zero obtuse angles, and exact cell count. Natively delivers MPAS (incl. CDF-5), ICON, FVCOM, and CoLM, making it the preferred choice for smooth single-focus global variable resolution (e.g., x4/x6). Finest at the focus and coarser opposite it: demand farther than asin(2^-level) (30 deg for level 1, 14.5 for level 2) cannot be reached, and the run warns.",
       icon_nest: z
         ? "ICON 嵌套：全球网格保持不变，需求区用 ICON 原生的嵌套子网格加密——每层是上一层三角形的 1→4 细分，单独成文件，由 ICON 双向嵌套运行。每个顶点仍为 5 或 6 条边；可有多个分散的需求区，全球共至多 10 个网格。"
         : "ICON nest: the global grid stays as it is and the demand is refined in ICON's own nested grids -- each level splits its parent's triangles 1->4 into a separate file that ICON runs two-way nested. Every vertex keeps degree 5 or 6; demands may be scattered, with at most ten grids in all.",
       certified: z
-        ? "CMRC：从认证二十面体母网格出发，可运行完整的 2:1 层级 epoch；只有三角、Voronoi、物理和尺度平衡证书同时通过才提交，失败或未完成的压缩保留认证的较细网格。"
-        : "CMRC: starts from a certified icosahedral mother grid and can run a complete 2:1 hierarchy epoch; a change is committed only when the triangle, Voronoi, physical and balance certificates all pass, and failed or unfinished compression keeps the certified finer grid."
+        ? "CMRC（认证反向粗化）：专用于原生有界区域网格、&certified_merge 均质合并判据与离散 2:1 层级 epoch；只有几何、物理、平衡与重映射证书同时通过才提交。全球与 LAM 变分球面网格请优先使用顶层 CVSM 后端。"
+        : "CMRC (Certified Mother-grid Reverse Coarsening): focused on native bounded regional grids, &certified_merge homogeneity criteria, and discrete 2:1 hierarchy epochs under hard geometry, physical, balance, and remap certificates. For global and LAM variational spherical meshes, use the top-level CVSM backend.",
+      cvsm: z
+        ? "CVSM（认证球面变分网格）：独立的主力变分后端，按物理开关统一覆盖均匀优化球面、固定网格数认证共形拉伸（允许背面变粗）、零七边形全覆盖认证与多网格变密度 SCVT（允许 5-7 缺陷对），支持全球及区域裁剪（LAM），全程附几何、需求与重映射证书。"
+        : "CVSM (Certified Variational Spherical Meshing): independent variational backend unifying optimized uniform spheres, fixed-count certified conformal stretch (far-side coarsening allowed), zero-heptagon full-coverage certification, and multigrid variable-density SCVT (5-7 pairs allowed) for global and cut-out regional (LAM) grids under hard geometry, requirement, and remap certificates."
     }[algorithm];
     const algorithmFamily = algorithm === "method_c" || algorithm === "lepp_delaunay" ? "method_c" : algorithm;
     const iconClosedSphere = targetEdit && String(targetEdit.modelFormat || "").toLowerCase() === "icon"
       && cellEdit === "tri" && (targetEdit.kind === "atmosphere" || targetEdit.kind === "earth")
       && domainMode === "global";
     const iconServed = algorithm === "stretch" || algorithm === "icon_nest"
+      || (algorithm === "cvsm" && specifiedRefine.cvsmAllowHeptagons !== "true")
       || (algorithm === "certified" && (specifiedRefine.certifiedMode === "safe_mother_only" || specifiedRefine.certifiedMode === "stretched_mother" || specifiedRefine.certifiedMode === "equidistributed_mother"));
     const iconHint = iconClosedSphere && !iconServed
       ? `<div style="color:var(--warn,#b45309);font-size:12px;margin-top:8px">${z
-          ? "全球 ICON 三角网每个顶点至多 6 条边，插点式加密做不到；请选 ICON 嵌套、Stretch（拉伸加密），或 CMRC 的“仅安全母网格”“认证拉伸”“认证等分布”，或关闭加密。"
-          : "A global ICON triangle grid allows at most six edges per vertex, which no cell-inserting refinement can keep; choose ICON nest, Stretch, CMRC safe mother only, certified stretch or certified equidistribution, or turn refinement off."}</div>`
+          ? "全球 ICON 三角网每个顶点至多 6 条边，插点式加密做不到；请选 CVSM（允许七边形设为自动或禁止）、ICON 嵌套、Stretch（拉伸加密），或 CMRC 的“仅安全母网格”“认证拉伸”“认证等分布”，或关闭加密。"
+          : "A global ICON triangle grid allows at most six edges per vertex, which no cell-inserting refinement can keep; choose CVSM (allow heptagons = auto or false), ICON nest, Stretch, CMRC safe mother only, certified stretch or certified equidistribution, or turn refinement off."}</div>`
       : "";
     const algorithmBlock = `<div id="refinementAlgorithmPanel" style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-top:12px;background:var(--bg)">
       <div style="font-weight:700;margin-bottom:10px">${z ? "网格细化算法" : "Mesh refinement algorithm"}</div>
       ${iconHint}
       <div class="grid2">
-        ${field(z?"后端家族":"Backend family",`<select class="select" id="refineBackendFamily"><option value="method_c" ${algorithmFamily==="method_c"?"selected":""}>Method-C</option><option value="red_green" ${algorithmFamily==="red_green"?"selected":""}>Red-Green</option><option value="certified" ${algorithmFamily==="certified"?"selected":""}>CMRC</option><option value="stretch" ${algorithmFamily==="stretch"?"selected":""}>${z?"Stretch（拉伸）":"Stretch"}</option><option value="icon_nest" ${algorithmFamily==="icon_nest"?"selected":""}>${z?"ICON 嵌套":"ICON nest"}</option></select>`,z?"LEPP-Delaunay 属于 Method-C 家族；Red-Green、CMRC、Stretch 和 ICON 嵌套是并列后端。":"LEPP-Delaunay belongs to Method-C; Red-Green, CMRC, Stretch and ICON nest are peer backends.")}
+        ${field(z?"后端家族":"Backend family",`<select class="select" id="refineBackendFamily"><option value="cvsm" ${algorithmFamily==="cvsm"?"selected":""}>${z?"CVSM（认证球面变分）":"CVSM (variational)"}</option><option value="certified" ${algorithmFamily==="certified"?"selected":""}>CMRC</option><option value="method_c" ${algorithmFamily==="method_c"?"selected":""}>Method-C</option><option value="red_green" ${algorithmFamily==="red_green"?"selected":""}>Red-Green</option><option value="stretch" ${algorithmFamily==="stretch"?"selected":""}>${z?"Stretch（拉伸）":"Stretch"}</option><option value="icon_nest" ${algorithmFamily==="icon_nest"?"selected":""}>${z?"ICON 嵌套":"ICON nest"}</option></select>`,z?"CVSM、CMRC、Method-C（含 LEPP-Delaunay）、Red-Green、Stretch 和 ICON 嵌套是并列后端。":"CVSM, CMRC, Method-C (incl. LEPP-Delaunay), Red-Green, Stretch and ICON nest are peer backends.")}
         ${algorithmFamily==="method_c"?`<div id="methodCAlgorithmChoice">${field(z?"Method-C 内部算法":"Method-C algorithm",`<select class="select" id="methodCAlgorithm"><option value="canonical" ${algorithm==="method_c"?"selected":""}>Canonical${z?"（嵌套 + 过渡行）":" (nested + transition rows)"}</option><option value="lepp_delaunay" ${algorithm==="lepp_delaunay"?"selected":""}>LEPP-Delaunay / AdaptiveHybrid</option></select>`)}</div>`:""}
       </div>
       <div id="refineAlgorithmInfo" style="color:var(--muted);font-size:12px;line-height:1.55;margin-top:8px">${algorithmInfo}</div>
@@ -3447,7 +3486,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     const certifiedOptions = `<div id="certifiedOptions" style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-top:12px">
       <div style="font-weight:700;margin-bottom:10px">CMRC · ${z?"严格参数":"strict parameters"}</div>
       <div class="grid2">
-        ${field(z?"运行模式":"Mode",`<select class="select" id="certifiedMode"><option value="safe_mother_only" ${specifiedRefine.certifiedMode==="safe_mother_only"?"selected":""}>${z?"仅安全母网格（统一最细层，不做自适应粗化）":"Safe mother only (uniform finest level; no adaptive coarsening)"}</option><option value="reverse_coarsening" ${specifiedRefine.certifiedMode==="reverse_coarsening"?"selected":""}>${z?"认证反向粗化":"Certified reverse coarsening"}</option><option value="stretched_mother" ${specifiedRefine.certifiedMode==="stretched_mother"?"selected":""}${certifiedRegional?" disabled":""}>${z?"认证拉伸（较粗母网格向需求拉伸，全球 ICON 可用）":"Certified stretch (coarser mother stretched toward the demand; global ICON)"}</option><option value="equidistributed_mother" ${specifiedRefine.certifiedMode==="equidistributed_mother"?"selected":""}${certifiedRegional?" disabled":""}>${z?"认证等分布（只挪顶点、无七边形，可多区域）":"Certified equidistribution (vertices moved only, no heptagons; several regions)"}</option></select>`,certifiedRegional ? (z?"区域域只按区域构造：认证拉伸与认证等分布要移动整个球面的顶点，只用于全球网格":"a regional domain is built as its region alone: certified stretch and equidistribution move the whole sphere's vertices, for global grids only") : "")}
+        ${field(z?"运行模式":"Mode",`<select class="select" id="certifiedMode"><optgroup label="${z?"CMRC 主模式":"CMRC primary modes"}"><option value="reverse_coarsening" ${specifiedRefine.certifiedMode==="reverse_coarsening"?"selected":""}>${z?"认证反向粗化（区域 / 2:1 层级）":"Certified reverse coarsening (regional / 2:1)"}</option><option value="safe_mother_only" ${specifiedRefine.certifiedMode==="safe_mother_only"?"selected":""}>${z?"仅安全母网格（统一最细层，不做自适应粗化）":"Safe mother only (uniform finest level; no adaptive coarsening)"}</option></optgroup><optgroup label="${z?"兼容 / 消融变分模式（推荐使用顶层 CVSM）":"Compatibility / ablation variational modes (prefer top-level CVSM)"}"><option value="stretched_mother" ${specifiedRefine.certifiedMode==="stretched_mother"?"selected":""}${certifiedRegional?" disabled":""}>${z?"[兼容] 认证拉伸（全球 ICON 可用）":"[Compat] Certified stretch (global ICON)"}</option><option value="equidistributed_mother" ${specifiedRefine.certifiedMode==="equidistributed_mother"?"selected":""}${certifiedRegional?" disabled":""}>${z?"[兼容] 认证等分布（零七边形，多区域）":"[Compat] Certified equidistribution (no heptagons, multi-region)"}</option><option value="density_scvt" ${specifiedRefine.certifiedMode==="density_scvt"?"selected":""}${certifiedRegional?" disabled":""}>${z?"[兼容] 变密度 SCVT（全球 MPAS/FVCOM/CoLM）":"[Compat] Density SCVT (global MPAS/FVCOM/CoLM)"}</option></optgroup></select>`,certifiedRegional ? (z?"区域域只按区域构造：兼容变分模式仅用于全球闭球网格；区域裁剪（LAM）请用顶层 CVSM":"a regional domain is built as its region alone: compatibility variational modes are closed-global only; use top-level CVSM for regional cut-outs (LAM)") : (z?"变分网格（均匀 / 零七边形拉伸 / 变密度 SCVT）推荐使用顶层 CVSM 后端":"For variational meshes (uniform / zero-defect stretch / density SCVT), prefer the top-level CVSM backend"))}
         ${field(z?"交付":"Delivery",`<select class="select" id="certifiedDelivery"><option value="tri" ${specifiedRefine.certifiedDelivery==="tri"?"selected":""}>Tri</option><option value="hex" ${specifiedRefine.certifiedDelivery==="hex"?"selected":""}>Hex / Voronoi</option><option value="coupled" ${specifiedRefine.certifiedDelivery==="coupled"?"selected":""}>Coupled</option></select>`)}
         ${field(z?"角度合同":"Angle contract",`<select class="select" id="certifiedAngleContract"><option value="legacy_strict_40_to_80" ${specifiedRefine.certifiedAngleContract==="legacy_strict_40_to_80"?"selected":""}>${z?"Legacy 严格 40°–80°":"Legacy strict 40°–80°"}</option><option value="domain_quality_38_to_82_v1" ${specifiedRefine.certifiedAngleContract==="domain_quality_38_to_82_v1"?"selected":""}>${z?"DQX 几何 38°–82°（偏好 40°–80°）":"DQX geometry 38°–82° (prefers 40°–80°)"}</option></select>`,z?"这里启用 DQX 几何硬门；空间质量调度仍需 domain-export 执行路径。":"This enables the DQX geometry gate; spatial-quality scheduling still requires the domain-export execution path.")}
         ${field(z?"对偶 Voronoi 修复":"Dual Voronoi repair",`<select class="select" id="certifiedDualRepair"><option value="coupled" ${specifiedRefine.certifiedDualRepair==="coupled"?"selected":""}>${z?"全网耦合修复（默认）":"Coupled whole-mesh (default)"}</option><option value="per_component" ${specifiedRefine.certifiedDualRepair==="per_component"?"selected":""}>${z?"仅逐分量边长比":"Per-component ratio only"}</option><option value="off" ${specifiedRefine.certifiedDualRepair==="off"?"selected":""}>${z?"关闭（基线）":"Off (baseline)"}</option></select>`,z?"修复反向粗化过渡带对偶边长比/边长 CV 告警，同时冻结最细层核心区与零残差门控。":"Repairs reverse-coarsening transition dual aspect-ratio/edge-CV warnings while keeping core freeze and zero residuals.")}
@@ -3461,19 +3500,40 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       ${certifiedMergeBlock}
       ${specifiedRefine.certifiedMode==="stretched_mother"
         ? `<div style="color:var(--muted);font-size:12px;line-height:1.6;margin-top:8px">${z
-            ? "认证拉伸：只挪顶点，无七边形，全球 ICON 可用。只有一个焦点：需求集中在一处时比安全母网格省单元（实测 2 级约 2.8 倍、3 级约 6 倍）；需求分散或只有 1 级时自动退回安全母网格并说明原因。"
-            : "Certified stretch: vertices move only, no heptagons, usable for global ICON. One focus: a demand gathered in one place takes fewer cells than the safe mother (measured: about 2.8x for level 2, 6x for level 3); a scattered or level-1 demand falls back to the safe mother with the reason."}</div>`
+            ? "认证拉伸：在 Hybrid HR95+SCVT 优化母网格上施加球面共形 Schmidt 拉伸并附完整 CMRC 证书，只挪顶点、零七边形，支持 MPAS（含 CDF-5）、ICON、FVCOM 和 CoLM。只有一个焦点：需求集中时比安全母网格大幅省单元（实测 2 级约 2.8 倍、3 级约 6 倍），且保证对跖侧不粗于基础分辨率；需求分散或只有 1 级时自动退回安全母网格并说明原因。"
+            : "Certified stretch: stretches the optimized Hybrid HR95+SCVT mother grid with full CMRC certificates -- vertices move only, zero heptagons, supporting MPAS (incl. CDF-5), ICON, FVCOM, and CoLM. One focus: concentrated demand uses far fewer cells than the safe mother (measured: ~2.8x for level 2, ~6x for level 3) while keeping the far side no coarser than base resolution; scattered or level-1 demand falls back to the safe mother with the reason."}</div>`
         : specifiedRefine.certifiedMode==="equidistributed_mother"
         ? `<div style="color:var(--muted);font-size:12px;line-height:1.6;margin-top:8px">${z
             ? "认证等分布：只挪顶点，无七边形，可服务多处、任意形状的需求（集中的需求会自动改用拉伸）。代价是同一网格内粗细只能相差约 2 倍：单元数通常是认证反向粗化的数倍（两处 2 级需求实测约 5.6 倍），只比安全母网格省约 1.5 倍。仅建议用于需要 CMRC 证书的全球 ICON；其他格式请用认证反向粗化。"
             : "Certified equidistribution: vertices move only, no heptagons, and any number and shape of demand regions (a concentrated one goes to the stretch). The price is a contrast of about 2x within one mesh: usually several times the cells of certified reverse coarsening (about 5.6x for two level-2 regions), only about 1.5x fewer than the safe mother. Meant for global ICON that needs CMRC certificates; for other formats use reverse coarsening."}</div>`
+        : specifiedRefine.certifiedMode==="density_scvt"
+        ? `<div style="color:var(--muted);font-size:12px;line-height:1.6;margin-top:8px">${z
+            ? "认证变密度 SCVT：基于连续限坡尺寸场、由优化二十面体自粗向细 Frontal-Delaunay 初始化，再经对角预条件 L-BFGS 变密度 SCVT、{5,6,7} 度清理与尺度归一化 Hybrid HR95+SCVT 精修，并附完整 CMRC 几何与需求证书。消除反向粗化的单环 2:1 硬台阶，支持任意多区域与高倍率全球加密（MPAS/MPAS-Ocean/FVCOM/CoLM）；因含 5-7 缺陷对，不用于全球闭球 ICON。"
+            : "Certified density SCVT: builds a smooth Lipschitz-limited size field, runs coarse-to-fine Frontal-Delaunay initialization from an optimized icosahedron, diagonally preconditioned L-BFGS variable-density SCVT, {5,6,7} degree cleanup, and scale-normalized Hybrid HR95+SCVT polish under full CMRC geometry and requirement certificates. Eliminates the 2:1 defect wall of reverse coarsening and supports arbitrary multi-region global refinement (MPAS/MPAS-Ocean/FVCOM/CoLM); not for closed global ICON due to 5-7 pairs."}</div>`
         : ""}
+    </div>`;
+    const cvsmHeptagonsEffective = !iconClosedSphere && specifiedRefine.cvsmAllowHeptagons !== "false";
+    const cvsmFarSideDisabled = !!specifiedRefine.cvsmUniformOnly || cvsmHeptagonsEffective;
+    const cvsmOptions = `<div id="cvsmOptions" style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-top:12px">
+      <div style="font-weight:700;margin-bottom:10px">CVSM · ${z?"物理与拓扑选项":"physical & topological controls"}</div>
+      <div class="grid2">
+        ${field(z?"加密模式":"Refinement",`<select class="select" id="cvsmUniformOnly"><option value="off" ${!specifiedRefine.cvsmUniformOnly?"selected":""}>${z?"按需求自适应加密":"Adaptive to demand"}</option><option value="on" ${specifiedRefine.cvsmUniformOnly?"selected":""}>${z?"无加密需求（均匀最优球面）":"Uniform optimized sphere (no refinement)"}</option></select>`)}
+        ${field(z?"是否允许七边形 (5-7 缺陷对)":"Allow heptagons (5-7 pairs)",`<select class="select" id="cvsmAllowHeptagons"><option value="auto" ${specifiedRefine.cvsmAllowHeptagons==="auto"?"selected":""}>${z?"自动（ICON 禁止 / 其余允许）":"Auto (off for ICON, on otherwise)"}</option><option value="true" ${specifiedRefine.cvsmAllowHeptagons==="true"?"selected":""}${iconClosedSphere?" disabled":""}>${z?"允许（变密度 SCVT）":"Allow (variable-density SCVT)"}</option><option value="false" ${specifiedRefine.cvsmAllowHeptagons==="false"?"selected":""}>${z?"禁止（严格零七边形）":"Forbid (strictly zero heptagons)"}</option></select>`)}
+        ${field(z?"是否允许背面变粗":"Allow far-side coarsening",`<select class="select" id="cvsmAllowFarSideCoarsening"${cvsmFarSideDisabled?" disabled":""}><option value="off" ${!specifiedRefine.cvsmAllowFarSideCoarsening?"selected":""}>${z?"不允许（背面 ≥ 基准分辨率，全覆盖认证）":"Forbid (far side ≥ base, full-coverage certified)"}</option><option value="on" ${specifiedRefine.cvsmAllowFarSideCoarsening?"selected":""}>${z?"允许（固定网格数，认证共形拉伸）":"Allow (fixed cell count, certified conformal stretch)"}</option></select>`,cvsmFarSideDisabled ? (z?"仅在开启加密且禁止七边形时可选":"available only when refining with heptagons forbidden") : "")}
+        ${field(z?"交付":"Delivery",`<select class="select" id="cvsmDelivery"><option value="tri" ${specifiedRefine.cvsmDelivery==="tri"?"selected":""}>Tri</option><option value="hex" ${specifiedRefine.cvsmDelivery==="hex"?"selected":""}>Hex / Voronoi</option><option value="coupled" ${specifiedRefine.cvsmDelivery==="coupled"?"selected":""}>Coupled</option></select>`)}
+        ${field(z?"角度合同":"Angle contract",`<select class="select" id="cvsmAngleContract"><option value="legacy_strict_40_to_80" ${specifiedRefine.cvsmAngleContract==="legacy_strict_40_to_80"?"selected":""}>${z?"Legacy 严格 40°–80°":"Legacy strict 40°–80°"}</option><option value="domain_quality_38_to_82_v1" ${specifiedRefine.cvsmAngleContract==="domain_quality_38_to_82_v1"?"selected":""}>${z?"DQX 几何 38°–82°（偏好 40°–80°）":"DQX geometry 38°–82° (prefers 40°–80°)"}</option></select>`)}
+        ${expertField(z?"最高母网格级":"Maximum mother level",`<input class="input" type="number" id="cvsmMaximumLevel" min="0" max="20" step="1" value="${specifiedRefine.cvsmMaximumLevel}">`)}
+        ${expertField(z?"最大单元数":"Maximum cells",`<input class="input" type="number" id="cvsmMaximumCells" min="1" step="1" value="${specifiedRefine.cvsmMaximumCells}">`)}
+        ${expertField(z?"每级渐变图环":"Gradation rings per level",`<input class="input" type="number" id="cvsmGradationRingsPerLevel" min="1" step="1" value="${specifiedRefine.cvsmGradationRingsPerLevel}">`)}
+        ${field(z?"CVSM 认证":"CVSM certificate",`<input class="input" value="Euler 2 · charge 12 · primal/dual/requirement/remap" disabled>`,z?"区域域（LAM）自动从闭球认证父网裁剪发布":"regional domains (LAM) are automatically cut out from the certified spherical parent")}
+      </div>
     </div>`;
     const algorithmOptionsBlock = {
       method_c: canonicalMethodCOptions,
       lepp_delaunay: leppOptions,
       red_green: redGreenOptions,
       certified: certifiedOptions,
+      cvsm: cvsmOptions,
       stretch: stretchOptions,
       icon_nest: iconNestOptions
     }[algorithm];
@@ -3484,7 +3544,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     const hfieldBlock = `<div id="demandRepresentationPanel" style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-top:12px;background:var(--bg)">
       <div style="font-weight:700;margin-bottom:10px">${z ? "需求表达" : "Demand representation"}</div>
       <div class="grid2">
-        ${algorithm==="certified" ? field(z?"需求表达方式":"Demand representation",`<input class="input" value="${z?"离散（CMRC 读取阈值与命名区域）":"Discrete (CMRC reads thresholds and named regions)"}" disabled>`,z?"CMRC 不使用点 + 半径或 H 场":"CMRC does not use point + radius or the h-field") : field(z?"需求表达方式":"Demand representation",`<select class="select" id="refineBackend"><option value="adaptive" ${backend==="adaptive"?"selected":""}>${algorithm==="red_green"?(z?"点 + 半径":"Point + radius"):(z?"点 + 半径（默认）":"Point + radius (default)")}</option>${hfieldServed?`<option value="hfield" ${backend==="hfield"?"selected":""}>${algorithm==="red_green"?(z?"H 场（推荐）":"H-field (recommended)"):(z?"H 场":"H-field")}</option>`:""}${backend==="discrete"?`<option value="discrete" selected>${z?"离散硬掩膜（现有工程）":"Discrete hard mask (existing project)"}</option>`:""}</select>`,z?"新工程只提供界面能完整配置的需求表达；已有离散掩膜工程会保留原配置。":"New projects expose only fully configurable demand routes; existing discrete-mask projects retain their configuration.")}
+        ${(algorithm==="certified" || algorithm==="cvsm") ? field(z?"需求表达方式":"Demand representation",`<input class="input" value="${algorithm==="cvsm"?(z?"离散（CVSM 读取阈值与命名区域）":"Discrete (CVSM reads thresholds and named regions)"):(z?"离散（CMRC 读取阈值与命名区域）":"Discrete (CMRC reads thresholds and named regions)")}" disabled>`,algorithm==="cvsm"?(z?"CVSM 不使用点 + 半径或 H 场":"CVSM does not use point + radius or the h-field"):(z?"CMRC 不使用点 + 半径或 H 场":"CMRC does not use point + radius or the h-field")) : field(z?"需求表达方式":"Demand representation",`<select class="select" id="refineBackend"><option value="adaptive" ${backend==="adaptive"?"selected":""}>${algorithm==="red_green"?(z?"点 + 半径":"Point + radius"):(z?"点 + 半径（默认）":"Point + radius (default)")}</option>${hfieldServed?`<option value="hfield" ${backend==="hfield"?"selected":""}>${algorithm==="red_green"?(z?"H 场（推荐）":"H-field (recommended)"):(z?"H 场":"H-field")}</option>`:""}${backend==="discrete"?`<option value="discrete" selected>${z?"离散硬掩膜（现有工程）":"Discrete hard mask (existing project)"}</option>`:""}</select>`,z?"新工程只提供界面能完整配置的需求表达；已有离散掩膜工程会保留原配置。":"New projects expose only fully configurable demand routes; existing discrete-mask projects retain their configuration.")}
       </div>
       ${algorithm==="method_c" && thresholdRefine.enabled ? `<div id="methodCAdaptiveRefusal" role="alert" style="color:var(--warn,#b45309);font-size:12px;margin-top:8px;${backend==="adaptive"?"":"display:none"}">${z
         ? "Canonical（嵌套 + 过渡行）不能用“点 + 半径”服务阈值判据：数据给出的区域形状放不进它三格一步的格点，运行会被拒绝。请改选“H 场”。"
@@ -3506,12 +3566,14 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       ? `<div style="grid-column:1/-1;color:var(--muted);font-size:12px">${z?"ICON 嵌套不改动全球网格，加密在独立的嵌套网格里完成，运行时不使用弹簧参数。":"ICON nesting leaves the global grid as it is and refines in separate nest grids, so the run uses no spring settings."}</div>`
       : algorithm === "stretch"
       ? `<div style="grid-column:1/-1;color:var(--muted);font-size:12px">${z?"Stretch 的分辨率就是顶点位置；通用弹簧会把它松弛回均匀，运行时不使用弹簧参数。":"Stretch's resolution is its vertex placement; a generic spring would relax it back toward uniform, so the run uses no spring settings."}</div>`
+      : algorithm === "cvsm"
+      ? `<div style="grid-column:1/-1;color:var(--muted);font-size:12px">${z?"CVSM 通过变分优化直接生成经认证的球面网格（及区域裁剪网）；通用弹簧会使证书失效。":"CVSM produces a certified variational spherical mesh (and optional regional cut-out) directly; generic spring smoothing would invalidate the certificate."}</div>`
       : algorithm === "certified"
       ? `<div style="grid-column:1/-1;color:var(--muted);font-size:12px">${z?"CMRC 当前交付认证母网格或完整 2:1 层级 epoch；通用弹簧会使证书失效。":"CMRC currently delivers a certified mother grid or a complete 2:1 hierarchy epoch; generic spring smoothing would invalidate the certificate."}</div>`
       : `${field(z?"弹性平滑策略":"Spring smoothing",`<select class="select" id="expertRefineSpringStrategy">${springStrategyOptions(expertEdit.springStrategy,z)}</select>`,autoSpringStrategyLabel(cellEdit, regionalRefine, z))}
         ${expertField(z?"弹性迭代次数":"Spring iterations",`<input class="input" type="number" id="expertNiterRefine" min="1" placeholder="${z?"自动":"auto"}">`,z?`留空自动：表面 ${DEFAULT_SURFACE_REFINE_SPRING_ITERATIONS}，大气 ${DEFAULT_ATMOSPHERE_REFINE_SPRING_ITERATIONS}`:`blank defaults to ${DEFAULT_SURFACE_REFINE_SPRING_ITERATIONS} for surface and ${DEFAULT_ATMOSPHERE_REFINE_SPRING_ITERATIONS} for atmosphere`)}`;
     const expertRefine = `<div style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-top:12px;background:var(--bg)">
-      <span class="expert-tag">⚙ ${algorithm === "certified" ? "CMRC" : (z ? "弹性平滑（当前算法）" : "Spring smoothing (selected algorithm)")}</span>
+      <span class="expert-tag">⚙ ${algorithm === "cvsm" ? "CVSM" : (algorithm === "certified" ? "CMRC" : (z ? "弹性平滑（当前算法）" : "Spring smoothing (selected algorithm)"))}</span>
       <div class="grid2" style="margin-top:10px">
         ${springControls}
         ${field("NL%isolated_ocean",`<select class="select" id="expertIsolatedOcean"><option value="">${z?"自动（海洋网格开启）":"Auto (on for ocean meshes)"}</option><option value="on">${z?"开启":"On"}</option><option value="off">${z?"关闭":"Off"}</option></select>`,z?"通用输出清理：仅保留最大连通水体":"common output cleanup: keep only the largest connected water body")}
@@ -3668,7 +3730,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         // offer the option yet, so the state is set directly and re-rendered.
         // CMRC forces the discrete route; leaving it must not carry that
         // route to an algorithm whose run refuses it.
-        if (previousAlgorithm === "certified" && next !== "certified"
+        if ((previousAlgorithm === "certified" || previousAlgorithm === "cvsm") && next !== "certified" && next !== "cvsm"
             && (specifiedRefine.route || "adaptive") === "discrete") {
           specifiedRefine.route = "adaptive";
           specifiedRefine.hfieldEnabled = false;
@@ -3683,7 +3745,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
           specifiedRefine.route = "hfield";
           specifiedRefine.hfieldEnabled = true;
         }
-        if (specifiedRefine.algorithm === "certified") {
+        if (specifiedRefine.algorithm === "certified" || specifiedRefine.algorithm === "cvsm") {
           // Set in the state, not through the select: it only offers
           // "discrete" once the route already is, and syncBackend reads it.
           specifiedRefine.route = "discrete";
@@ -3767,6 +3829,39 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         specifiedRefine.certifiedDualTopologyLookahead = certifiedDualTopologyLookahead.value;
         clearRunArtifacts();
       };
+      const cvsmUniformOnly = document.getElementById("cvsmUniformOnly");
+      if (cvsmUniformOnly) cvsmUniformOnly.onchange = () => {
+        specifiedRefine.cvsmUniformOnly = cvsmUniformOnly.value === "on";
+        clearRunArtifacts();
+        enhanceRefinementStep();
+      };
+      const cvsmAllowHeptagons = document.getElementById("cvsmAllowHeptagons");
+      if (cvsmAllowHeptagons) cvsmAllowHeptagons.onchange = () => {
+        specifiedRefine.cvsmAllowHeptagons = cvsmAllowHeptagons.value;
+        if (cvsmAllowHeptagons.value !== "false") specifiedRefine.cvsmAllowFarSideCoarsening = false;
+        clearRunArtifacts();
+        enhanceRefinementStep();
+      };
+      const cvsmAllowFarSideCoarsening = document.getElementById("cvsmAllowFarSideCoarsening");
+      if (cvsmAllowFarSideCoarsening) cvsmAllowFarSideCoarsening.onchange = () => {
+        specifiedRefine.cvsmAllowFarSideCoarsening = cvsmAllowFarSideCoarsening.value === "on";
+        clearRunArtifacts();
+      };
+      const cvsmDelivery = document.getElementById("cvsmDelivery");
+      if (cvsmDelivery) cvsmDelivery.onchange = () => {
+        specifiedRefine.cvsmDelivery = cvsmDelivery.value;
+        clearRunArtifacts();
+      };
+      const cvsmAngleContract = document.getElementById("cvsmAngleContract");
+      if (cvsmAngleContract) cvsmAngleContract.onchange = () => {
+        specifiedRefine.cvsmAngleContract = cvsmAngleContract.value;
+        clearRunArtifacts();
+      };
+      [
+        ["cvsmMaximumLevel", "cvsmMaximumLevel", true],
+        ["cvsmMaximumCells", "cvsmMaximumCells", true],
+        ["cvsmGradationRingsPerLevel", "cvsmGradationRingsPerLevel", true],
+      ].forEach(([id, key, integer]) => bindAlgorithmNumber(id, key, integer));
       const certifiedMergeSwitch = document.getElementById("certifiedMergeOn");
       if (certifiedMergeSwitch) certifiedMergeSwitch.onchange = () => {
         specifiedRefine.certifiedRequirement = certifiedMergeSwitch.checked ? "merge" : "discrete";
@@ -4123,6 +4218,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       targetEdit = { kind: sum.target_kind, modelFormat: sum.model_format };
       cellEdit = String(sum.cell || "").toLowerCase() === "tri" ? "tri" : "hex";
       colmMeshDelivery = { enabled: !!sum.colm_mesh_enabled, pixelsPerDegree: sum.colm_mesh_pixels_per_degree || 240 };
+      mpasNetcdfFormat = sum.mpas_netcdf_format || "netcdf4";
       if (sum.nxp != null) { resUnitIdx = 1; resVal = sum.nxp; }
       else if (sum.approx_degree != null) { resUnitIdx = 2; resVal = sum.approx_degree; }
       else if (sum.approx_km != null) { resUnitIdx = 0; resVal = sum.approx_km; }
@@ -4233,6 +4329,14 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         certifiedMergeFinestM: sum.certified_merge ? sum.certified_merge.finest_m : null,
         certifiedMergeMinimumSamples: sum.certified_merge ? sum.certified_merge.minimum_samples : algorithmDefaults.certifiedMergeMinimumSamples,
         certifiedMergeCriteria: sum.certified_merge ? sum.certified_merge.criteria.map((c) => ({ ...c })) : [],
+        cvsmUniformOnly: !!sum.cvsm_uniform_only,
+        cvsmAllowHeptagons: sum.cvsm_allow_heptagons == null ? "auto" : (sum.cvsm_allow_heptagons ? "true" : "false"),
+        cvsmAllowFarSideCoarsening: !!sum.cvsm_allow_far_side_coarsening,
+        cvsmDelivery: sum.cvsm_delivery ?? algorithmDefaults.cvsmDelivery,
+        cvsmAngleContract: sum.cvsm_angle_contract ?? algorithmDefaults.cvsmAngleContract,
+        cvsmMaximumLevel: sum.cvsm_maximum_level ?? algorithmDefaults.cvsmMaximumLevel,
+        cvsmMaximumCells: sum.cvsm_maximum_cells ?? algorithmDefaults.cvsmMaximumCells,
+        cvsmGradationRingsPerLevel: sum.cvsm_gradation_rings_per_level ?? algorithmDefaults.cvsmGradationRingsPerLevel,
         route: sum.hfield_enabled ? "hfield" : (sum.adaptive_enabled ? "adaptive" : "discrete"),
         adaptiveMaxLevel: sum.adaptive_max_level ?? 0,
         adaptiveCoastline: sum.adaptive_coastline !== false,
@@ -4320,6 +4424,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     baseProjectYaml = null;
     domainEdit = null; qualityEdit = null;
     colmMeshDelivery = { enabled: false, pixelsPerDegree: 240 };
+    mpasNetcdfFormat = "netcdf4";
     thresholdRefine = { enabled: false };
     hydroRefine = defaultHydroRefine();
     expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRefine: null, maxIterSpc: null, maxIterCal: null, halo: null, maxTransitionRow: null, setDisType: null, numRc: null, vertexPretectLayers: null, springStrategy: null, beta: null, relax: null, weakConcavEliminate: null, isolatedOcean: null };
@@ -4424,6 +4529,10 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     if (colmControls) colmControls.style.display = model === "CoLM" ? "" : "none";
     if (colmEnabled) colmEnabled.checked = !!colmMeshDelivery.enabled;
     if (colmPpd) { colmPpd.value = colmMeshDelivery.pixelsPerDegree ?? 240; colmPpd.disabled = !colmMeshDelivery.enabled; colmPpd.setCustomValidity(""); }
+    const mpasControls = document.getElementById("mpasFormatDeliveryControls");
+    const mpasFormatSel = document.getElementById("mpasNetcdfFormat");
+    if (mpasControls) mpasControls.style.display = ["MPAS", "MPAS-Ocean", "MPAS-Simple"].includes(model) ? "" : "none";
+    if (mpasFormatSel) mpasFormatSel.value = mpasNetcdfFormat === "cdf5" ? "cdf5" : "netcdf4";
     if (modeIn) modeIn.textContent = qualityModeLabel(mode, cell);
     if (ready) ready.textContent = model;
     if (readyMode) readyMode.textContent = qualityModeLabel(mode, cell);
@@ -4555,6 +4664,14 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     };
     if (colmEnabled) colmEnabled.onchange = syncColm;
     if (colmPpd) { colmPpd.oninput = syncColm; colmPpd.onchange = syncColm; }
+    const mpasFormatSel = document.getElementById("mpasNetcdfFormat");
+    if (mpasFormatSel) {
+      mpasFormatSel.onchange = async () => {
+        mpasNetcdfFormat = mpasFormatSel.value === "cdf5" ? "cdf5" : "netcdf4";
+        clearRunArtifacts();
+        paintTargetOutputs(await refreshSummary());
+      };
+    }
     wireExpertTargetStep();
     const ready = document.getElementById("readyModelOutput");
     const s = await refreshSummary();
@@ -4917,7 +5034,9 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     card.style.display = "";
     card.textContent = "";
     const title = document.createElement("h3");
-    title.textContent = zh() ? "CMRC 认证记录" : "CMRC certificate";
+    title.textContent = c.backend === "cvsm"
+      ? (zh() ? "CVSM 认证记录" : "CVSM certificate")
+      : (zh() ? "CMRC 认证记录" : "CMRC certificate");
     card.appendChild(title);
     const summary = document.createElement("div");
     summary.className = "grid2";
@@ -4932,10 +5051,18 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         reverse_coarsening: ["认证反向粗化", "Certified reverse coarsening"],
         stretched_mother: ["认证拉伸", "Certified stretch"],
         equidistributed_mother: ["认证等分布", "Certified equidistribution"],
+        density_scvt: ["变密度 SCVT", "Density SCVT"],
+        uniform: ["均匀最优球面", "Uniform optimized sphere"],
+        conformal_stretch: ["认证共形拉伸（固定网格数）", "Certified conformal stretch (fixed count)"],
+        zero_defect_certified: ["零缺陷全覆盖认证", "Zero-defect full-coverage certified"],
+        safe_mother_fallback: ["安全母网格（回退）", "Safe mother (fallback)"],
       }, c.mode)],
-      ...(c.coarsening_strategy && c.coarsening_strategy !== "none" ? [[zh()?"母网格策略":"Mother strategy", named({
+      ...(c.coarsening_strategy && c.coarsening_strategy !== "none" ? [[zh()?"网格策略":"Strategy", named({
         schmidt_stretch: ["Schmidt 拉伸", "Schmidt stretch"],
         equidistribution: ["等分布", "Equidistribution"],
+        density_scvt: ["变密度 SCVT", "Density SCVT"],
+        cvsm_uniform: ["CVSM 均匀优化", "CVSM uniform"],
+        cvsm_conformal_stretch: ["CVSM 认证共形拉伸", "CVSM certified conformal stretch"],
       }, c.coarsening_strategy)]] : []),
       [zh()?"角度合同":"Angle contract", named({
         legacy_strict_40_to_80: ["Legacy 严格 40°–80°", "Legacy strict 40°–80°"],
@@ -4968,7 +5095,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     if (c.product_outcome === "certified_safe_fallback" && fulfillment.mixed_levels_requested && !fulfillment.mixed_levels_delivered) {
       const warning = document.createElement("div");
       warning.style.cssText = "margin-top:10px;padding:9px;border-radius:7px;background:rgba(220,150,60,.14);color:var(--warn);font-size:12px;font-weight:650";
-      const moved = c.mode === "stretched_mother" || c.mode === "equidistributed_mother";
+      const moved = c.mode === "stretched_mother" || c.mode === "equidistributed_mother" || c.mode === "zero_defect_certified" || c.mode === "safe_mother_fallback";
       warning.textContent = moved
         ? (zh()
           ? "没有找到比安全母网格更省、又通过全部证书的移动母网格，因此交付了统一最细层的安全母网格；每个方案被放弃的原因见日志。"

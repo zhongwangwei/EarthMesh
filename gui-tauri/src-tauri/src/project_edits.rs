@@ -294,6 +294,9 @@ pub(crate) fn set_project_target(
     if cfg.target.model_format != ModelFormat::CoLM {
         cfg.delivery.colm_mesh = None;
     }
+    if !cfg.target.model_format.spec().supports_mpas_netcdf_format {
+        cfg.delivery.mpas_netcdf_format = None;
+    }
     validated_yaml(cfg)
 }
 
@@ -324,6 +327,24 @@ pub(crate) fn set_colm_mesh_delivery(
         })
     } else {
         None
+    };
+    validated_yaml(cfg)
+}
+
+/// Set or clear the optional MPAS NetCDF container format (`netcdf4` or `cdf5`).
+#[tauri::command]
+pub(crate) fn set_mpas_netcdf_format(
+    yaml: String,
+    format: Option<String>,
+) -> Result<String, String> {
+    let mut cfg = ProjectConfig::from_yaml(&yaml)?;
+    cfg.delivery.mpas_netcdf_format = match format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(earthmesh_project::MpasNetcdfFormat::parse_str(raw)?),
+        None => None,
     };
     validated_yaml(cfg)
 }
@@ -765,6 +786,13 @@ pub(crate) fn set_refinement_backend(yaml: String, backend: String) -> Result<St
             cfg.refinement.hfield = None;
             earthmesh_project::RefinementBackend::Certified
         }
+        "cvsm" => {
+            cfg.quality.lepp_post_quality = None;
+            cfg.refinement.method_c = Default::default();
+            cfg.refinement.adaptive = None;
+            cfg.refinement.hfield = None;
+            earthmesh_project::RefinementBackend::Cvsm
+        }
         "stretch" => {
             cfg.quality.lepp_post_quality = None;
             cfg.refinement.method_c = Default::default();
@@ -777,7 +805,7 @@ pub(crate) fn set_refinement_backend(yaml: String, backend: String) -> Result<St
         }
         other => {
             return Err(format!(
-                "unknown refinement algorithm {other}: expected method_c, lepp_delaunay, red_green, certified, stretch, or icon_nest"
+                "unknown refinement algorithm {other}: expected method_c, lepp_delaunay, red_green, certified, cvsm, stretch, or icon_nest"
             ))
         }
     };
@@ -825,9 +853,10 @@ pub(crate) fn set_certified_options(
             "reverse_coarsening" => earthmesh_project::CertifiedMode::ReverseCoarsening,
             "stretched_mother" => earthmesh_project::CertifiedMode::StretchedMother,
             "equidistributed_mother" => earthmesh_project::CertifiedMode::EquidistributedMother,
+            "density_scvt" => earthmesh_project::CertifiedMode::DensityScvt,
             other => {
                 return Err(format!(
-                "unknown certified mode {other}: expected safe_mother_only, reverse_coarsening, stretched_mother or equidistributed_mother"
+                "unknown certified mode {other}: expected safe_mother_only, reverse_coarsening, stretched_mother, equidistributed_mother or density_scvt"
             ))
             }
         },
@@ -861,6 +890,56 @@ pub(crate) fn set_certified_options(
         dual_repair: resolved_dual_repair,
         dual_topology_lookahead: resolved_dual_topology_lookahead,
         merge,
+    };
+    validated_yaml(cfg)
+}
+
+/// Configure the independent CVSM (Certified Variational Spherical Meshing)
+/// backend.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_cvsm_options(
+    yaml: String,
+    uniform_only: bool,
+    allow_heptagons: Option<bool>,
+    allow_far_side_coarsening: bool,
+    delivery: String,
+    angle_contract: String,
+    maximum_level: u8,
+    maximum_cells: usize,
+    gradation_rings_per_level: u8,
+) -> Result<String, String> {
+    let mut cfg = ProjectConfig::from_yaml(&yaml)?;
+    cfg.refinement.cvsm = earthmesh_project::CvsmRefinementRecipe {
+        uniform_only,
+        allow_heptagons,
+        allow_far_side_coarsening,
+        delivery: match delivery.as_str() {
+            "tri" => earthmesh_project::CertifiedDeliveryMode::Tri,
+            "hex" => earthmesh_project::CertifiedDeliveryMode::Hex,
+            "coupled" => earthmesh_project::CertifiedDeliveryMode::Coupled,
+            other => {
+                return Err(format!(
+                    "unknown CVSM delivery {other}: expected tri, hex, or coupled"
+                ))
+            }
+        },
+        angle_contract: match angle_contract.as_str() {
+            "legacy_strict_40_to_80" => {
+                earthmesh_project::CertifiedAngleContract::LegacyStrict40To80
+            }
+            "domain_quality_38_to_82_v1" => {
+                earthmesh_project::CertifiedAngleContract::DomainQuality38To82V1
+            }
+            other => {
+                return Err(format!(
+                    "unknown CVSM angle contract {other}: expected legacy_strict_40_to_80 or domain_quality_38_to_82_v1"
+                ))
+            }
+        },
+        maximum_level,
+        maximum_cells,
+        gradation_rings_per_level,
     };
     validated_yaml(cfg)
 }

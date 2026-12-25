@@ -1523,6 +1523,56 @@ fn colm_mesh_delivery_is_preserved_and_rejected_for_non_colm_targets() {
 }
 
 #[test]
+fn mpas_netcdf_format_defaults_none_persists_cdf5_and_clears_off_mpas() {
+    let yaml = set_project_target(
+        preset_yaml("mpas_cdf5_delivery", MeshIntentPreset::AtmosphereMpas),
+        "atmosphere".to_string(),
+        "MPAS".to_string(),
+    )
+    .expect("mpas target");
+    let summary = project_summary(yaml.clone()).expect("summary default");
+    assert_eq!(summary.mpas_netcdf_format, None);
+
+    let cdf5 = set_mpas_netcdf_format(yaml.clone(), Some("cdf5".to_string())).expect("set cdf5");
+    let summary = project_summary(cdf5.clone()).expect("summary cdf5");
+    assert_eq!(summary.mpas_netcdf_format.as_deref(), Some("cdf5"));
+    assert!(cdf5.contains("mpas_netcdf_format"));
+
+    let nc4 = set_mpas_netcdf_format(cdf5.clone(), Some("netcdf4".to_string())).expect("set nc4");
+    assert_eq!(
+        project_summary(nc4.clone())
+            .expect("summary nc4")
+            .mpas_netcdf_format
+            .as_deref(),
+        Some("netcdf4")
+    );
+
+    let cleared = set_mpas_netcdf_format(nc4, None).expect("clear format");
+    assert_eq!(
+        project_summary(cleared)
+            .expect("summary cleared")
+            .mpas_netcdf_format,
+        None
+    );
+
+    assert!(set_mpas_netcdf_format(yaml, Some("hdf4".to_string())).is_err());
+
+    let non_mpas_target = set_project_target(
+        preset_yaml("mpas_cdf5_non_mpas", MeshIntentPreset::Custom),
+        "atmosphere".to_string(),
+        "ICON".to_string(),
+    )
+    .expect("icon target");
+    assert!(set_mpas_netcdf_format(non_mpas_target, Some("cdf5".to_string())).is_err());
+
+    let switched = set_project_target(cdf5, "ocean".to_string(), "FVCOM".to_string())
+        .expect("switching away from MPAS clears mpas_netcdf_format");
+    let summary = project_summary(switched).expect("switched summary");
+    assert_eq!(summary.model_format, "FVCOM");
+    assert_eq!(summary.mpas_netcdf_format, None);
+}
+
+#[test]
 fn target_migration_preserves_common_layers_and_only_drops_incompatible_hidden_state() {
     let yaml = preset_yaml("migration_base", MeshIntentPreset::MeritHydroCoast);
     let yaml = set_domain_bbox(yaml, 108.0, 120.0, 18.0, 26.0, None).unwrap();
@@ -4665,9 +4715,142 @@ fn certified_merge_criteria_round_trip_through_the_gui_commands() {
     // move a closed sphere's vertices are refused for it.
     let error = options(yaml.clone(), "stretched_mother").expect_err("closed sphere on a region");
     assert!(error.contains("reverse_coarsening"), "{error}");
+    let error = options(yaml.clone(), "density_scvt").expect_err("density_scvt on a region");
+    assert!(error.contains("reverse_coarsening"), "{error}");
     let error = crate::project_edits::set_certified_merge(yaml, None)
         .expect_err("refinement on with no source");
     assert!(error.contains("no refinement source"), "{error}");
+}
+
+#[test]
+fn density_scvt_mode_roundtrips_for_global_mpas() {
+    let yaml = preset_yaml("scvt_global", MeshIntentPreset::AtmosphereMpas);
+    let yaml = set_project_target(yaml, "atmosphere".to_string(), "mpas".to_string())
+        .expect("atmosphere MPAS target");
+    let yaml = set_target_cell(yaml, "hex".to_string()).expect("hex target");
+    let yaml = set_refinement_backend(yaml, "certified".to_string()).expect("certified backend");
+    let yaml = set_certified_options(
+        yaml,
+        "density_scvt".to_string(),
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        5,
+        100_000,
+        None,
+        None,
+    )
+    .expect("density_scvt options");
+    let summary = project_summary(yaml).expect("summary");
+    assert_eq!(summary.certified_mode, "density_scvt");
+}
+
+#[test]
+fn cvsm_backend_roundtrips_for_global_mpas_icon_and_regional() {
+    let mpas_yaml = preset_yaml("cvsm_mpas", MeshIntentPreset::AtmosphereMpas);
+    let mpas_yaml = set_project_target(mpas_yaml, "atmosphere".to_string(), "mpas".to_string())
+        .expect("atmosphere MPAS target");
+    let mpas_yaml = set_target_cell(mpas_yaml, "hex".to_string()).expect("hex target");
+    let mpas_yaml = set_refinement_backend(mpas_yaml, "cvsm".to_string()).expect("cvsm backend");
+    let mpas_yaml = set_cvsm_options(
+        mpas_yaml,
+        false,
+        None,
+        false,
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        5,
+    )
+    .expect("MPAS CVSM options");
+    let summary = project_summary(mpas_yaml.clone()).expect("summary");
+    assert_eq!(summary.refinement_backend, "cvsm");
+    assert_eq!(summary.refinement_algorithm, "cvsm");
+    assert_eq!(summary.cvsm_allow_heptagons, None);
+    assert!(!summary.cvsm_uniform_only);
+    assert!(!summary.cvsm_allow_far_side_coarsening);
+
+    // Conformal stretch (zero heptagons + far-side coarsening allowed).
+    let stretch_yaml = set_cvsm_options(
+        mpas_yaml,
+        false,
+        Some(false),
+        true,
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        5,
+    )
+    .expect("MPAS CVSM conformal stretch");
+    let stretch_summary = project_summary(stretch_yaml).expect("summary");
+    assert_eq!(stretch_summary.cvsm_allow_heptagons, Some(false));
+    assert!(stretch_summary.cvsm_allow_far_side_coarsening);
+
+    // Global ICON accepts CVSM auto / false and rejects true.
+    let icon_yaml = preset_yaml("cvsm_icon", MeshIntentPreset::AtmosphereMpas);
+    let icon_yaml = set_project_target(icon_yaml, "atmosphere".to_string(), "icon".to_string())
+        .expect("atmosphere ICON target");
+    let icon_yaml = set_target_cell(icon_yaml, "tri".to_string()).expect("tri target");
+    let icon_yaml = set_refinement_backend(icon_yaml, "cvsm".to_string()).expect("cvsm backend");
+    let icon_yaml = set_cvsm_options(
+        icon_yaml,
+        false,
+        Some(false),
+        true,
+        "tri".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        5,
+    )
+    .expect("ICON CVSM conformal stretch");
+    assert_eq!(
+        project_summary(icon_yaml.clone())
+            .expect("summary")
+            .refinement_backend,
+        "cvsm"
+    );
+    assert!(set_cvsm_options(
+        icon_yaml,
+        false,
+        Some(true),
+        false,
+        "tri".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        5,
+    )
+    .is_err());
+
+    // Regional cut-out (Route A) accepted for MPAS atmosphere bbox.
+    let reg_yaml = preset_yaml("cvsm_reg", MeshIntentPreset::AtmosphereMpas);
+    let reg_yaml = set_domain_bbox(reg_yaml, 100.0, 130.0, 15.0, 40.0, None).expect("bbox");
+    let reg_yaml = set_project_target(reg_yaml, "atmosphere".to_string(), "mpas".to_string())
+        .expect("atmosphere MPAS target");
+    let reg_yaml = set_target_cell(reg_yaml, "hex".to_string()).expect("hex target");
+    let reg_yaml = set_refinement_backend(reg_yaml, "cvsm".to_string()).expect("cvsm backend");
+    let reg_yaml = set_cvsm_options(
+        reg_yaml,
+        false,
+        None,
+        false,
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        5,
+    )
+    .expect("regional MPAS CVSM cut-out");
+    assert_eq!(
+        project_summary(reg_yaml)
+            .expect("summary")
+            .refinement_backend,
+        "cvsm"
+    );
 }
 
 fn active_ocean_project_yaml(name: &str) -> String {

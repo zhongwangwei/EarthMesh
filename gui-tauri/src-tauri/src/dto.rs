@@ -116,6 +116,8 @@ pub(crate) struct ProjectSummary {
     pub(crate) colm_mesh_enabled: bool,
     /// Explicit CoLM mesh raster pixels per degree when enabled.
     pub(crate) colm_mesh_pixels_per_degree: Option<usize>,
+    /// Optional MPAS NetCDF container format (`"netcdf4"` or `"cdf5"`).
+    pub(crate) mpas_netcdf_format: Option<String>,
     pub(crate) domain: String,
     pub(crate) domain_shape: String,
     pub(crate) nxp: Option<i32>,
@@ -161,6 +163,14 @@ pub(crate) struct ProjectSummary {
     pub(crate) certified_dual_repair: String,
     pub(crate) certified_dual_topology_lookahead: Option<bool>,
     pub(crate) certified_merge: Option<earthmesh_project::CertifiedMergeRecipe>,
+    pub(crate) cvsm_uniform_only: bool,
+    pub(crate) cvsm_allow_heptagons: Option<bool>,
+    pub(crate) cvsm_allow_far_side_coarsening: bool,
+    pub(crate) cvsm_delivery: String,
+    pub(crate) cvsm_angle_contract: String,
+    pub(crate) cvsm_maximum_level: u8,
+    pub(crate) cvsm_maximum_cells: usize,
+    pub(crate) cvsm_gradation_rings_per_level: u8,
     pub(crate) hydro_river_refine_enabled: bool,
     pub(crate) hydro_river_width_refine_enabled: bool,
     pub(crate) hydro_river_upstream_area_refine_enabled: bool,
