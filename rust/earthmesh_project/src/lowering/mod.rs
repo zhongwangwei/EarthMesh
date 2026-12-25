@@ -1,8 +1,9 @@
 use crate::{
     criterion_catalog, degree_to_nxp, km_to_nxp, AdaptiveRefinementRecipe,
-    CertifiedRefinementRecipe, DomainConfig, GeometryIr, HfieldRefinementRecipe, MethodCAlgorithm,
-    MethodCRefinementRecipe, ProjectConfig, ProjectLayerRole, RegionShape, ResolutionSpec,
-    ThresholdField, ThresholdStatistic, ViolationPolicy,
+    CertifiedRefinementRecipe, CvsmRefinementRecipe, DomainConfig, GeometryIr,
+    HfieldRefinementRecipe, MethodCAlgorithm, MethodCRefinementRecipe, ProjectConfig,
+    ProjectLayerRole, RegionShape, ResolutionSpec, ThresholdField, ThresholdStatistic,
+    ViolationPolicy,
 };
 use earthmesh_core::{
     DataLayerConfig, DataLayerRole, DataLayersNamelist, EarthmeshConfig, QualityNamelist,
@@ -22,6 +23,8 @@ pub struct LoweredProject {
     pub method_c: MethodCRefinementRecipe,
     /// CMRC delivery mode and strict resource/search bounds.
     pub certified: CertifiedRefinementRecipe,
+    /// CVSM variational meshing options.
+    pub cvsm: CvsmRefinementRecipe,
     /// Emitted as a standalone `&adaptive` group when enabled.
     pub adaptive: Option<AdaptiveRefinementRecipe>,
     /// Emitted as a standalone `&hfield` group when enabled.
@@ -147,6 +150,7 @@ impl LoweredProject {
                     crate::CertifiedMode::ReverseCoarsening => "reverse_coarsening",
                     crate::CertifiedMode::StretchedMother => "stretched_mother",
                     crate::CertifiedMode::EquidistributedMother => "equidistributed_mother",
+                    crate::CertifiedMode::DensityScvt => "density_scvt",
                 },
                 match self.certified.delivery {
                     crate::CertifiedDeliveryMode::Tri => "tri",
@@ -169,12 +173,50 @@ impl LoweredProject {
         } else {
             String::new()
         };
+        let cvsm = if self.backend == crate::RefinementBackend::Cvsm {
+            let allow_heptagons = match self.cvsm.allow_heptagons {
+                None => "'auto'",
+                Some(true) => ".true.",
+                Some(false) => ".false.",
+            };
+            format!(
+                "&cvsm\n   NL%uniform_only = {}\n   NL%allow_heptagons = {}\n   NL%allow_far_side_coarsening = {}\n   NL%delivery = '{}'\n   NL%angle_contract = '{}'\n   NL%maximum_level = {}\n   NL%maximum_cells = {}\n   NL%gradation_rings_per_level = {}\n/\n\n",
+                if self.cvsm.uniform_only {
+                    ".true."
+                } else {
+                    ".false."
+                },
+                allow_heptagons,
+                if self.cvsm.allow_far_side_coarsening {
+                    ".true."
+                } else {
+                    ".false."
+                },
+                match self.cvsm.delivery {
+                    crate::CertifiedDeliveryMode::Tri => "tri",
+                    crate::CertifiedDeliveryMode::Hex => "hex",
+                    crate::CertifiedDeliveryMode::Coupled => "coupled",
+                },
+                match self.cvsm.angle_contract {
+                    crate::CertifiedAngleContract::LegacyStrict40To80 => "legacy_strict_40_to_80",
+                    crate::CertifiedAngleContract::DomainQuality38To82V1 => {
+                        "domain_quality_38_to_82_v1"
+                    }
+                },
+                self.cvsm.maximum_level,
+                self.cvsm.maximum_cells,
+                self.cvsm.gradation_rings_per_level,
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "{}\n{}{}{}{}{}{}\n{}",
+            "{}\n{}{}{}{}{}{}{}\n{}",
             self.mkgrd.to_mkgrd_namelist(),
             mkrefine,
             method_c,
             certified,
+            cvsm,
             adaptive,
             hfield,
             self.quality.to_quality_namelist(),
@@ -285,6 +327,12 @@ impl ProjectConfig {
         mkgrd.isolated_ocean = mkgrd.mesh_type == "oceanmesh";
         mkgrd.mode_grid = self.target.cell.engine_str().to_string();
         mkgrd.output_format = self.target.model_format.engine_str().to_string();
+        mkgrd.mpas_netcdf_format = self
+            .delivery
+            .mpas_netcdf_format
+            .unwrap_or_default()
+            .engine_str()
+            .to_string();
         if let Some(coupling) = &self.coupling {
             mkgrd.coupling_fraction_method = coupling.fraction_method.engine_str().to_string();
             mkgrd.coupling_identify_coastline = coupling.identify_coastline;
@@ -527,6 +575,7 @@ impl ProjectConfig {
             crate::RefinementBackend::MethodC => "method_c",
             crate::RefinementBackend::RedGreen => "red_green",
             crate::RefinementBackend::Certified => "certified",
+            crate::RefinementBackend::Cvsm => "cvsm",
             crate::RefinementBackend::Stretch => "stretch",
             crate::RefinementBackend::IconNest => "icon_nest",
         }
@@ -576,7 +625,10 @@ impl ProjectConfig {
         // why red-green is the one that can actually serve a coastline.
         let adaptive = if mkgrd.refine
             && !hfield_requested
-            && backend != crate::RefinementBackend::Certified
+            && !matches!(
+                backend,
+                crate::RefinementBackend::Certified | crate::RefinementBackend::Cvsm
+            )
         {
             match &self.refinement.adaptive {
                 Some(recipe) if recipe.enabled => Some(recipe.clone()),
@@ -637,6 +689,7 @@ impl ProjectConfig {
             backend,
             method_c: self.refinement.method_c.clone(),
             certified: self.refinement.certified.clone(),
+            cvsm: self.refinement.cvsm.clone(),
             adaptive,
             hfield,
             data_layers: lowering_layers,

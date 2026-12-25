@@ -150,3 +150,460 @@ pub fn write_fvcom_ns_records(file: &mut impl Write, obc_order: &[usize]) -> io:
 
     Ok(boundary_segments)
 }
+
+/// Write an SMS/FVCOM `.2dm` from a carved (`mask_postproc`) ocean mesh, which
+/// uses two leading placeholder rows and a `(0,0)` boundary marker. Real nodes
+/// are renumbered 1-based; triangles touching a placeholder/marker are dropped;
+/// the open boundary (`obc_order`, in carved-id space) is re-mapped and written
+/// as NS records so the `.2dm` carries its open-boundary specification.
+fn write_fvcom_2dm_from_carved(
+    mesh: &UnstructuredMesh,
+    obc_order: &[usize],
+    output: &Path,
+) -> io::Result<FvcomMesh2dmWriteReport> {
+    use crate::coordinate_types::LonLatPoint;
+    use crate::unstructured_mesh_support::{
+        mesh_canonical_id_for_row, mesh_m_has_two_placeholder_rows, mesh_row_for_canonical_id,
+        mesh_w_has_two_placeholder_rows,
+    };
+    crate::ensure_parent_dir(output)?;
+    validate_unstructured_mesh(mesh)?;
+    let w_has_two_placeholders = mesh_w_has_two_placeholder_rows(mesh);
+    let m_has_two_placeholders = mesh_m_has_two_placeholder_rows(mesh);
+    let mut new_id = vec![0usize; mesh.w_points.len() + 2];
+    let mut nodes: Vec<(usize, LonLatPoint)> = Vec::new();
+    let mut next = 1usize;
+    for (idx, p) in mesh.w_points.iter().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let Some(canonical_id) = mesh_canonical_id_for_row(idx, w_has_two_placeholders) else {
+            continue;
+        };
+        let canonical_id = usize::try_from(canonical_id).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "negative FVCOM canonical node id",
+            )
+        })?;
+        new_id[canonical_id] = next;
+        nodes.push((next, *p));
+        next += 1;
+    }
+    let mut file = io::BufWriter::new(fs::File::create(output)?);
+    writeln!(file, "MESH2D")?;
+    writeln!(file, "MESHNAME \"FVCOM Mesh\"")?;
+    let mut elements = 0usize;
+    for (m_row, tri) in mesh.m_to_w.iter().enumerate() {
+        if m_row == 0 {
+            continue;
+        }
+        if mesh_canonical_id_for_row(m_row, m_has_two_placeholders).is_none() {
+            continue;
+        }
+        let ids = [tri[0], tri[1], tri[2]];
+        if ids.iter().any(|&v| {
+            mesh_row_for_canonical_id(v, mesh.w_points.len(), w_has_two_placeholders).is_none()
+                || (v as usize) >= new_id.len()
+                || new_id[v as usize] == 0
+        }) {
+            continue;
+        }
+        elements += 1;
+        writeln!(
+            file,
+            "E3T {} {} {} {} 1",
+            elements, new_id[ids[0] as usize], new_id[ids[1] as usize], new_id[ids[2] as usize]
+        )?;
+    }
+    for (id, p) in &nodes {
+        writeln!(file, "ND {} {:.6} {:.6} {:.6}", id, p.lon, p.lat, 0.0)?;
+    }
+    if !obc_order.is_empty() {
+        let remapped: Vec<usize> = obc_order
+            .iter()
+            .map(|&id| {
+                if id == 1 || id >= new_id.len() || new_id[id] == 0 {
+                    1
+                } else {
+                    new_id[id] + 1
+                }
+            })
+            .collect();
+        let boundary_segments = write_fvcom_ns_records(&mut file, &remapped)?;
+        file.flush()?;
+        return Ok(FvcomMesh2dmWriteReport {
+            output: output.to_path_buf(),
+            triangles: elements,
+            nodes: nodes.len(),
+            boundary_segments,
+        });
+    }
+    file.flush()?;
+    Ok(FvcomMesh2dmWriteReport {
+        output: output.to_path_buf(),
+        triangles: elements,
+        nodes: nodes.len(),
+        boundary_segments: 0,
+    })
+}
+
+/// Model-format adapter for an admitted final TRI gridfile. Boundary context
+/// belongs to the file; an absent context is allowed only for a closed mesh.
+/// This exports mesh geometry/OBC, not bathymetry or model forcing.
+pub fn write_fvcom_from_final_gridfile(
+    gridfile: &Path,
+    output: &Path,
+) -> io::Result<FvcomMesh2dmWriteReport> {
+    use crate::gridfile_quality_input::{quality_input_from_gridfile, read_gridfile_mesh_points};
+    use std::collections::{HashMap, HashSet};
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let points = read_gridfile_mesh_points(gridfile)?;
+    let input = quality_input_from_gridfile(&points)?;
+    let layout = crate::gridfile_w_row_layout(&points);
+    let mut edge_counts = HashMap::new();
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    for cell in &input.cells {
+        for (a, b) in cell
+            .vertices
+            .iter()
+            .zip(cell.vertices.iter().cycle().skip(1))
+        {
+            *edge_counts.entry(key(*a, *b)).or_insert(0_usize) += 1;
+        }
+    }
+    let boundary_edges = edge_counts
+        .iter()
+        .filter_map(|(&edge, &count)| (count == 1).then_some(edge))
+        .collect::<HashSet<_>>();
+    let boundary_vertices = boundary_edges
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .collect::<HashSet<_>>();
+    let obc = match crate::obc_boundary_io::read_gridfile_obc_order(gridfile)? {
+        Some(order) => order,
+        None if boundary_edges.is_empty() => Vec::new(),
+        None => return Err(invalid("FVCOM final delivery requires embedded OBC context for a mesh with boundary edges; cannot substitute an empty boundary".to_string())),
+    };
+    if !obc.is_empty() && obc[0] != 1 {
+        return Err(invalid(
+            "FVCOM OBC order must start with the canonical placeholder 1".to_string(),
+        ));
+    }
+    let mut previous = None;
+    for &id in &obc {
+        if id == 1 {
+            previous = None;
+            continue;
+        }
+        let row = i32::try_from(id)
+            .ok()
+            .and_then(|id| layout.physical_row_for_canonical_id(id, points.w_lon.len()))
+            .filter(|row| boundary_vertices.contains(row))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "FVCOM OBC id {id} is not a physical boundary vertex"
+                ))
+            })?;
+        if let Some(prev) = previous {
+            if !boundary_edges.contains(&key(prev, row)) {
+                return Err(invalid(format!(
+                    "FVCOM OBC consecutive nodes are not a boundary edge: rows {prev}, {row}"
+                )));
+            }
+        }
+        previous = Some(row);
+    }
+    let mesh = crate::read_unstructured_mesh_netcdf(gridfile)?;
+    crate::atomic_output::validate_output_path(gridfile, output)?;
+    let mut report = None;
+    crate::atomic_output::atomic_write(output, |temporary| {
+        let mut written = write_fvcom_2dm_from_carved(&mesh, &obc, temporary)?;
+        let expected_nodes = input
+            .cells
+            .iter()
+            .flat_map(|cell| cell.vertices.iter().copied())
+            .collect::<HashSet<_>>()
+            .len();
+        if written.triangles != input.cells.len() || written.nodes != expected_nodes {
+            return Err(invalid(format!(
+                "FVCOM adapter changed physical counts: triangles {} -> {}, nodes {} -> {}",
+                input.cells.len(),
+                written.triangles,
+                expected_nodes,
+                written.nodes
+            )));
+        }
+        written.output = output.to_path_buf();
+        report = Some(written);
+        Ok(())
+    })?;
+    report.ok_or_else(|| invalid("FVCOM publication produced no report".to_string()))
+}
+
+/// Evidence report from writing native FVCOM coldstart companion files
+/// (`<stem>_grd.dat` and `<stem>_obc.dat`) directly from a `.2dm` mesh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FvcomNativeDatWriteReport {
+    pub grd_output: PathBuf,
+    pub obc_output: PathBuf,
+    pub triangles: usize,
+    pub nodes: usize,
+    pub obc_nodes: usize,
+}
+
+/// Convert a `.2dm` mesh 1-to-1 (zero geometry changes) into native FVCOM 5.0.1
+/// coldstart files `<stem>_grd.dat` and `<stem>_obc.dat` in the same directory.
+pub fn write_fvcom_native_dat_from_2dm(path_2dm: &Path) -> io::Result<FvcomNativeDatWriteReport> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let content = fs::read_to_string(path_2dm)?;
+
+    let mut elements: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut nodes: Vec<(usize, f64, f64, f64)> = Vec::new();
+    let mut obc_nodes: Vec<usize> = Vec::new();
+    let mut seen_obc = std::collections::HashSet::new();
+    let mut in_ns_chain = false;
+
+    for (line_no, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match tokens[0] {
+            "E3T" => {
+                if tokens.len() < 5 {
+                    return Err(invalid(format!(
+                        "{}:{}: malformed E3T record",
+                        path_2dm.display(),
+                        line_no + 1
+                    )));
+                }
+                let id = tokens[1].parse::<usize>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid E3T id: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                let v1 = tokens[2].parse::<usize>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid E3T v1: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                let v2 = tokens[3].parse::<usize>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid E3T v2: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                let v3 = tokens[4].parse::<usize>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid E3T v3: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                elements.push((id, v1, v2, v3));
+                in_ns_chain = false;
+            }
+            "ND" => {
+                if tokens.len() < 5 {
+                    return Err(invalid(format!(
+                        "{}:{}: malformed ND record",
+                        path_2dm.display(),
+                        line_no + 1
+                    )));
+                }
+                let id = tokens[1].parse::<usize>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid ND id: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                let x = tokens[2].parse::<f64>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid ND x: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                let y = tokens[3].parse::<f64>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid ND y: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                let z = tokens[4].parse::<f64>().map_err(|e| {
+                    invalid(format!(
+                        "{}:{}: invalid ND z: {e}",
+                        path_2dm.display(),
+                        line_no + 1
+                    ))
+                })?;
+                nodes.push((id, x, y, z));
+                in_ns_chain = false;
+            }
+            "NS" => {
+                let mut i = 1;
+                while i < tokens.len() {
+                    let val = tokens[i].parse::<isize>().map_err(|e| {
+                        invalid(format!(
+                            "{}:{}: invalid NS token '{}': {e}",
+                            path_2dm.display(),
+                            line_no + 1,
+                            tokens[i]
+                        ))
+                    })?;
+                    if val < 0 {
+                        let node_id = val.unsigned_abs();
+                        if node_id > 0 && seen_obc.insert(node_id) {
+                            obc_nodes.push(node_id);
+                        }
+                        // A negative node id terminates the chain and is followed
+                        // by the 1-based chain/segment number token on the same line.
+                        in_ns_chain = false;
+                        break;
+                    }
+                    let node_id = usize::try_from(val).map_err(|_| {
+                        invalid(format!(
+                            "{}:{}: invalid NS node id {val}",
+                            path_2dm.display(),
+                            line_no + 1
+                        ))
+                    })?;
+                    if node_id > 0 && seen_obc.insert(node_id) {
+                        obc_nodes.push(node_id);
+                    }
+                    in_ns_chain = true;
+                    i += 1;
+                }
+            }
+            other if in_ns_chain && other.parse::<isize>().is_ok() => {
+                for tok in &tokens {
+                    let val = tok.parse::<isize>().map_err(|e| {
+                        invalid(format!(
+                            "{}:{}: invalid NS continuation token '{tok}': {e}",
+                            path_2dm.display(),
+                            line_no + 1
+                        ))
+                    })?;
+                    if val < 0 {
+                        let node_id = val.unsigned_abs();
+                        if node_id > 0 && seen_obc.insert(node_id) {
+                            obc_nodes.push(node_id);
+                        }
+                        in_ns_chain = false;
+                        break;
+                    }
+                    let node_id = usize::try_from(val).map_err(|_| {
+                        invalid(format!(
+                            "{}:{}: invalid NS continuation node id {val}",
+                            path_2dm.display(),
+                            line_no + 1
+                        ))
+                    })?;
+                    if node_id > 0 && seen_obc.insert(node_id) {
+                        obc_nodes.push(node_id);
+                    }
+                }
+            }
+            _ => {
+                in_ns_chain = false;
+            }
+        }
+    }
+
+    let parent = path_2dm.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path_2dm
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid(format!("invalid FVCOM .2dm path: {}", path_2dm.display())))?;
+    let grd_output = parent.join(format!("{stem}_grd.dat"));
+    let obc_output = parent.join(format!("{stem}_obc.dat"));
+
+    crate::atomic_output::atomic_write(&grd_output, |tmp| {
+        let mut out = io::BufWriter::with_capacity(8 * 1024 * 1024, fs::File::create(tmp)?);
+        writeln!(out, "Node Number = {}", nodes.len())?;
+        writeln!(out, "Cell Number = {}", elements.len())?;
+        for &(id, v1, v2, v3) in &elements {
+            writeln!(out, "{id} {v1} {v2} {v3} 1")?;
+        }
+        for &(id, x, y, z) in &nodes {
+            writeln!(out, "{id} {x:.6} {y:.6} {z:.6}")?;
+        }
+        out.flush()?;
+        Ok(())
+    })?;
+
+    crate::atomic_output::atomic_write(&obc_output, |tmp| {
+        let mut out = io::BufWriter::new(fs::File::create(tmp)?);
+        writeln!(out, "OBC Node Number = {}", obc_nodes.len())?;
+        for (idx, &node_id) in obc_nodes.iter().enumerate() {
+            writeln!(out, "{} {node_id} 1", idx + 1)?;
+        }
+        out.flush()?;
+        Ok(())
+    })?;
+
+    Ok(FvcomNativeDatWriteReport {
+        grd_output,
+        obc_output,
+        triangles: elements.len(),
+        nodes: nodes.len(),
+        obc_nodes: obc_nodes.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_dat_from_2dm_parses_multiline_and_multichain_ns_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "earthmesh_fvcom_native_dat_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path_2dm = dir.join("sample_oceanmesh.2dm");
+        let mut text = String::new();
+        text.push_str("MESH2D\nMESHNAME \"FVCOM Mesh\"\n");
+        text.push_str("E3T 1 1 2 3 1\nE3T 2 2 4 3 1\n");
+        for id in 1..=14 {
+            text.push_str(&format!("ND {id} {:.6} {:.6} 0.000000\n", 112.0 + id as f64 * 0.1, 20.0));
+        }
+        // First chain: 12 nodes wrapping after 10 per line (matches write_fvcom_ns_records).
+        text.push_str("NS 1 2 3 4 5 6 7 8 9 10\n");
+        text.push_str("NS 11 -12 1\n");
+        // Second chain shares node 12 (should deduplicate) and adds 13, 14.
+        text.push_str("NS 12 13 -14 2\n");
+        fs::write(&path_2dm, &text).unwrap();
+
+        let report = write_fvcom_native_dat_from_2dm(&path_2dm).unwrap();
+        assert_eq!(report.nodes, 14);
+        assert_eq!(report.triangles, 2);
+        assert_eq!(report.obc_nodes, 14);
+        assert_eq!(report.grd_output, dir.join("sample_oceanmesh_grd.dat"));
+        assert_eq!(report.obc_output, dir.join("sample_oceanmesh_obc.dat"));
+
+        let grd = fs::read_to_string(&report.grd_output).unwrap();
+        assert!(grd.starts_with("Node Number = 14\nCell Number = 2\n"));
+        assert!(grd.contains("\n1 1 2 3 1\n2 2 4 3 1\n"));
+        assert!(grd.contains("\n1 112.100000 20.000000 0.000000\n"));
+
+        let obc = fs::read_to_string(&report.obc_output).unwrap();
+        assert!(obc.starts_with("OBC Node Number = 14\n"));
+        assert!(obc.contains("\n1 1 1\n"));
+        assert!(obc.contains("\n12 12 1\n"));
+        assert!(obc.contains("\n14 14 1\n"));
+        assert_eq!(obc.lines().count(), 15);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

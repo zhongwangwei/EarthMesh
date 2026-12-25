@@ -50,6 +50,7 @@ fn sample() -> ProjectConfig {
             threshold_criteria: Vec::new(),
             method_c: Default::default(),
             certified: Default::default(),
+            cvsm: Default::default(),
             adaptive: None,
             specified_circle: None,
             specified_bbox: None,
@@ -716,6 +717,54 @@ fn colm_mesh_delivery_does_not_change_lowered_source_resolution() {
     );
     assert_eq!(after.mkgrd.nxp, before.mkgrd.nxp);
     assert_eq!(after.to_namelist(), before.to_namelist());
+}
+
+#[test]
+fn mpas_netcdf_format_delivery_is_opt_in_round_trips_and_validates() {
+    let legacy = sample().to_yaml().expect("yaml");
+    assert!(!legacy.contains("mpas_netcdf_format"));
+    let parsed = ProjectConfig::from_yaml(&legacy).expect("legacy delivery absent");
+    assert_eq!(parsed.delivery.mpas_netcdf_format, None);
+
+    let mut mpas = sample();
+    mpas.target.kind = MeshDomainKind::Atmosphere;
+    mpas.target.cell = MeshCellKind::Hex;
+    mpas.target.model_format = ModelFormat::Mpas;
+    mpas.data_layers.clear();
+    mpas.refinement.enabled = false;
+    mpas.delivery.mpas_netcdf_format = Some(MpasNetcdfFormat::Cdf5);
+
+    let yaml = mpas.to_yaml().expect("yaml");
+    assert!(yaml.contains("mpas_netcdf_format: Cdf5"), "{yaml}");
+    assert_eq!(
+        yaml_round_trip(&mpas).delivery.mpas_netcdf_format,
+        Some(MpasNetcdfFormat::Cdf5)
+    );
+    let json = mpas.to_json().expect("json");
+    assert_eq!(
+        ProjectConfig::from_json(&json)
+            .expect("json parse")
+            .delivery
+            .mpas_netcdf_format,
+        Some(MpasNetcdfFormat::Cdf5)
+    );
+    let alias_yaml = yaml.replace("mpas_netcdf_format: Cdf5", "mpas_netcdf_format: cdf5");
+    assert_eq!(
+        ProjectConfig::from_yaml(&alias_yaml)
+            .expect("alias parse")
+            .delivery
+            .mpas_netcdf_format,
+        Some(MpasNetcdfFormat::Cdf5)
+    );
+    let lowered = mpas.try_lower().expect("lower");
+    assert_eq!(lowered.mkgrd.mpas_netcdf_format, "cdf5");
+
+    for non_mpas in [ModelFormat::CoLM, ModelFormat::Fvcom] {
+        let mut bad = sample();
+        bad.target.model_format = non_mpas;
+        bad.delivery.mpas_netcdf_format = Some(MpasNetcdfFormat::Cdf5);
+        assert!(yaml_err(&bad).contains("target.model_format=Mpas"));
+    }
 }
 
 #[test]
@@ -3166,6 +3215,8 @@ fn icon_refinement_is_refused_only_where_the_mesh_is_a_closed_sphere() {
     assert!(!refused(&project), "{:?}", project.validate());
     project.refinement.certified.mode = CertifiedMode::ReverseCoarsening;
     assert!(refused(&project), "{:?}", project.validate());
+    project.refinement.certified.mode = CertifiedMode::DensityScvt;
+    assert!(refused(&project), "{:?}", project.validate());
     // The certified stretch and equidistribution move vertices only:
     // degree 5/6 everywhere.
     for mode in [
@@ -3183,6 +3234,130 @@ fn icon_refinement_is_refused_only_where_the_mesh_is_a_closed_sphere() {
     // Stretch keeps the icosahedral grid, so it is the way to refine ICON.
     project.refinement.backend = RefinementBackend::Stretch;
     assert!(!refused(&project), "{:?}", project.validate());
+}
+
+#[test]
+fn density_scvt_roundtrips_lowers_and_refuses_regional() {
+    let mut project = sample();
+    project.domain = DomainConfig::Global;
+    project.target.kind = MeshDomainKind::Atmosphere;
+    project.target.model_format = ModelFormat::Mpas;
+    project.target.cell = MeshCellKind::Hex;
+    project.refinement.enabled = true;
+    project.refinement.backend = RefinementBackend::Certified;
+    project.refinement.certified.mode = CertifiedMode::DensityScvt;
+    project.refinement.certified.delivery = CertifiedDeliveryMode::Coupled;
+    project
+        .validate()
+        .expect("global MPAS density_scvt must validate");
+    let yaml = project.to_yaml().expect("serialize");
+    assert!(yaml.contains("density_scvt"), "{yaml}");
+    let parsed = ProjectConfig::from_yaml(&yaml).expect("deserialize");
+    assert_eq!(parsed.refinement.certified.mode, CertifiedMode::DensityScvt);
+    let namelist = parsed.try_lower().expect("lower").to_namelist();
+    assert!(namelist.contains("NL%mode = 'density_scvt'"), "{namelist}");
+
+    let mut regional = project;
+    regional.domain = DomainConfig::Regional {
+        shape: RegionShape::Bbox {
+            w: 100.0,
+            e: 120.0,
+            s: 20.0,
+            n: 35.0,
+        },
+        sea_ratio: None,
+    };
+    let err = regional
+        .validate()
+        .expect_err("regional density_scvt must fail");
+    assert!(err.contains("density_scvt"), "{err}");
+}
+
+#[test]
+fn cvsm_backend_roundtrips_lowers_validates_global_icon_mpas_and_regional() {
+    let mut project = sample();
+    project.domain = DomainConfig::Global;
+    project.target.kind = MeshDomainKind::Atmosphere;
+    project.target.model_format = ModelFormat::Mpas;
+    project.target.cell = MeshCellKind::Hex;
+    project.refinement.enabled = true;
+    project.refinement.backend = RefinementBackend::Cvsm;
+    project.refinement.cvsm.allow_heptagons = None;
+    project.refinement.cvsm.delivery = CertifiedDeliveryMode::Coupled;
+    project
+        .validate()
+        .expect("global MPAS CVSM must validate");
+    let yaml = project.to_yaml().expect("serialize");
+    assert!(yaml.contains("Cvsm"), "{yaml}");
+    let parsed = ProjectConfig::from_yaml(&yaml).expect("deserialize");
+    assert_eq!(parsed.refinement.backend, RefinementBackend::Cvsm);
+    let namelist = parsed.try_lower().expect("lower").to_namelist();
+    assert!(namelist.contains("NL%refine_backend = 'cvsm'"), "{namelist}");
+    assert!(namelist.contains("&cvsm"), "{namelist}");
+    assert!(namelist.contains("NL%allow_heptagons = 'auto'"), "{namelist}");
+
+    // Uniform CVSM needs no refinement source.
+    let mut uniform = sample();
+    uniform.domain = DomainConfig::Global;
+    uniform.target.model_format = ModelFormat::Mpas;
+    uniform.target.cell = MeshCellKind::Hex;
+    uniform.refinement.enabled = true;
+    uniform.refinement.backend = RefinementBackend::Cvsm;
+    uniform.refinement.specified_circle = None;
+    uniform.refinement.specified_bbox = None;
+    uniform.refinement.specified_close = None;
+    uniform.refinement.threshold_enabled = false;
+    uniform.refinement.cvsm.uniform_only = true;
+    uniform
+        .validate()
+        .expect("uniform CVSM with no source must validate");
+
+    // Far-side coarsening allowed only when heptagons are disabled.
+    let mut stretch_mpas = project.clone();
+    stretch_mpas.refinement.cvsm.allow_heptagons = Some(false);
+    stretch_mpas.refinement.cvsm.allow_far_side_coarsening = true;
+    stretch_mpas
+        .validate()
+        .expect("MPAS conformal-stretch CVSM must validate");
+    let mut invalid_far_side = project.clone();
+    invalid_far_side.refinement.cvsm.allow_heptagons = Some(true);
+    invalid_far_side.refinement.cvsm.allow_far_side_coarsening = true;
+    assert!(invalid_far_side.validate().is_err());
+
+    // Global ICON accepts auto / false (with or without far-side coarsening) and rejects true.
+    let mut icon = project.clone();
+    icon.target.kind = MeshDomainKind::Atmosphere;
+    icon.target.model_format = ModelFormat::Icon;
+    icon.target.cell = MeshCellKind::Tri;
+    icon.refinement.cvsm.delivery = CertifiedDeliveryMode::Tri;
+    icon.refinement.cvsm.allow_heptagons = None;
+    icon.validate().expect("global ICON CVSM auto must validate");
+    icon.refinement.cvsm.allow_heptagons = Some(false);
+    icon.refinement.cvsm.allow_far_side_coarsening = true;
+    icon.validate()
+        .expect("global ICON CVSM conformal stretch must validate");
+    icon.refinement.cvsm.allow_heptagons = Some(true);
+    icon.refinement.cvsm.allow_far_side_coarsening = false;
+    assert!(icon.validate().is_err());
+
+    // Regional cut-out (Route A): allowed for MPAS atmosphere bbox, rejected for coupled/ocean hex.
+    let mut regional = project.clone();
+    regional.domain = DomainConfig::Regional {
+        shape: RegionShape::Bbox {
+            w: 100.0,
+            e: 120.0,
+            s: 20.0,
+            n: 35.0,
+        },
+        sea_ratio: None,
+    };
+    regional
+        .validate()
+        .expect("regional MPAS CVSM cut-out must validate");
+    regional.target.kind = MeshDomainKind::Ocean;
+    regional.target.model_format = ModelFormat::Fvcom;
+    regional.target.cell = MeshCellKind::Hex;
+    assert!(regional.validate().is_err());
 }
 
 #[test]
@@ -4065,4 +4240,56 @@ fn single_sided_expert_spring_override_clears_opposing_type_and_paths_reject_new
     let mut bad_layer = sample();
     bad_layer.data_layers[0].path = "/tmp/a.nc\n&bad".to_string();
     assert!(bad_layer.validate().unwrap_err().contains("line breaks"));
+}
+
+#[test]
+fn cvsm_allows_max_passes_above_five_up_to_maximum_level_while_method_c_stays_capped() {
+    let mut cvsm = ProjectConfig::scaffold(
+        "cvsm_deep",
+        MeshIntentPreset::Custom,
+        DomainConfig::Global,
+        ResolutionSpec::Nxp(12),
+    );
+    cvsm.target.kind = MeshDomainKind::Atmosphere;
+    cvsm.target.model_format = ModelFormat::Mpas;
+    cvsm.target.cell = MeshCellKind::Hex;
+    cvsm.refinement.enabled = true;
+    cvsm.refinement.backend = RefinementBackend::Cvsm;
+    cvsm.refinement.threshold_enabled = true;
+    cvsm.refinement.threshold_criteria = vec![ThresholdCriterionConfig {
+        id: "landcover".into(),
+        enabled: true,
+        value: Some(10.0),
+    }];
+    cvsm.refinement.specified_circle = Some(SpecifiedCircleRefinements::One(
+        SpecifiedCircleRefinement {
+            lon: 115.0,
+            lat: 30.0,
+            radius_km: 300.0,
+        },
+    ));
+    cvsm.refinement.cvsm.maximum_level = 8;
+    cvsm.refinement.max_passes = 8;
+    cvsm.expert.max_iter_cal = Some(8);
+    cvsm.expert.max_iter_spc = Some(8);
+    let lowered = cvsm.try_lower().expect("CVSM level 8 must validate and lower");
+    assert_eq!(lowered.refine.max_iter_cal, 8);
+    assert_eq!(lowered.refine.max_iter_spc, 8);
+
+    cvsm.refinement.max_passes = 9;
+    let err = cvsm.validate().unwrap_err();
+    assert!(
+        err.contains("CVSM refinement max_passes (9) must be <= cvsm.maximum_level (8)"),
+        "unexpected error: {err}"
+    );
+
+    let mut method_c = sample();
+    method_c.refinement.enabled = true;
+    method_c.refinement.backend = RefinementBackend::MethodC;
+    method_c.refinement.max_passes = 6;
+    let mc_err = method_c.validate().unwrap_err();
+    assert!(
+        mc_err.contains("refinement max_passes must be <= 5"),
+        "unexpected Method-C error: {mc_err}"
+    );
 }

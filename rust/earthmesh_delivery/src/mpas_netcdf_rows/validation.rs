@@ -112,11 +112,6 @@ pub(crate) fn validate_compact_mpas_mesh(mesh: &crate::CompactMpasMesh) -> io::R
         ("edges_on_vertex", mesh.edges_on_vertex.len(), n_vertices),
         ("area_triangle", mesh.area_triangle.len(), n_vertices),
         (
-            "kite_cells_on_vertex",
-            mesh.kite_cells_on_vertex.len(),
-            n_vertices,
-        ),
-        (
             "kite_areas_on_vertex",
             mesh.kite_areas_on_vertex.len(),
             n_vertices,

@@ -118,7 +118,6 @@ struct PreparedMpasBuild<'a> {
     cellwidth_cow: Cow<'a, [f64]>,
     trim_cell_rows: usize,
     trim_vertex_rows: usize,
-    cells_on_triangle: Vec<[usize; 3]>,
     n_edges_on_cell: Vec<usize>,
     triangle_lonlat: Vec<LonLatDegrees>,
     cell_lonlat: Vec<LonLatDegrees>,
@@ -214,6 +213,7 @@ fn prepare_mpas_build<'a>(
         )
     })?;
     drop(triangle_neighbors);
+    drop(cells_on_triangle);
     log_cmrc_phase(timing_enabled, "mpas_build_get_edge", phase_started);
 
     let cells = lonlat_points_to_unit_xyz(&cell_lonlat);
@@ -279,7 +279,7 @@ fn prepare_mpas_build<'a>(
         vertices: &vertices,
         edge_points: &edge_points,
         cell_points: &cells,
-        cells_on_vertex: &cells_on_triangle,
+        cells_on_vertex: &edge_output.cells_on_vertex,
         edges_on_vertex: &edge_output.edges_on_vertex,
         cells_on_edge: &edge_output.cells_on_edge,
         vertices_on_cell: &ordered_vertices_on_cell,
@@ -339,7 +339,6 @@ fn prepare_mpas_build<'a>(
         cellwidth_cow,
         trim_cell_rows,
         trim_vertex_rows,
-        cells_on_triangle,
         n_edges_on_cell,
         triangle_lonlat,
         cell_lonlat,
@@ -430,7 +429,7 @@ fn build_mpas_mesh(
         &prep.edge_metrics.dv_edge,
         &prep.area.kite_areas_on_vertex,
         &prep.cell_connectivity.edges_on_cell,
-        &prep.cells_on_triangle,
+        &prep.edge_output.cells_on_vertex,
         weighed_cells_on_edge.as_ref(),
         &prep.ordered_vertices_on_cell,
         &prep.edge_output.vertices_on_edge,
@@ -443,7 +442,6 @@ fn build_mpas_mesh(
         )
     })?;
     drop(weighed_cells_on_edge);
-    prep.cells_on_triangle = Vec::new();
     log_cmrc_phase(timing_enabled, "mpas_build_weights", &mut phase_started);
 
     let (x_vertex, y_vertex, z_vertex) = split_cartesian_components(&prep.vertices);
@@ -562,7 +560,7 @@ fn build_compact_mpas_mesh(
     let trim_c = extracted.trim_c;
     let trim_v = extracted.trim_v;
     let trim_e = trim_c.max(trim_v);
-    let mut cells_on_triangle = extracted.cells_on_triangle;
+    let cells_on_triangle = extracted.cells_on_triangle;
     let mut vertices_on_cell = extracted.vertices_on_cell;
     let n_edges_on_cell = extracted.n_edges_on_cell;
     let mut triangle_lonlat = extracted.triangle_lonlat;
@@ -598,6 +596,7 @@ fn build_compact_mpas_mesh(
             )
         })?;
     drop(triangle_neighbors);
+    drop(cells_on_triangle);
     let cells_on_vertex =
         zero_based_fixed_triplets("cells_on_vertex", &edge_output.cells_on_vertex[trim_v..])?;
     edge_output.cells_on_vertex = Vec::new();
@@ -669,10 +668,6 @@ fn build_compact_mpas_mesh(
     let edges_on_vertex =
         zero_based_fixed_triplets("edges_on_vertex", &edge_output.edges_on_vertex[trim_v..])?;
     edge_output.edges_on_vertex = Vec::new();
-    let kite_cells_on_vertex =
-        zero_based_fixed_triplets("kite_cells_on_vertex", &cells_on_triangle[trim_v..])?;
-    cells_on_triangle.clear();
-    cells_on_triangle.shrink_to_fit();
     let n_edges_on_cell_i32 = usize_values_to_i32("n_edges_on_cell", &n_edges_on_cell[trim_c..])?;
     drop(n_edges_on_cell);
     let cells_on_edge =
@@ -684,7 +679,7 @@ fn build_compact_mpas_mesh(
         vertices: &vertices,
         edge_points: &edge_points,
         prepared_cells: &prepared_cells,
-        cells_on_vertex: &kite_cells_on_vertex,
+        cells_on_vertex: &cells_on_vertex,
         edges_on_vertex: &edges_on_vertex,
         cells_on_edge: &cells_on_edge,
         vertices_on_cell: &vertices_on_cell,
@@ -704,7 +699,7 @@ fn build_compact_mpas_mesh(
         validate_area_triangle_cells_i32_one_based(
             &area.area_triangle,
             &cells,
-            &kite_cells_on_vertex,
+            &cells_on_vertex,
             trim_v,
         )
         .ok_or_else(|| {
@@ -813,7 +808,6 @@ fn build_compact_mpas_mesh(
         vertices_on_edge,
         area_cell: area.area_cell,
         area_triangle: area.area_triangle,
-        kite_cells_on_vertex,
         kite_areas_on_vertex: area.kite_areas_on_vertex,
         dv_edge: edge_metrics.dv_edge,
         dc_edge: edge_metrics.dc_edge,

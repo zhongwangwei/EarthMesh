@@ -30,6 +30,13 @@ pub fn open_netcdf(path: impl AsRef<Path>) -> Result<netcdf::File, netcdf::Error
 }
 
 pub fn create_netcdf(path: impl AsRef<Path>) -> Result<netcdf::FileMut, netcdf::Error> {
+    create_netcdf_with_options(path, netcdf::Options::NETCDF4)
+}
+
+pub fn create_netcdf_with_options(
+    path: impl AsRef<Path>,
+    options: netcdf::Options,
+) -> Result<netcdf::FileMut, netcdf::Error> {
     let _guard = hdf5_sys::LOCK.lock();
     suppress_hdf5_error_stack();
     // On Unix/ext4, pre-creating an empty file before `netcdf::create` (which opens with
@@ -39,7 +46,7 @@ pub fn create_netcdf(path: impl AsRef<Path>) -> Result<netcdf::FileMut, netcdf::
     if !path.as_ref().exists() {
         let _ = std::fs::File::create(path.as_ref());
     }
-    netcdf::create(path)
+    netcdf::create_with(path, options)
 }
 
 fn suppress_hdf5_error_stack() {
@@ -107,6 +114,63 @@ mod tests {
             .get_values::<i32, _>(..)
             .unwrap();
         assert_eq!(values, vec![10, 20, 30]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn create_netcdf_with_options_writes_cdf5_and_roundtrips() {
+        let path = std::env::temp_dir().join(format!(
+            "earthmesh_netcdf_cdf5_create_{}.nc",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut file = create_netcdf_with_options(&path, netcdf::Options::_64BIT_DATA)
+            .expect("cdf5 create must succeed");
+        file.add_dimension("n", 3).unwrap();
+        file.add_variable::<i32>("ids", &["n"]).unwrap();
+        file.add_variable::<f64>("vals", &["n"]).unwrap();
+        file.add_attribute("source", "EarthMesh").unwrap();
+        file.add_attribute("sphere_radius", 1.0_f64).unwrap();
+        file.enddef().unwrap();
+        file.variable_mut("ids")
+            .unwrap()
+            .put_values(&[10_i32, 20, 30], ..)
+            .unwrap();
+        file.variable_mut("vals")
+            .unwrap()
+            .put_values(&[1.25_f64, 2.5, 3.75], ..)
+            .unwrap();
+        file.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"CDF\x05"), "expected CDF-5 magic header");
+
+        let reopened = open_netcdf(&path).unwrap();
+        assert_eq!(
+            reopened
+                .variable("ids")
+                .unwrap()
+                .get_values::<i32, _>(..)
+                .unwrap(),
+            vec![10, 20, 30]
+        );
+        assert_eq!(
+            reopened
+                .variable("vals")
+                .unwrap()
+                .get_values::<f64, _>(..)
+                .unwrap(),
+            vec![1.25, 2.5, 3.75]
+        );
+        assert_eq!(
+            reopened.attribute("source").unwrap().value().unwrap(),
+            netcdf::AttributeValue::Str("EarthMesh".to_string())
+        );
+        assert_eq!(
+            reopened.attribute("sphere_radius").unwrap().value().unwrap(),
+            netcdf::AttributeValue::Double(1.0)
+        );
         let _ = std::fs::remove_file(path);
     }
 }

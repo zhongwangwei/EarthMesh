@@ -5,7 +5,7 @@ mod scalars;
 mod values;
 
 pub use dimensions::{first_existing_dimension_len, require_len, required_dimension_len};
-pub use error::{create_netcdf, netcdf_to_io_error, open_netcdf};
+pub use error::{create_netcdf, create_netcdf_with_options, netcdf_to_io_error, open_netcdf};
 pub use matrices::{
     optional_values_i32_2d, required_values_i32_2d, required_values_i32_matrix,
     required_values_i32_matrix_named, required_values_i8_matrix,

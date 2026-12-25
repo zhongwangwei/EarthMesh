@@ -61,7 +61,6 @@ pub(crate) struct CompactMpasMesh {
     pub vertices_on_edge: Vec<[i32; 2]>,
     pub area_cell: Vec<f64>,
     pub area_triangle: Vec<f64>,
-    pub kite_cells_on_vertex: Vec<[i32; 3]>,
     pub kite_areas_on_vertex: Vec<[f64; 3]>,
     pub dv_edge: Vec<f64>,
     pub dc_edge: Vec<f64>,

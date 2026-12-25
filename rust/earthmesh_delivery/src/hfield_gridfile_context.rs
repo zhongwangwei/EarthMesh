@@ -31,9 +31,9 @@ fn invalid(message: &str) -> io::Error {
 
 impl HfieldGridfileContext {
     pub fn validate(&self) -> io::Result<()> {
-        if !self.base_m.is_finite() || self.base_m <= 0.0 || !(1..=5).contains(&self.max_level) {
+        if !self.base_m.is_finite() || self.base_m <= 0.0 || !(1..=20).contains(&self.max_level) {
             return Err(invalid(
-                "HField demand requires positive finite base_m and max_level in 1..=5",
+                "HField demand requires positive finite base_m and max_level in 1..=20",
             ));
         }
         if self
@@ -131,8 +131,8 @@ pub fn read_hfield_gridfile_context(
         _ => return Err(invalid("HField base_m must be positive finite f64")),
     };
     let max_level = match attribute(LEVEL)? {
-        netcdf::AttributeValue::Int(value) if (1..=5).contains(&value) => value as u8,
-        _ => return Err(invalid("HField max_level must be an integer in 1..=5")),
+        netcdf::AttributeValue::Int(value) if (1..=20).contains(&value) => value as u8,
+        _ => return Err(invalid("HField max_level must be an integer in 1..=20")),
     };
     let (nlat, nlon) = (dims[0].len(), dims[1].len());
     if nlon < 4

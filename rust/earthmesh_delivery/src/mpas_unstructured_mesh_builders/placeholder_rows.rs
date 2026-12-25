@@ -591,7 +591,6 @@ pub(super) fn trim_compact_mpas_inserted_placeholder_rows(
             s.spawn(|_| drain_prefix(&mut mesh.cells_on_vertex, extra_vertex_rows));
             s.spawn(|_| drain_prefix(&mut mesh.edges_on_vertex, extra_vertex_rows));
             s.spawn(|_| drain_prefix(&mut mesh.area_triangle, extra_vertex_rows));
-            s.spawn(|_| drain_prefix(&mut mesh.kite_cells_on_vertex, extra_vertex_rows));
             s.spawn(|_| drain_prefix(&mut mesh.kite_areas_on_vertex, extra_vertex_rows));
         }
         if extra_edge_rows > 0 {

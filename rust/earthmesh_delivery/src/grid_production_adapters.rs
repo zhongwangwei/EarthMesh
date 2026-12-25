@@ -69,7 +69,6 @@ pub fn get_area_from_unstructured_mesh(
     mesh: &UnstructuredMesh,
 ) -> io::Result<GetAreaProductionOutput> {
     let edge_output = get_edge_from_unstructured_mesh(mesh)?;
-    let cells_on_vertex = cells_on_triangle_one_based_from_mesh(mesh)?;
     let triangle_lonlat = lonlat_degrees_from_points(&mesh.m_points);
     let cell_lonlat = lonlat_degrees_from_points(&mesh.w_points);
     let edge_lonlat = edge_output.edge_points.clone();
@@ -83,7 +82,7 @@ pub fn get_area_from_unstructured_mesh(
         vertices: &vertices,
         edge_points: &edge_points,
         cell_points: &cell_points,
-        cells_on_vertex: &cells_on_vertex,
+        cells_on_vertex: &edge_output.cells_on_vertex,
         edges_on_vertex: &edge_output.edges_on_vertex,
         cells_on_edge: &edge_output.cells_on_edge,
         vertices_on_cell: &vertices_on_cell,

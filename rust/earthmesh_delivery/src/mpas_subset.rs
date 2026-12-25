@@ -479,7 +479,6 @@ pub(crate) fn subset_compact_mpas_mesh_with_maps_owned(
         vertices_on_edge: g_vertices_on_edge,
         area_cell: g_area_cell,
         area_triangle: g_area_triangle,
-        kite_cells_on_vertex: g_kite_cells_on_vertex,
         kite_areas_on_vertex: g_kite_areas_on_vertex,
         dv_edge: g_dv_edge,
         dc_edge: g_dc_edge,
@@ -501,9 +500,6 @@ pub(crate) fn subset_compact_mpas_mesh_with_maps_owned(
     let edges_on_vertex =
         remap_i32_fixed_par(&g_edges_on_vertex, &maps.kept_vertices, &maps.new_edge);
     drop(g_edges_on_vertex);
-    let kite_cells_on_vertex =
-        remap_i32_fixed_par(&g_kite_cells_on_vertex, &maps.kept_vertices, &maps.new_cell);
-    drop(g_kite_cells_on_vertex);
     let cells_on_edge = remap_i32_pairs_par(&g_cells_on_edge, &maps.kept_edges, &maps.new_cell);
     drop(g_cells_on_edge);
     let vertices_on_edge =
@@ -560,7 +556,6 @@ pub(crate) fn subset_compact_mpas_mesh_with_maps_owned(
         vertices_on_edge,
         area_cell,
         area_triangle,
-        kite_cells_on_vertex,
         kite_areas_on_vertex,
         dv_edge,
         dc_edge,

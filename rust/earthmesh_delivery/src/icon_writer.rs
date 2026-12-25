@@ -871,6 +871,97 @@ fn write_icon_grid(
     write_f64_1d(&mut file, "lon_edge_centre", "edge", &grid.elon)?;
     write_f64_1d(&mut file, "lat_edge_centre", "edge", &grid.elat)?;
 
+    // Unit-sphere Cartesian coordinates matching ICON `mo_model_domimp_patches.f90`
+    // (`gridfile_has_cartesian_info`) so ICON uses exact geometry directly.
+    let lonlat_xyz = |lon: f64, lat: f64| {
+        let c = lat.cos();
+        CartesianPoint::new(c * lon.cos(), c * lon.sin(), lat.sin())
+    };
+    let cell_xyz_out: Vec<CartesianPoint> = grid
+        .clon
+        .iter()
+        .zip(&grid.clat)
+        .map(|(&lo, &la)| lonlat_xyz(lo, la))
+        .collect();
+    let edge_mid_xyz: Vec<CartesianPoint> = grid
+        .elon
+        .iter()
+        .zip(&grid.elat)
+        .map(|(&lo, &la)| lonlat_xyz(lo, la))
+        .collect();
+    let edge_dual_mid_xyz: Vec<CartesianPoint> = grid
+        .adjacent_cell_of_edge
+        .iter()
+        .enumerate()
+        .map(|(e, cells)| {
+            if cells[1] > 0 {
+                let c1 = cell_xyz_out[cells[0] as usize - 1];
+                let c2 = cell_xyz_out[cells[1] as usize - 1];
+                normalized(CartesianPoint::new(c1.x + c2.x, c1.y + c2.y, c1.z + c2.z))
+                    .unwrap_or(edge_mid_xyz[e])
+            } else {
+                edge_mid_xyz[e]
+            }
+        })
+        .collect();
+    let normal_xyz = |lons: &[f64], lats: &[f64], zc: &[f64], mc: &[f64]| -> Vec<CartesianPoint> {
+        lons.iter()
+            .zip(lats)
+            .zip(zc.iter().zip(mc))
+            .map(|((&lo, &la), (&east_c, &north_c))| {
+                let ex = -lo.sin();
+                let ey = lo.cos();
+                let nx = -la.sin() * lo.cos();
+                let ny = -la.sin() * lo.sin();
+                let nz = la.cos();
+                normalized(CartesianPoint::new(
+                    east_c * ex + north_c * nx,
+                    east_c * ey + north_c * ny,
+                    north_c * nz,
+                ))
+                .unwrap_or(CartesianPoint::new(0.0, 0.0, 0.0))
+            })
+            .collect()
+    };
+    let primal_n_xyz = normal_xyz(
+        &grid.elon,
+        &grid.elat,
+        &grid.zonal_normal_primal_edge,
+        &grid.meridional_normal_primal_edge,
+    );
+    let dual_n_xyz = normal_xyz(
+        &grid.elon,
+        &grid.elat,
+        &grid.zonal_normal_dual_edge,
+        &grid.meridional_normal_dual_edge,
+    );
+    for (prefix, dim, pts) in [
+        ("cell_circumcenter_cartesian", "cell", &cell_xyz_out),
+        ("edge_middle_cartesian", "edge", &edge_mid_xyz),
+        ("edge_dual_middle_cartesian", "edge", &edge_dual_mid_xyz),
+        ("edge_primal_normal_cartesian", "edge", &primal_n_xyz),
+        ("edge_dual_normal_cartesian", "edge", &dual_n_xyz),
+    ] {
+        write_f64_1d(
+            &mut file,
+            &format!("{prefix}_x"),
+            dim,
+            &pts.iter().map(|p| p.x).collect::<Vec<_>>(),
+        )?;
+        write_f64_1d(
+            &mut file,
+            &format!("{prefix}_y"),
+            dim,
+            &pts.iter().map(|p| p.y).collect::<Vec<_>>(),
+        )?;
+        write_f64_1d(
+            &mut file,
+            &format!("{prefix}_z"),
+            dim,
+            &pts.iter().map(|p| p.z).collect::<Vec<_>>(),
+        )?;
+    }
+
     write_i32_columns(
         &mut file,
         "edge_of_cell",
@@ -999,11 +1090,24 @@ fn write_icon_grid(
         &["vertex", "ne"],
         &vlat_vertices,
     )?;
+    let quadrilateral_area = grid
+        .adjacent_cell_of_edge
+        .iter()
+        .map(|cells| {
+            let c1 = grid.cell_area[cells[0] as usize - 1];
+            let c2 = if cells[1] > 0 {
+                grid.cell_area[cells[1] as usize - 1]
+            } else {
+                0.0
+            };
+            c1 + c2
+        })
+        .collect::<Vec<_>>();
     write_f64_1d(
         &mut file,
         "quadrilateral_area",
         "edge",
-        &vec![0.0; grid.elon.len()],
+        &quadrilateral_area,
     )?;
 
     write_i32_1d(
@@ -1089,6 +1193,40 @@ fn write_icon_grid(
         .map_err(netcdf_to_io_error)?;
     file.add_attribute("uuidOfHGrid", extras.uuid.as_str())
         .map_err(netcdf_to_io_error)?;
+    let mean = |values: &[f64]| {
+        if values.is_empty() {
+            0.0
+        } else {
+            values.iter().sum::<f64>() / values.len() as f64
+        }
+    };
+    let domain_circumference = 2.0 * std::f64::consts::PI * ICON_SPHERE_RADIUS_METERS;
+    // ICON `mo_grid_geometry_info::read_geometry_info` requires these 10 global
+    // attributes; omitting them triggers `set_missing_geometry_info`, which
+    // divides by `20 * grid_root^2 * 4^grid_level` (= 0 for standalone grids).
+    file.add_attribute("grid_geometry", 1_i32)
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("grid_cell_type", 3_i32)
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("mean_edge_length", mean(&grid.edge_length))
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("mean_dual_edge_length", mean(&grid.dual_edge_length))
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("mean_cell_area", mean(&grid.cell_area))
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("mean_dual_cell_area", mean(&grid.dual_area))
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("domain_length", domain_circumference)
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("domain_height", domain_circumference)
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute("sphere_radius", ICON_SPHERE_RADIUS_METERS)
+        .map_err(netcdf_to_io_error)?;
+    file.add_attribute(
+        "domain_cartesian_center",
+        netcdf::AttributeValue::Doubles(vec![0.0_f64, 0.0, 0.0]),
+    )
+    .map_err(netcdf_to_io_error)?;
     file.add_attribute("global_grid", i32::from(global_grid))
         .map_err(netcdf_to_io_error)?;
     if let Some(parent) = parent {
@@ -1288,7 +1426,10 @@ fn assemble_icon_grid(
             } else {
                 let id = i32::try_from(edges.len() + 1).map_err(index_error)?;
                 edge_ids.insert(key, id);
-                edges.push(([a, b], [cell_id, -1]));
+                // `a -> b` runs CCW around `c1` (so `c1` is left, `c2` is right).
+                // Store `[b, a]` so `T = v1 -> v2` puts `c1` right / `c2` left and
+                // `(T, N, Z)` is right-handed for ICON (`mo_model_domimp_setup.f90`).
+                edges.push(([b, a], [cell_id, -1]));
                 id
             };
             edge_of_cell[cell_index][slot] = edge_id;
@@ -1296,7 +1437,14 @@ fn assemble_icon_grid(
     }
 
     let (cells_of_vertex, edges_of_vertex, vertices_of_vertex, edge_orientation) =
-        build_icon_vertex_fans(vertex_xyz.len(), &vertex_of_cell, &edge_of_cell, &edges)?;
+        build_icon_vertex_fans(
+            vertex_xyz.len(),
+            &vertex_of_cell,
+            &edge_of_cell,
+            &edges,
+            Some(&vertex_xyz),
+            Some(&cell_xyz),
+        )?;
 
     let adjacent_cell_of_edge = edges.iter().map(|edge| edge.1.to_vec()).collect::<Vec<_>>();
     let edge_vertices = edges.iter().map(|edge| edge.0.to_vec()).collect::<Vec<_>>();
@@ -1461,6 +1609,8 @@ fn build_icon_vertex_fans(
     vertex_of_cell: &[Vec<i32>],
     edge_of_cell: &[Vec<i32>],
     edges: &[([i32; 2], [i32; 2])],
+    vertex_xyz: Option<&[CartesianPoint]>,
+    cell_xyz: Option<&[CartesianPoint]>,
 ) -> io::Result<IconVertexFans> {
     let mut links = vec![Vec::<(i32, i32, i32)>::new(); vertex_count];
     for (cell, vertices) in vertex_of_cell.iter().enumerate() {
@@ -1611,6 +1761,47 @@ fn build_icon_vertex_fans(
                     edge_row.len()
                 ),
             ));
+        }
+        // Orient every vertex fan counter-clockwise (CCW) viewed from outside
+        // the unit sphere, matching MPI-M official ICON grid files.
+        if let (Some(v_xyz), Some(c_xyz)) = (vertex_xyz, cell_xyz) {
+            let v_pos = v_xyz[vertex];
+            let sub = |a: CartesianPoint, b: CartesianPoint| {
+                CartesianPoint::new(a.x - b.x, a.y - b.y, a.z - b.z)
+            };
+            let cross = |a: CartesianPoint, b: CartesianPoint| {
+                CartesianPoint::new(
+                    a.y * b.z - a.z * b.y,
+                    a.z * b.x - a.x * b.z,
+                    a.x * b.y - a.y * b.x,
+                )
+            };
+            let dot = |a: CartesianPoint, b: CartesianPoint| a.x * b.x + a.y * b.y + a.z * b.z;
+            if endpoints.is_empty() && cell_row.len() == edge_row.len() && cell_row.len() >= 3 {
+                let k = cell_row.len();
+                let mut signed_sum = 0.0_f64;
+                for i in 0..k {
+                    let c0 = c_xyz[(cell_row[i] - 1) as usize];
+                    let c1 = c_xyz[(cell_row[(i + 1) % k] - 1) as usize];
+                    signed_sum += dot(cross(sub(c0, v_pos), sub(c1, v_pos)), v_pos);
+                }
+                if signed_sum < 0.0 {
+                    edge_row[1..].reverse();
+                    neighbor_row[1..].reverse();
+                    orientation_row[1..].reverse();
+                    cell_row.reverse();
+                }
+            } else if !endpoints.is_empty() && edge_row.len() >= 2 {
+                let n0 = v_xyz[(neighbor_row[0] - 1) as usize];
+                let n1 = v_xyz[(neighbor_row[1] - 1) as usize];
+                if dot(cross(sub(n0, v_pos), sub(n1, v_pos)), v_pos) < 0.0 {
+                    edge_row.reverse();
+                    neighbor_row.reverse();
+                    orientation_row.reverse();
+                    let nc = edge_row.len() - 1;
+                    cell_row[..nc].reverse();
+                }
+            }
         }
         cell_row.resize(6, -1);
         edge_row.resize(6, -1);
@@ -2185,7 +2376,7 @@ mod tests {
             .map(|i| ([1, i + 2], [(i + 6) % 7 + 1, i + 1]))
             .collect::<Vec<_>>();
         edges.extend((0..7).map(|i| ([i + 2, (i + 1) % 7 + 2], [i + 1, -1])));
-        let err = build_icon_vertex_fans(8, &vertices, &cell_edges, &edges).unwrap_err();
+        let err = build_icon_vertex_fans(8, &vertices, &cell_edges, &edges, None, None).unwrap_err();
         assert!(
             err.to_string()
                 .contains("ICON ne=6 cannot represent EarthMesh vertex 1 with degree 7"),
@@ -2235,11 +2426,204 @@ mod tests {
         let cell_edges = vec![vec![1, 2, 3]];
         let edges = vec![([1, 2], [1, -1]), ([2, 3], [1, -1]), ([3, 1], [1, -1])];
         let (cells, vertex_edges, neighbors, orientations) =
-            build_icon_vertex_fans(3, &vertices, &cell_edges, &edges).expect("open fan");
+            build_icon_vertex_fans(3, &vertices, &cell_edges, &edges, None, None).expect("open fan");
 
         assert_eq!(cells[0], vec![1, -1, -1, -1, -1, -1]);
         assert_eq!(vertex_edges[0], vec![1, 3, -1, -1, -1, -1]);
         assert_eq!(neighbors[0], vec![2, 3, -1, -1, -1, -1]);
         assert_eq!(orientations[0], vec![1, -1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn closed_sphere_vertex_fans_are_all_ccw_and_preserve_edge_incidence() {
+        let state = earthmesh_mesh::gridinit_voronoi_state_canonical(2, 0, 1.0, 0.25, 100).unwrap();
+        let mesh = crate::gridfile_mesh_from_one_based_state(&state.grid, &state.tabs).unwrap();
+        let mpas = crate::build_mpas_mesh_from_unstructured_one_based(
+            &mesh,
+            &vec![1.0; mesh.w_points.len()],
+            2,
+            1,
+        )
+        .unwrap();
+        let grid = build_icon_grid(&mpas).unwrap();
+        let v_xyz = grid
+            .vlon
+            .iter()
+            .zip(&grid.vlat)
+            .map(|(&lo, &la)| CartesianPoint::new(la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()))
+            .collect::<Vec<_>>();
+        let c_xyz = grid
+            .clon
+            .iter()
+            .zip(&grid.clat)
+            .map(|(&lo, &la)| CartesianPoint::new(la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()))
+            .collect::<Vec<_>>();
+        let sub = |a: CartesianPoint, b: CartesianPoint| {
+            CartesianPoint::new(a.x - b.x, a.y - b.y, a.z - b.z)
+        };
+        let cross = |a: CartesianPoint, b: CartesianPoint| {
+            CartesianPoint::new(
+                a.y * b.z - a.z * b.y,
+                a.z * b.x - a.x * b.z,
+                a.x * b.y - a.y * b.x,
+            )
+        };
+        let dot = |a: CartesianPoint, b: CartesianPoint| a.x * b.x + a.y * b.y + a.z * b.z;
+        for v in 0..v_xyz.len() {
+            let cells = grid.cells_of_vertex[v]
+                .iter()
+                .copied()
+                .filter(|&c| c > 0)
+                .collect::<Vec<_>>();
+            let vedges = grid.edges_of_vertex[v]
+                .iter()
+                .copied()
+                .filter(|&e| e > 0)
+                .collect::<Vec<_>>();
+            assert_eq!(cells.len(), vedges.len());
+            let k = cells.len();
+            let mut sum = 0.0;
+            for i in 0..k {
+                let c0 = c_xyz[(cells[i] - 1) as usize];
+                let c1 = c_xyz[(cells[(i + 1) % k] - 1) as usize];
+                sum += dot(cross(sub(c0, v_xyz[v]), sub(c1, v_xyz[v])), v_xyz[v]);
+                let ce = &grid.edge_of_cell[(cells[i] - 1) as usize];
+                assert!(ce.contains(&vedges[i]), "cell {} missing edge {}", cells[i], vedges[i]);
+                assert!(
+                    ce.contains(&vedges[(i + 1) % k]),
+                    "cell {} missing edge {}",
+                    cells[i],
+                    vedges[(i + 1) % k]
+                );
+            }
+            assert!(sum > 0.0, "vertex {v} fan is not CCW (sum={sum})");
+        }
+    }
+
+    #[test]
+    fn icon_writer_emits_geometry_info_right_handed_basis_and_quad_area() {
+        let path = std::env::temp_dir().join(format!("icon_geo_info_{}.nc4", std::process::id()));
+        let state = earthmesh_mesh::gridinit_voronoi_state_canonical(2, 0, 1.0, 0.25, 100).unwrap();
+        let mesh = crate::gridfile_mesh_from_one_based_state(&state.grid, &state.tabs).unwrap();
+        let mpas = crate::build_mpas_mesh_from_unstructured_one_based(
+            &mesh,
+            &vec![1.0; mesh.w_points.len()],
+            2,
+            1,
+        )
+        .unwrap();
+        write_icon_grid_netcdf(&path, &mpas).unwrap();
+
+        let file = crate::open_netcdf(&path).unwrap();
+        let get_i32 = |name: &str| match file.attribute(name).unwrap().value().unwrap() {
+            netcdf::AttributeValue::Int(v) => v,
+            other => panic!("{name}: unexpected attr {other:?}"),
+        };
+        let get_f64 = |name: &str| match file.attribute(name).unwrap().value().unwrap() {
+            netcdf::AttributeValue::Double(v) => v,
+            other => panic!("{name}: unexpected attr {other:?}"),
+        };
+        assert_eq!(get_i32("grid_geometry"), 1);
+        assert_eq!(get_i32("grid_cell_type"), 3);
+        assert!(get_f64("mean_edge_length") > 0.0);
+        assert!(get_f64("mean_dual_edge_length") > 0.0);
+        assert!(get_f64("mean_cell_area") > 0.0);
+        assert!(get_f64("mean_dual_cell_area") > 0.0);
+        let expected_circ = 2.0 * std::f64::consts::PI * ICON_SPHERE_RADIUS_METERS;
+        assert!((get_f64("domain_length") - expected_circ).abs() < 1e-3);
+        assert!((get_f64("domain_height") - expected_circ).abs() < 1e-3);
+        assert_eq!(get_f64("sphere_radius"), ICON_SPHERE_RADIUS_METERS);
+        match file
+            .attribute("domain_cartesian_center")
+            .unwrap()
+            .value()
+            .unwrap()
+        {
+            netcdf::AttributeValue::Doubles(v) => assert_eq!(v, vec![0.0, 0.0, 0.0]),
+            other => panic!("domain_cartesian_center: unexpected attr {other:?}"),
+        }
+
+        let elon: Vec<f64> = file.variable("elon").unwrap().get_values(..).unwrap();
+        let elat: Vec<f64> = file.variable("elat").unwrap().get_values(..).unwrap();
+        let pnx: Vec<f64> = file
+            .variable("zonal_normal_primal_edge")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        let pny: Vec<f64> = file
+            .variable("meridional_normal_primal_edge")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        let dnx: Vec<f64> = file
+            .variable("zonal_normal_dual_edge")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        let dny: Vec<f64> = file
+            .variable("meridional_normal_dual_edge")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        let cell_area: Vec<f64> = file.variable("cell_area").unwrap().get_values(..).unwrap();
+        let quad_area: Vec<f64> = file
+            .variable("quadrilateral_area")
+            .unwrap()
+            .get_values(..)
+            .unwrap();
+        let adj_c0: Vec<i32> = file
+            .variable("adjacent_cell_of_edge")
+            .unwrap()
+            .get_values((0, ..))
+            .unwrap();
+        let adj_c1: Vec<i32> = file
+            .variable("adjacent_cell_of_edge")
+            .unwrap()
+            .get_values((1, ..))
+            .unwrap();
+        for e in 0..elon.len() {
+            let _ = (elon[e], elat[e]);
+            // In local (east, north, up) basis, (T x N) . Z = dnx*pny - dny*pnx > 0
+            let det = dnx[e] * pny[e] - dny[e] * pnx[e];
+            assert!(det > 0.0, "edge {e}: (T, N, Z) not right-handed: det={det}");
+            let expected_quad = cell_area[adj_c0[e] as usize - 1]
+                + if adj_c1[e] > 0 {
+                    cell_area[adj_c1[e] as usize - 1]
+                } else {
+                    0.0
+                };
+            assert!(quad_area[e] > 0.0);
+            assert!((quad_area[e] - expected_quad).abs() <= 1e-6 * expected_quad);
+        }
+        for (prefix, expected_len) in [
+            ("cell_circumcenter_cartesian", cell_area.len()),
+            ("edge_middle_cartesian", elon.len()),
+            ("edge_dual_middle_cartesian", elon.len()),
+            ("edge_primal_normal_cartesian", elon.len()),
+            ("edge_dual_normal_cartesian", elon.len()),
+        ] {
+            let xs: Vec<f64> = file
+                .variable(&format!("{prefix}_x"))
+                .unwrap()
+                .get_values(..)
+                .unwrap();
+            let ys: Vec<f64> = file
+                .variable(&format!("{prefix}_y"))
+                .unwrap()
+                .get_values(..)
+                .unwrap();
+            let zs: Vec<f64> = file
+                .variable(&format!("{prefix}_z"))
+                .unwrap()
+                .get_values(..)
+                .unwrap();
+            assert_eq!(xs.len(), expected_len);
+            for i in 0..expected_len {
+                let norm = (xs[i] * xs[i] + ys[i] * ys[i] + zs[i] * zs[i]).sqrt();
+                assert!((norm - 1.0).abs() < 1e-12, "{prefix}[{i}] norm={norm}");
+            }
+        }
+        file.close().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }

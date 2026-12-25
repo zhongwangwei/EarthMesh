@@ -19,14 +19,7 @@ const DOMAIN_KINDS: [MeshDomainKind; 5] = [
     MeshDomainKind::Earth,
 ];
 const CELL_KINDS: [MeshCellKind; 2] = [MeshCellKind::Hex, MeshCellKind::Tri];
-const MODEL_FORMATS: [ModelFormat; 6] = [
-    ModelFormat::CoLM,
-    ModelFormat::Icon,
-    ModelFormat::Mpas,
-    ModelFormat::MpasOcean,
-    ModelFormat::MpasSimple,
-    ModelFormat::Fvcom,
-];
+const MODEL_FORMATS: &[ModelFormat] = ModelFormat::ALL;
 const CLOSE_FORMATS: [CloseMaskFormat; 4] = [
     CloseMaskFormat::PolygonShp,
     CloseMaskFormat::Nml,
@@ -140,30 +133,18 @@ impl ProjectTargetTriple {
     }
 
     pub const fn output_delivery(self) -> ProjectOutputDelivery {
-        match (self.cell, self.model_format) {
-            (_, ModelFormat::CoLM)
-            | (MeshCellKind::Tri, ModelFormat::Icon)
-            | (MeshCellKind::Tri, ModelFormat::Fvcom)
-            | (
-                MeshCellKind::Hex,
-                ModelFormat::Mpas | ModelFormat::MpasOcean | ModelFormat::MpasSimple,
-            ) => ProjectOutputDelivery::Full,
-            _ => ProjectOutputDelivery::GridOnly,
+        let spec = self.model_format.spec();
+        match spec.required_cell {
+            None => ProjectOutputDelivery::Full,
+            Some(required) if self.cell as u8 == required as u8 => ProjectOutputDelivery::Full,
+            Some(_) => ProjectOutputDelivery::GridOnly,
         }
     }
 
     pub const fn skipped_adapter_reason(self) -> Option<&'static str> {
-        match (self.cell, self.model_format) {
-            (MeshCellKind::Hex, ModelFormat::Fvcom) => {
-                Some("FVCOM specialized export requires triangular cells")
-            }
-            (MeshCellKind::Hex, ModelFormat::Icon) => {
-                Some("ICON specialized export requires triangular cells")
-            }
-            (
-                MeshCellKind::Tri,
-                ModelFormat::Mpas | ModelFormat::MpasOcean | ModelFormat::MpasSimple,
-            ) => Some("MPAS specialized export requires hexagonal cells"),
+        let spec = self.model_format.spec();
+        match spec.required_cell {
+            Some(required) if self.cell as u8 != required as u8 => spec.unsupported_cell_reason,
             _ => None,
         }
     }
@@ -465,7 +446,8 @@ pub fn project_target_triples() -> impl Iterator<Item = ProjectTargetTriple> {
     DOMAIN_KINDS.into_iter().flat_map(|kind| {
         CELL_KINDS.into_iter().flat_map(move |cell| {
             MODEL_FORMATS
-                .into_iter()
+                .iter()
+                .copied()
                 .map(move |model_format| ProjectTargetTriple {
                     kind,
                     cell,

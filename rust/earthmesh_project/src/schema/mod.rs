@@ -176,6 +176,13 @@ pub enum RefinementBackend {
     /// Certified Mother-grid Reverse Coarsening (CMRC). Builds a safe global
     /// mother grid and only accepts changes that retain every hard certificate.
     Certified,
+    /// Certified Variational Spherical Meshing (CVSM). Independent top-level
+    /// variational backend unifying optimized uniform spheres, certified
+    /// conformal Schmidt stretching (fixed cell count, far-side coarsening
+    /// allowed), zero-defect moved mothers (far-side protected), and
+    /// minimal-defect multigrid variable-density SCVT under hard geometry,
+    /// requirement, and remap certificates.
+    Cvsm,
     /// Keep the icosahedral grid's topology and move its vertices toward the
     /// demand (a Schmidt stretch). No cell is inserted, so every vertex stays
     /// of degree 5 or 6 -- the only way to refine a closed global ICON grid.
@@ -192,7 +199,7 @@ pub enum RefinementBackend {
 
 impl RefinementBackend {
     pub fn owns_quality_repair(self) -> bool {
-        matches!(self, Self::Certified)
+        matches!(self, Self::Certified | Self::Cvsm)
     }
 }
 
@@ -255,6 +262,239 @@ pub enum ModelFormat {
     Fvcom,
 }
 
+/// Preferred uniform-sphere optimization objective for a target model's
+/// discretization. Any model can select one in [`ModelFormat::spec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UniformMeshObjective {
+    /// Balanced universal primal-dual optimum (`w_hr = 1, w_cvt = 3`).
+    /// Default for dual-Voronoi / C-grid solvers (MPAS, CoLM, FVCOM).
+    #[default]
+    Balanced,
+    /// Centroidal bias (`w_hr = 1, w_cvt = 5`).
+    Centroidal,
+    /// Pure Heikes-Randall edge-midpoint orthogonality (`w_hr = 1, w_cvt = 0`).
+    DualOrthogonal,
+    /// Variational HR95 edge-midpoint alignment + harmonic edge spring
+    /// (`w_hr = 4, w_cvt = 0, w_sp = 1, beta = 0.94`).
+    /// Strictly beats MPI-M `springOpt` on all static edge/dual/area/angle/HR95
+    /// metrics and 5-day baroclinic steady-jet error simultaneously.
+    HarmonicDualOrthogonal,
+    /// Tomita (2002) spring dynamics (`beta = 1.1`) on the `I_h` fundamental
+    /// triangle — matches the classic ICON `springOpt` grid family.
+    SpringDynamics,
+}
+
+/// Global orientation of the 12 pentagon vertices of an icosahedral grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IcosahedronOrientation {
+    /// Golden-ratio cube-aligned canonical orientation (`±58.28°, ±31.72°, 0°`).
+    Canonical,
+    /// Pole-aligned orientation (`±90°, ±26.565°`): zero pentagons in the
+    /// mid-latitude `45°–60°` baroclinic jet band.
+    #[default]
+    PoleAligned,
+}
+
+/// Declarative per-model metadata — single source of truth for cell requirements,
+/// topological constraints, output naming, and delivery capabilities.
+/// Adding a new model starts with one row in [`ModelFormat::spec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub format: ModelFormat,
+    pub canonical_name: &'static str,
+    pub required_cell: Option<MeshCellKind>,
+    pub forbids_5_7_pairs: bool,
+    pub requires_closed_parent_for_regional: bool,
+    pub requires_obc_for_bounded: bool,
+    pub supports_mpas_netcdf_format: bool,
+    pub uniform_objective: UniformMeshObjective,
+    pub icosahedron_orientation: IcosahedronOrientation,
+    pub primary_artifact_key: &'static str,
+    pub output_prefix: &'static str,
+    pub file_extension: Option<&'static str>,
+    pub unsupported_cell_reason: Option<&'static str>,
+}
+
+const COLM_SPEC: ModelSpec = ModelSpec {
+    format: ModelFormat::CoLM,
+    canonical_name: "CoLM",
+    required_cell: None,
+    forbids_5_7_pairs: false,
+    requires_closed_parent_for_regional: false,
+    requires_obc_for_bounded: false,
+    supports_mpas_netcdf_format: false,
+    uniform_objective: UniformMeshObjective::Balanced,
+    icosahedron_orientation: IcosahedronOrientation::PoleAligned,
+    primary_artifact_key: "colm_mesh_input",
+    output_prefix: "CoLM",
+    file_extension: Some("nc"),
+    unsupported_cell_reason: None,
+};
+
+const ICON_SPEC: ModelSpec = ModelSpec {
+    format: ModelFormat::Icon,
+    canonical_name: "ICON",
+    required_cell: Some(MeshCellKind::Tri),
+    forbids_5_7_pairs: true,
+    requires_closed_parent_for_regional: true,
+    requires_obc_for_bounded: false,
+    supports_mpas_netcdf_format: false,
+    uniform_objective: UniformMeshObjective::HarmonicDualOrthogonal,
+    icosahedron_orientation: IcosahedronOrientation::PoleAligned,
+    primary_artifact_key: "icon_mesh_input",
+    output_prefix: "ICON",
+    file_extension: Some("nc4"),
+    unsupported_cell_reason: Some("ICON specialized export requires triangular cells"),
+};
+
+const MPAS_SPEC: ModelSpec = ModelSpec {
+    format: ModelFormat::Mpas,
+    canonical_name: "MPAS",
+    required_cell: Some(MeshCellKind::Hex),
+    forbids_5_7_pairs: false,
+    requires_closed_parent_for_regional: true,
+    requires_obc_for_bounded: false,
+    supports_mpas_netcdf_format: true,
+    uniform_objective: UniformMeshObjective::Balanced,
+    icosahedron_orientation: IcosahedronOrientation::PoleAligned,
+    primary_artifact_key: "mpas_mesh_input",
+    output_prefix: "MPAS",
+    file_extension: None,
+    unsupported_cell_reason: Some("MPAS specialized export requires hexagonal cells"),
+};
+
+const MPAS_OCEAN_SPEC: ModelSpec = ModelSpec {
+    format: ModelFormat::MpasOcean,
+    canonical_name: "MPAS-Ocean",
+    required_cell: Some(MeshCellKind::Hex),
+    forbids_5_7_pairs: false,
+    requires_closed_parent_for_regional: true,
+    requires_obc_for_bounded: false,
+    supports_mpas_netcdf_format: true,
+    uniform_objective: UniformMeshObjective::Balanced,
+    icosahedron_orientation: IcosahedronOrientation::PoleAligned,
+    primary_artifact_key: "mpas_mesh_input",
+    output_prefix: "MPAS",
+    file_extension: None,
+    unsupported_cell_reason: Some("MPAS specialized export requires hexagonal cells"),
+};
+
+const MPAS_SIMPLE_SPEC: ModelSpec = ModelSpec {
+    format: ModelFormat::MpasSimple,
+    canonical_name: "MPAS-Simple",
+    required_cell: Some(MeshCellKind::Hex),
+    forbids_5_7_pairs: false,
+    requires_closed_parent_for_regional: true,
+    requires_obc_for_bounded: false,
+    supports_mpas_netcdf_format: true,
+    uniform_objective: UniformMeshObjective::Balanced,
+    icosahedron_orientation: IcosahedronOrientation::PoleAligned,
+    primary_artifact_key: "mpas_mesh_input",
+    output_prefix: "MPAS",
+    file_extension: None,
+    unsupported_cell_reason: Some("MPAS specialized export requires hexagonal cells"),
+};
+
+const FVCOM_SPEC: ModelSpec = ModelSpec {
+    format: ModelFormat::Fvcom,
+    canonical_name: "FVCOM",
+    required_cell: Some(MeshCellKind::Tri),
+    forbids_5_7_pairs: false,
+    requires_closed_parent_for_regional: false,
+    requires_obc_for_bounded: true,
+    supports_mpas_netcdf_format: false,
+    uniform_objective: UniformMeshObjective::Balanced,
+    icosahedron_orientation: IcosahedronOrientation::PoleAligned,
+    primary_artifact_key: "fvcom_mesh_input",
+    output_prefix: "FVCOM",
+    file_extension: Some("2dm"),
+    unsupported_cell_reason: Some("FVCOM specialized export requires triangular cells"),
+};
+
+impl ModelFormat {
+    pub const ALL: &'static [ModelFormat] = &[
+        Self::CoLM,
+        Self::Icon,
+        Self::Mpas,
+        Self::MpasOcean,
+        Self::MpasSimple,
+        Self::Fvcom,
+    ];
+
+    pub const fn spec(self) -> &'static ModelSpec {
+        match self {
+            Self::CoLM => &COLM_SPEC,
+            Self::Icon => &ICON_SPEC,
+            Self::Mpas => &MPAS_SPEC,
+            Self::MpasOcean => &MPAS_OCEAN_SPEC,
+            Self::MpasSimple => &MPAS_SIMPLE_SPEC,
+            Self::Fvcom => &FVCOM_SPEC,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|fmt| fmt.spec().canonical_name.eq_ignore_ascii_case(trimmed))
+    }
+}
+
+/// NetCDF container format for MPAS mesh exports.
+///
+/// `Netcdf4` (HDF5-backed, `.nc4`) is the default. `Cdf5` (`NC_64BIT_DATA`,
+/// `.nc`) writes 64-bit classic-model NetCDF directly readable by MPAS v8
+/// SMIOL / PnetCDF without `nccopy -k cdf5`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MpasNetcdfFormat {
+    #[default]
+    #[serde(alias = "netcdf4", alias = "NETCDF4", alias = "NetCDF4")]
+    Netcdf4,
+    #[serde(alias = "cdf5", alias = "CDF5", alias = "CDF-5")]
+    Cdf5,
+}
+
+impl MpasNetcdfFormat {
+    pub fn parse_str(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "netcdf4" => Ok(Self::Netcdf4),
+            "cdf5" | "cdf-5" => Ok(Self::Cdf5),
+            other => Err(format!(
+                "unsupported mpas_netcdf_format '{other}'; expected netcdf4 or cdf5"
+            )),
+        }
+    }
+
+    pub const fn engine_str(self) -> &'static str {
+        match self {
+            Self::Netcdf4 => "netcdf4",
+            Self::Cdf5 => "cdf5",
+        }
+    }
+
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            Self::Netcdf4 => "nc4",
+            Self::Cdf5 => "nc",
+        }
+    }
+
+    pub const fn final_mesh_filename(self) -> &'static str {
+        match self {
+            Self::Netcdf4 => "mesh.nc4",
+            Self::Cdf5 => "mesh.nc",
+        }
+    }
+
+    pub const fn alternate_mesh_filename(self) -> &'static str {
+        match self {
+            Self::Netcdf4 => "mesh.nc",
+            Self::Cdf5 => "mesh.nc4",
+        }
+    }
+}
+
 // ----------------------------- delivery -----------------------------
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -263,6 +503,10 @@ pub struct ProjectDeliveryConfig {
     /// Optional CoLM unstructured mesh raster handoff. Absence means disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colm_mesh: Option<ColmMeshDeliveryConfig>,
+    /// Optional MPAS NetCDF container format (`Netcdf4` default, or `Cdf5`
+    /// for direct MPAS v8 SMIOL / PnetCDF compatibility). Absence keeps NetCDF-4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpas_netcdf_format: Option<MpasNetcdfFormat>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +621,10 @@ pub struct RefinementRecipe {
     /// CMRC safe-mother, certification, and search budgets.
     #[serde(default)]
     pub certified: CertifiedRefinementRecipe,
+    /// CVSM variational meshing options (uniform, zero-defect, conformal
+    /// stretch, or variable-density SCVT).
+    #[serde(default)]
+    pub cvsm: CvsmRefinementRecipe,
     /// Default refinement backend: ask every enabled criterion again before
     /// each pass and cover what it demands with circles (emits the `&adaptive`
     /// namelist group). Absent means enabled.
@@ -407,6 +655,12 @@ pub enum CertifiedMode {
     /// fewer cells; otherwise the safe mother. Only vertices move, so there
     /// are twelve pentagons and no heptagon.
     EquidistributedMother,
+    /// Ideal Option 3: smooth continuous size field, structured coarse-to-fine
+    /// Frontal-Delaunay initialization, diagonally preconditioned L-BFGS
+    /// variable-density SCVT, degree cleanup, and `Hybrid HR95 + SCVT` polish
+    /// under CMRC's hard geometry and requirement certificates. Supports
+    /// arbitrary multi-region global meshes (MPAS, MPAS-Ocean, FVCOM, CoLM).
+    DensityScvt,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +722,48 @@ pub struct CertifiedRefinementRecipe {
     /// threshold and named-region sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<CertifiedMergeRecipe>,
+}
+
+/// Configuration for the independent CVSM (Certified Variational Spherical
+/// Meshing) backend (`refinement.backend: Cvsm`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CvsmRefinementRecipe {
+    #[serde(default)]
+    pub uniform_only: bool,
+    /// `None` = auto (`false` for topology-fixed models such as closed global
+    /// ICON, `true` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_heptagons: Option<bool>,
+    /// Allow antipodal cells to coarsen below the base subdivision to keep a
+    /// fixed cell count via certified conformal Schmidt stretching.
+    #[serde(default)]
+    pub allow_far_side_coarsening: bool,
+    #[serde(default)]
+    pub delivery: CertifiedDeliveryMode,
+    #[serde(default)]
+    pub angle_contract: CertifiedAngleContract,
+    #[serde(default = "default_certified_maximum_level")]
+    pub maximum_level: u8,
+    #[serde(default = "default_certified_maximum_cells")]
+    pub maximum_cells: usize,
+    #[serde(default = "default_certified_gradation_rings_per_level")]
+    pub gradation_rings_per_level: u8,
+}
+
+impl Default for CvsmRefinementRecipe {
+    fn default() -> Self {
+        Self {
+            uniform_only: false,
+            allow_heptagons: None,
+            allow_far_side_coarsening: false,
+            delivery: CertifiedDeliveryMode::Coupled,
+            angle_contract: CertifiedAngleContract::DomainQuality38To82V1,
+            maximum_level: default_certified_maximum_level(),
+            maximum_cells: default_certified_maximum_cells(),
+            gradation_rings_per_level: default_certified_gradation_rings_per_level(),
+        }
+    }
 }
 
 impl Default for CertifiedRefinementRecipe {

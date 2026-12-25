@@ -59,6 +59,7 @@ pub mod mesh_conversion_gridfile_state;
 pub mod mesh_conversion_iap;
 pub mod mesh_conversion_support;
 pub mod mesh_metric_writers;
+pub mod model_delivery_registry;
 pub mod mpas_edge_index_io;
 pub mod mpas_full_writer;
 pub mod mpas_graph_info_writer;
@@ -91,14 +92,22 @@ pub use coordinate_types::{
 };
 pub use earthmesh_mesh::LonLatDegrees;
 pub use fs_support::ensure_parent_dir;
-pub use fvcom_mesh_writer::write_fvcom_ns_records;
-pub use fvcom_mesh_writer::{fvcom_mesh_2dm_output_path, FvcomMesh2dmWriteReport};
+pub use fvcom_mesh_writer::{
+    fvcom_mesh_2dm_output_path, write_fvcom_from_final_gridfile, write_fvcom_native_dat_from_2dm,
+    write_fvcom_ns_records, FvcomMesh2dmWriteReport, FvcomNativeDatWriteReport,
+};
+pub use model_delivery_registry::{
+    ModelDeliveryAdapter, ModelDeliveryOutcome, ModelDeliveryPolicy, ModelDeliveryRegistry,
+    ModelDeliveryRequest,
+};
 pub use grid_production_adapters::{
     get_area_from_unstructured_gridfile, get_area_from_unstructured_mesh,
     get_edge_from_unstructured_gridfile, get_edge_from_unstructured_mesh,
 };
 pub use gridfile_output_writers::{
-    write_mpas_mesh_from_netcdf_inputs, write_mpas_simple_mesh_from_netcdf_inputs,
+    write_mpas_mesh_from_netcdf_inputs, write_mpas_mesh_from_netcdf_inputs_with_format,
+    write_mpas_simple_mesh_from_netcdf_inputs,
+    write_mpas_simple_mesh_from_netcdf_inputs_with_format,
 };
 pub use gridfile_quality_input::{
     quality_input_from_gridfile, quality_input_from_gridfile_hex,
@@ -164,16 +173,19 @@ pub use mesh_metric_writers::{
     CellwidthWriteReport, DistsOnEdgeMesh, DistsOnEdgeWriteReport,
 };
 pub use mpas_full_writer::{
-    write_mpas_mesh_netcdf, write_mpas_ocean_mesh_netcdf, MPAS_OCEAN_SPHERE_RADIUS_METERS,
+    write_mpas_mesh_netcdf, write_mpas_mesh_netcdf_with_format, write_mpas_ocean_mesh_netcdf,
+    write_mpas_ocean_mesh_netcdf_with_format, MPAS_OCEAN_SPHERE_RADIUS_METERS,
 };
 pub use mpas_graph_info_writer::{write_mpas_graph_info, MpasGraphInfoWriteReport};
+pub use earthmesh_project::MpasNetcdfFormat;
 pub(crate) use mpas_mesh_types::CompactMpasMesh;
 pub use mpas_mesh_types::{
     MeshTopologyReport, MpasFullMeshPipelineReport, MpasMesh, MpasMeshWriteReport,
     RegionalMpasConnectivity,
 };
 pub use mpas_simple_writer::{
-    write_mpas_simple_mesh_netcdf, MpasSimpleMesh, MpasSimpleMeshWriteReport,
+    write_mpas_simple_mesh_netcdf, write_mpas_simple_mesh_netcdf_with_format, MpasSimpleMesh,
+    MpasSimpleMeshWriteReport,
 };
 pub use mpas_topology::subset_mpas_mesh;
 pub use mpas_topology::{
@@ -193,9 +205,9 @@ pub use mpas_unstructured_mesh_builders::{
     build_mpas_simple_mesh_from_unstructured_one_based,
 };
 pub use netcdf_io::{
-    create_netcdf, netcdf_to_io_error, open_netcdf, require_len, required_dimension_len,
-    required_values_f64, required_values_f64_any, required_values_i32, required_values_i32_matrix,
-    required_values_i8, write_f64_scalar,
+    create_netcdf, create_netcdf_with_options, netcdf_to_io_error, open_netcdf, require_len,
+    required_dimension_len, required_values_f64, required_values_f64_any, required_values_i32,
+    required_values_i32_matrix, required_values_i8, write_f64_scalar,
 };
 pub use obc_boundary_io::{
     obc_boundary_output_path, obcv2_boundary_output_path, read_obc_order_netcdf,

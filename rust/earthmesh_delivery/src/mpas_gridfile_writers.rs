@@ -11,11 +11,14 @@ use crate::read_unstructured_mesh_netcdf;
 use crate::subset_mpas_mesh;
 use crate::write_icon_grid_netcdf;
 use crate::write_mpas_graph_info;
-use crate::write_mpas_mesh_netcdf;
-use crate::write_mpas_ocean_mesh_netcdf;
+use crate::write_mpas_mesh_netcdf_with_format;
+use crate::write_mpas_ocean_mesh_netcdf_with_format;
 use crate::GridRegion;
 use crate::MpasFullMeshPipelineReport;
-use crate::{build_mpas_simple_mesh_from_unstructured_one_based, write_mpas_simple_mesh_netcdf};
+use crate::{
+    build_mpas_simple_mesh_from_unstructured_one_based, write_mpas_simple_mesh_netcdf_with_format,
+};
+use earthmesh_project::MpasNetcdfFormat;
 use rayon::prelude::*;
 use std::io;
 use std::path::Path;
@@ -40,11 +43,25 @@ pub fn write_standard_mpas_simple_from_gridfile(
     output: impl AsRef<Path>,
     nxp: usize,
 ) -> io::Result<crate::MpasSimpleMeshWriteReport> {
+    write_standard_mpas_simple_from_gridfile_with_format(
+        gridfile,
+        output,
+        nxp,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_standard_mpas_simple_from_gridfile_with_format(
+    gridfile: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    nxp: usize,
+    container: MpasNetcdfFormat,
+) -> io::Result<crate::MpasSimpleMeshWriteReport> {
     let mesh = read_unstructured_mesh_netcdf(gridfile)?;
     let base_width = if nxp > 0 { 7680.0 / nxp as f64 } else { 1.0 };
     let cellwidth = vec![base_width; mesh.w_points.len()];
     let simple = build_mpas_simple_mesh_from_unstructured_one_based(&mesh, &cellwidth)?;
-    write_mpas_simple_mesh_netcdf(output, &simple)
+    write_mpas_simple_mesh_netcdf_with_format(output, &simple, container)
 }
 
 /// Build a standard MPAS mesh NetCDF (+ `graph.info`) straight from a base
@@ -58,11 +75,27 @@ pub fn write_standard_mpas_from_gridfile(
     graph_output: impl AsRef<Path>,
     nxp: usize,
 ) -> io::Result<MpasFullMeshPipelineReport> {
+    write_standard_mpas_from_gridfile_with_format(
+        gridfile,
+        mesh_output,
+        graph_output,
+        nxp,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_standard_mpas_from_gridfile_with_format(
+    gridfile: impl AsRef<Path>,
+    mesh_output: impl AsRef<Path>,
+    graph_output: impl AsRef<Path>,
+    nxp: usize,
+    container: MpasNetcdfFormat,
+) -> io::Result<MpasFullMeshPipelineReport> {
     let mesh = read_unstructured_mesh_netcdf(gridfile)?;
     let base_width = if nxp > 0 { 7680.0 / nxp as f64 } else { 1.0 };
     let cellwidth = vec![base_width; mesh.w_points.len()];
     let mpas = build_mpas_mesh_from_unstructured_one_based(&mesh, &cellwidth, nxp, 1)?;
-    let mesh_report = write_mpas_mesh_netcdf(mesh_output, &mpas)?;
+    let mesh_report = write_mpas_mesh_netcdf_with_format(mesh_output, &mpas, container)?;
     let graph_info = write_mpas_graph_info(
         graph_output,
         10,
@@ -84,11 +117,27 @@ pub fn write_standard_mpas_ocean_from_gridfile(
     graph_output: impl AsRef<Path>,
     nxp: usize,
 ) -> io::Result<MpasFullMeshPipelineReport> {
+    write_standard_mpas_ocean_from_gridfile_with_format(
+        gridfile,
+        mesh_output,
+        graph_output,
+        nxp,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_standard_mpas_ocean_from_gridfile_with_format(
+    gridfile: impl AsRef<Path>,
+    mesh_output: impl AsRef<Path>,
+    graph_output: impl AsRef<Path>,
+    nxp: usize,
+    container: MpasNetcdfFormat,
+) -> io::Result<MpasFullMeshPipelineReport> {
     let mesh = read_unstructured_mesh_netcdf(gridfile)?;
     let base_width = if nxp > 0 { 7680.0 / nxp as f64 } else { 1.0 };
     let cellwidth = vec![base_width; mesh.w_points.len()];
     let mpas = build_mpas_mesh_from_unstructured_one_based(&mesh, &cellwidth, nxp, 1)?;
-    let mesh_report = write_mpas_ocean_mesh_netcdf(mesh_output, &mpas)?;
+    let mesh_report = write_mpas_ocean_mesh_netcdf_with_format(mesh_output, &mpas, container)?;
     let graph_info = write_mpas_graph_info(
         graph_output,
         10,
@@ -117,6 +166,24 @@ pub fn write_regional_mpas_from_gridfile(
     region: &GridRegion,
     nxp: usize,
 ) -> io::Result<(MpasFullMeshPipelineReport, usize)> {
+    write_regional_mpas_from_gridfile_with_format(
+        gridfile,
+        mesh_output,
+        graph_output,
+        region,
+        nxp,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_regional_mpas_from_gridfile_with_format(
+    gridfile: impl AsRef<Path>,
+    mesh_output: impl AsRef<Path>,
+    graph_output: impl AsRef<Path>,
+    region: &GridRegion,
+    nxp: usize,
+    container: MpasNetcdfFormat,
+) -> io::Result<(MpasFullMeshPipelineReport, usize)> {
     let mesh = read_unstructured_mesh_netcdf(gridfile)?;
     let base_width = if nxp > 0 { 7680.0 / nxp as f64 } else { 1.0 };
     let cellwidth = vec![base_width; mesh.w_points.len()];
@@ -142,7 +209,7 @@ pub fn write_regional_mpas_from_gridfile(
     }
 
     let regional = subset_mpas_mesh(&global, &keep_cell)?;
-    let mesh_report = write_mpas_mesh_netcdf(mesh_output, &regional)?;
+    let mesh_report = write_mpas_mesh_netcdf_with_format(mesh_output, &regional, container)?;
     let graph_info = write_mpas_graph_info(
         graph_output,
         10,
@@ -167,11 +234,26 @@ pub fn write_mpas_from_final_gridfile(
     output_dir: impl AsRef<Path>,
     format: earthmesh_project::ModelFormat,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_mpas_from_final_gridfile_with_format(
+        gridfile,
+        output_dir,
+        format,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_mpas_from_final_gridfile_with_format(
+    gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    container: MpasNetcdfFormat,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     write_final_mpas(
         gridfile.as_ref(),
         None,
         output_dir.as_ref(),
         format,
+        container,
         None,
         None,
         false,
@@ -189,11 +271,30 @@ pub fn write_mpas_from_admitted_gridfile(
     points: crate::GridfileMeshPoints,
     topology_verified: bool,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_mpas_from_admitted_gridfile_with_format(
+        gridfile,
+        output_dir,
+        format,
+        MpasNetcdfFormat::Netcdf4,
+        points,
+        topology_verified,
+    )
+}
+
+pub fn write_mpas_from_admitted_gridfile_with_format(
+    gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    container: MpasNetcdfFormat,
+    points: crate::GridfileMeshPoints,
+    topology_verified: bool,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     write_final_mpas(
         gridfile.as_ref(),
         None,
         output_dir.as_ref(),
         format,
+        container,
         Some(points),
         None,
         topology_verified,
@@ -212,11 +313,28 @@ pub fn write_mpas_from_final_gridfile_with_parent(
     output_dir: impl AsRef<Path>,
     format: earthmesh_project::ModelFormat,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_mpas_from_final_gridfile_with_parent_and_format(
+        gridfile,
+        parent_gridfile,
+        output_dir,
+        format,
+        MpasNetcdfFormat::Netcdf4,
+    )
+}
+
+pub fn write_mpas_from_final_gridfile_with_parent_and_format(
+    gridfile: impl AsRef<Path>,
+    parent_gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    container: MpasNetcdfFormat,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     write_final_mpas(
         gridfile.as_ref(),
         Some(parent_gridfile.as_ref()),
         output_dir.as_ref(),
         format,
+        container,
         None,
         None,
         false,
@@ -277,11 +395,34 @@ pub fn write_mpas_from_admitted_gridfile_with_verified_parent(
     source_topology_verified: bool,
     selected_topology_verified: bool,
 ) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    write_mpas_from_admitted_gridfile_with_verified_parent_and_format(
+        gridfile,
+        parent_gridfile,
+        output_dir,
+        format,
+        MpasNetcdfFormat::Netcdf4,
+        selected_points,
+        source_topology_verified,
+        selected_topology_verified,
+    )
+}
+
+pub fn write_mpas_from_admitted_gridfile_with_verified_parent_and_format(
+    gridfile: impl AsRef<Path>,
+    parent_gridfile: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: earthmesh_project::ModelFormat,
+    container: MpasNetcdfFormat,
+    selected_points: crate::GridfileMeshPoints,
+    source_topology_verified: bool,
+    selected_topology_verified: bool,
+) -> io::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     write_final_mpas(
         gridfile.as_ref(),
         Some(parent_gridfile.as_ref()),
         output_dir.as_ref(),
         format,
+        container,
         None,
         Some(selected_points),
         source_topology_verified,
@@ -294,6 +435,7 @@ fn write_final_mpas(
     parent: Option<&Path>,
     output_dir: &Path,
     format: earthmesh_project::ModelFormat,
+    container: MpasNetcdfFormat,
     preloaded_source: Option<crate::GridfileMeshPoints>,
     preloaded_selected: Option<crate::GridfileMeshPoints>,
     source_topology_verified: bool,
@@ -446,7 +588,8 @@ fn write_final_mpas(
             "MPAS density must be finite and positive",
         ));
     }
-    let mesh_output = output_dir.join("mesh.nc4");
+    let mesh_output = output_dir.join(container.final_mesh_filename());
+    let stale_mesh = output_dir.join(container.alternate_mesh_filename());
     let graph_output = output_dir.join("graph.info");
     validate_output_path(gridfile, &mesh_output)?;
     validate_output_path(gridfile, &graph_output)?;
@@ -465,7 +608,7 @@ fn write_final_mpas(
     ));
     fs::create_dir(&stage)?;
     let result = (|| {
-        let staged_mesh = stage.join("mesh.nc4");
+        let staged_mesh = stage.join(container.final_mesh_filename());
         let staged_graph = stage.join("graph.info");
         if format == ModelFormat::MpasSimple && selection.is_none() {
             let mut simple =
@@ -477,9 +620,13 @@ fn write_final_mpas(
                 ));
             }
             simple.mesh_density = density;
-            write_mpas_simple_mesh_netcdf(&staged_mesh, &simple)?;
-            context.write_delivery_provenance(&staged_mesh)?;
-            publish_artifacts(&[(&staged_mesh, &mesh_output)], &[&graph_output])?;
+            crate::mpas_simple_writer::write_mpas_simple_mesh_netcdf_with_format_and_provenance(
+                &staged_mesh,
+                &simple,
+                container,
+                Some(&context),
+            )?;
+            publish_artifacts(&[(&staged_mesh, &mesh_output)], &[&graph_output, &stale_mesh])?;
             Ok((mesh_output, None))
         } else {
             let mut full = if first_open_row.is_some() {
@@ -561,9 +708,13 @@ fn write_final_mpas(
                     cells_on_vertex,
                     mesh_density: full.mesh_density,
                 };
-                write_mpas_simple_mesh_netcdf(&staged_mesh, &simple)?;
-                context.write_delivery_provenance(&staged_mesh)?;
-                publish_artifacts(&[(&staged_mesh, &mesh_output)], &[&graph_output])?;
+                crate::mpas_simple_writer::write_mpas_simple_mesh_netcdf_with_format_and_provenance(
+                    &staged_mesh,
+                    &simple,
+                    container,
+                    Some(&context),
+                )?;
+                publish_artifacts(&[(&staged_mesh, &mesh_output)], &[&graph_output, &stale_mesh])?;
                 return Ok((mesh_output, None));
             }
 
@@ -582,6 +733,7 @@ fn write_final_mpas(
                     sphere_radius,
                     write_ocean_diagnostics,
                     Some(&context),
+                    container,
                 )?;
                 stream_compact_edge_weights_to_netcdf(&mut nc_file, &full, Some(&maps))?;
                 log_phase("mpas_stream_weights", &mut phase_started);
@@ -630,6 +782,7 @@ fn write_final_mpas(
                     sphere_radius,
                     write_ocean_diagnostics,
                     Some(&context),
+                    container,
                 )?;
                 write_compact_mpas_non_weight_fields_and_drop(
                     &mut nc_file,
@@ -651,7 +804,7 @@ fn write_final_mpas(
             // Mesh is the readiness marker: publish it after graph, restore last.
             publish_artifacts(
                 &[(&staged_graph, &graph_output), (&staged_mesh, &mesh_output)],
-                &[],
+                &[&stale_mesh],
             )?;
             Ok((mesh_output, Some(graph_output)))
         }

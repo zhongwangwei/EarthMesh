@@ -55,6 +55,9 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// Maximum threshold refinement depth supported by the shared evaluator.
+pub const MAX_THRESHOLD_LEVEL: usize = 20;
+
 pub fn threshold_level_cap(
     refine: &RefineConfig,
     mesh_type: &str,
@@ -63,10 +66,12 @@ pub fn threshold_level_cap(
     if !has_threshold_hfield_sources(refine, mesh_type.trim()) {
         return Ok(0);
     }
-    if !(1..=5).contains(&refine.max_iter_cal) || !(1..=5).contains(&outer_cap) {
-        return Err(invalid(
-            "enabled thresholds require max_iter_cal and adapter level cap in 1..=5",
-        ));
+    if !(1..=MAX_THRESHOLD_LEVEL as i32).contains(&refine.max_iter_cal)
+        || !(1..=MAX_THRESHOLD_LEVEL).contains(&outer_cap)
+    {
+        return Err(invalid(&format!(
+            "enabled thresholds require max_iter_cal and adapter level cap in 1..={MAX_THRESHOLD_LEVEL}"
+        )));
     }
     Ok(outer_cap.min(refine.max_iter_cal as usize))
 }

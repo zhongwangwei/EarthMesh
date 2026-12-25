@@ -102,6 +102,10 @@ fn triangle_quality_input(
                 vertices: verts,
                 refine_level: None,
                 neighbors: Vec::new(),
+                center: mesh
+                    .m_points
+                    .get(row)
+                    .map(|pt| earthmesh_geometry::Point::new(pt.lon, pt.lat)),
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -148,6 +152,10 @@ fn triangle_quality_input_from_gridfile_points(
                 vertices: verts,
                 refine_level: None,
                 neighbors: Vec::new(),
+                center: Some(earthmesh_geometry::Point::new(
+                    mesh.m_lon[row],
+                    mesh.m_lat[row],
+                )),
             })
         })
         .collect::<io::Result<Vec<_>>>()?;

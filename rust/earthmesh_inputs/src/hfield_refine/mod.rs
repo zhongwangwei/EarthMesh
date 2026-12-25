@@ -453,9 +453,9 @@ pub fn read_hfield_refine_options(contents: &str) -> io::Result<Option<HfieldRef
             "hfield_g must be positive and finite, got {g}"
         )));
     }
-    if max_level > 5 {
+    if max_level > 20 {
         return Err(invalid(format!(
-            "hfield_max_level must be in 0..=5 (0 = auto), got {max_level}"
+            "hfield_max_level must be in 0..=20 (0 = auto), got {max_level}"
         )));
     }
     if !base_m.is_finite() || base_m < 0.0 {
@@ -573,7 +573,7 @@ pub fn build_raw_region_hfield(
                 format!("invalid geographic HField region: {error}"),
             )
         })?;
-        let level = region.level().min(5) as i32;
+        let level = region.level().min(20) as i32;
         if level < 1 {
             continue;
         }
@@ -609,7 +609,7 @@ pub fn cartesian_hfield_level_at(
     let point = CartesianPoint::new(x_meters, y_meters, 0.0);
     let mut h = base_m;
     for region in regions {
-        let level = region.level().min(max_level).min(5);
+        let level = region.level().min(max_level).min(20);
         if level == 0 {
             continue;
         }
@@ -2293,7 +2293,7 @@ fn apply_landtype_basic_thresholds_from_bins(
     mut audit: Option<&mut ThresholdAudit>,
 ) -> io::Result<usize> {
     let len = field.nlon() * field.nlat();
-    let max_level = target_level.clamp(1, 5);
+    let max_level = target_level.clamp(1, 20);
     if bins.slot_by_hfield.len() != len {
         return Err(invalid(
             "landtype HField bin count does not match the target field".to_string(),
@@ -2539,7 +2539,7 @@ pub fn compose_levelled_hfield(
     }
     let scale = f64::from(1u32 << mother_levels);
     let base_m = options.base_m.unwrap_or(mother_m / scale);
-    let field_max_level = options.max_level.unwrap_or(run_max_level).clamp(1, 5);
+    let field_max_level = options.max_level.unwrap_or(run_max_level).clamp(1, 20);
     let field = compose_spherical_hfield_over_mother(
         regions,
         refine,
@@ -2555,7 +2555,7 @@ pub fn compose_levelled_hfield(
     Ok(LevelledHfield {
         field,
         level_base_m: base_m * scale,
-        max_level: (field_max_level + mother_levels).min(5),
+        max_level: (field_max_level + mother_levels).min(20),
     })
 }
 
@@ -2607,21 +2607,22 @@ pub fn build_composed_hfield_with_report(
     )?;
     record_hfield_phase("regions", &mut phase_started);
     if refine.refine_cal {
+        const MAX_LEVEL: usize = crate::refinement_demand::threshold_support::MAX_THRESHOLD_LEVEL;
         if has_threshold_hfield_sources(refine, mesh_type) {
-            if !(1..=5).contains(&threshold_level) {
+            if !(1..=MAX_LEVEL).contains(&threshold_level) {
                 return Err(invalid(format!(
-                    "threshold_level must be in 1..=5 when thresholds are enabled, got {threshold_level}"
+                    "threshold_level must be in 1..={MAX_LEVEL} when thresholds are enabled, got {threshold_level}"
                 )));
             }
             if let Some(max_level) = options.max_level {
-                if !(1..=5).contains(&max_level) {
+                if !(1..=MAX_LEVEL).contains(&max_level) {
                     return Err(invalid(format!(
-                        "hfield_max_level must be in 1..=5 when thresholds are enabled, got {max_level}"
+                        "hfield_max_level must be in 1..={MAX_LEVEL} when thresholds are enabled, got {max_level}"
                     )));
                 }
             }
         }
-        let outer_cap = options.max_level.unwrap_or(5).min(threshold_level);
+        let outer_cap = options.max_level.unwrap_or(MAX_LEVEL).min(threshold_level);
         let threshold_cap = threshold_level_cap(refine, mesh_type, outer_cap)?;
         let landtype_file = config.and_then(|config| {
             crate::landtype_file_is_real(&config.landtype_file)
@@ -2630,16 +2631,32 @@ pub fn build_composed_hfield_with_report(
         let mut applied = 0usize;
         for level in 1..=threshold_cap {
             let parent_m = base_m / 2f64.powi((level - 1) as i32);
-            let support = evaluate_threshold_support(
+            let support = match evaluate_threshold_support(
                 refine,
                 mesh_type,
                 landtype_file,
                 parent_m,
                 output_domain,
-            )?;
+            ) {
+                Ok(support) => support,
+                Err(err)
+                    if level > 1
+                        && err
+                            .to_string()
+                            .contains("finer than the support lattice allows") =>
+                {
+                    eprintln!(
+                        "earthmesh_cli: warning: stopping threshold evaluation before level {level}: {err}"
+                    );
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let mut level_any_hit = false;
             for criterion in &support.criteria {
                 let active = support.project_hfield(&criterion.hits, options.nlon, options.nlat)?;
                 if active.iter().any(|hit| *hit) {
+                    level_any_hit = true;
                     min_with_bool_matrix(
                         &mut field,
                         &active,
@@ -2657,6 +2674,9 @@ pub fn build_composed_hfield_with_report(
                 applied += 1;
             }
             record_hfield_phase("threshold_support", &mut phase_started);
+            if level > 1 && !level_any_hit {
+                break;
+            }
         }
         if applied > 0 {
             field.limit_gradient(options.g)?;

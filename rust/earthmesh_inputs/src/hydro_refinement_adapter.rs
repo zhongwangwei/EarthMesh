@@ -866,6 +866,7 @@ mod tests {
                 vertices: vec![0, 1, 2, 3, 4, 5],
                 refine_level: Some(0),
                 neighbors: vec![],
+                center: None,
             }],
         };
         let thresholds = earthmesh_quality::QualityThresholds {

@@ -41,9 +41,15 @@ pub enum NominalDemandWidth<'a> {
     },
     /// Region targets resolved to edge lengths.
     ResolvedTargets(&'a dyn ResolvedTargetWidths),
+    /// Analytic conformal Schmidt stretch local scale.
+    SchmidtStretch { focus: [f64; 3], factor: f64 },
 }
 
 impl<'a> NominalDemandWidth<'a> {
+    pub fn schmidt_stretch(focus: [f64; 3], factor: f64) -> Self {
+        Self::SchmidtStretch { focus, factor }
+    }
+
     /// The one producer that ran, if any. Two at once is a pipeline defect:
     /// there would be no single nominal width to deliver.
     pub fn from_producers(
@@ -82,6 +88,9 @@ impl<'a> NominalDemandWidth<'a> {
                     eprintln!("earthmesh_cli: MPAS nominal context unavailable: no resolved region carries a target");
                 }
                 Ok(context)
+            }
+            Self::SchmidtStretch { focus, factor } => {
+                mpas_context_from_schmidt_stretch(mesh, focus, factor, base_nxp).map(Some)
             }
         }
     }
@@ -260,4 +269,50 @@ pub fn mpas_context_from_resolved_targets(
     };
     context.validate(mesh.w_points.len())?;
     Ok(Some(context))
+}
+
+/// Exact analytic local cell-width context for conformal Schmidt stretch runs.
+pub fn mpas_context_from_schmidt_stretch(
+    mesh: &crate::UnstructuredMesh,
+    focus: [f64; 3],
+    factor: f64,
+    base_nxp: usize,
+) -> io::Result<MpasGridfileContext> {
+    if !factor.is_finite() || factor < 1.0 || base_nxp == 0 || i32::try_from(base_nxp).is_err() {
+        return Err(invalid(
+            "Schmidt-stretch MPAS demand requires finite factor >= 1.0 and positive i32 NXP",
+        ));
+    }
+    let first =
+        crate::unstructured_mesh_support::unstructured_w_row_layout(mesh).first_physical_row;
+    if first >= mesh.w_points.len() {
+        return Err(invalid("Schmidt-stretch MPAS demand requires physical W cells"));
+    }
+    let base_width_km = 7680.0 / base_nxp as f64;
+    let mut cellwidth_km = vec![base_width_km * factor; mesh.w_points.len()];
+    let norm = (focus[0] * focus[0] + focus[1] * focus[1] + focus[2] * focus[2]).sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return Err(invalid("Schmidt-stretch focus vector must be non-zero"));
+    }
+    let f = [focus[0] / norm, focus[1] / norm, focus[2] / norm];
+    for (width, point) in cellwidth_km[first..]
+        .iter_mut()
+        .zip(&mesh.w_points[first..])
+    {
+        let lon = point.lon.to_radians();
+        let lat = point.lat.to_radians();
+        let p = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+        let psi = (p[0] * f[0] + p[1] * f[1] + p[2] * f[2])
+            .clamp(-1.0, 1.0)
+            .acos();
+        *width = base_width_km * earthmesh_mesh::schmidt_local_scale(psi, factor);
+    }
+    let step = (factor.log2().ceil().max(0.0) as usize) + 1;
+    MpasGridfileContext::from_producer(
+        mesh,
+        cellwidth_km,
+        base_nxp,
+        step,
+        crate::mpas_gridfile_context::MpasWidthSource::SchmidtStretchV1,
+    )
 }

@@ -181,6 +181,7 @@ impl ProjectConfig {
                 threshold_criteria: Vec::new(),
                 method_c: Default::default(),
                 certified: Default::default(),
+                cvsm: Default::default(),
                 adaptive: None,
                 specified_circle: None,
                 specified_bbox: None,

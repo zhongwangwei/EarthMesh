@@ -71,6 +71,7 @@ pub fn quality_input_from_gridfile_without_neighbors(
                 vertices: idx,
                 refine_level: refine_level_at(&mesh.m_refine_level, mi),
                 neighbors: Vec::new(),
+                center: Some(Point::new(mesh.m_lon[mi], mesh.m_lat[mi])),
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -109,6 +110,7 @@ pub fn quality_input_from_gridfile_hex_without_neighbors(
             vertices,
             refine_level: refine_level_at(&mesh.w_refine_level, wi),
             neighbors: Vec::new(),
+            center: Some(Point::new(mesh.w_lon[wi], mesh.w_lat[wi])),
         })
         .collect::<Vec<_>>();
     if cells.is_empty() {
@@ -162,6 +164,7 @@ pub fn quality_input_from_gridfile_hex_native_without_neighbors(
                 vertices,
                 refine_level: refine_level_at(&mesh.w_refine_level, wi),
                 neighbors: Vec::new(),
+                center: Some(Point::new(mesh.w_lon[wi], mesh.w_lat[wi])),
             })
         })
         .collect::<io::Result<Vec<_>>>()?;

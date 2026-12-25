@@ -15,6 +15,7 @@ pub const HFIELD_QUANTIZED_DEMAND_V1: &str = "method_c_hfield_quantized_w_demand
 const GRIDINIT_UNIFORM_BASE: &str = "gridinit_uniform_base";
 const SPRING_GLOBAL_DISTANCE_LAYERS: &str = "spring_global_distance_layers";
 const CERTIFIED_DELIVERED_LEVELS: &str = "cmrc_delivered_w_levels";
+const SCHMIDT_STRETCH_V1: &str = "schmidt_stretch_v1";
 
 /// Where a mesh's MPAS cell widths came from, as the gridfile records it in
 /// `earthmesh_mpas_cellwidth_source`.
@@ -38,6 +39,8 @@ pub enum MpasWidthSource {
     LeppResolvedRegionDemandV1,
     /// CMRC's delivered W levels.
     CertifiedDeliveredLevels,
+    /// Analytic conformal Schmidt stretch local scale.
+    SchmidtStretchV1,
     /// A source this version does not produce, kept as recorded.
     Recorded(String),
 }
@@ -51,6 +54,7 @@ impl MpasWidthSource {
             ADAPTIVE_REGION_PASS_DEMAND_V1 => Self::AdaptiveRegionPassDemandV1,
             LEPP_RESOLVED_REGION_DEMAND_V1 => Self::LeppResolvedRegionDemandV1,
             CERTIFIED_DELIVERED_LEVELS => Self::CertifiedDeliveredLevels,
+            SCHMIDT_STRETCH_V1 => Self::SchmidtStretchV1,
             other => Self::Recorded(other.to_string()),
         }
     }
@@ -63,6 +67,7 @@ impl MpasWidthSource {
             Self::AdaptiveRegionPassDemandV1 => ADAPTIVE_REGION_PASS_DEMAND_V1,
             Self::LeppResolvedRegionDemandV1 => LEPP_RESOLVED_REGION_DEMAND_V1,
             Self::CertifiedDeliveredLevels => CERTIFIED_DELIVERED_LEVELS,
+            Self::SchmidtStretchV1 => SCHMIDT_STRETCH_V1,
             Self::Recorded(text) => text,
         }
     }
@@ -198,8 +203,22 @@ impl MpasGridfileContext {
     }
 
     pub fn write_delivery_provenance(&self, path: &Path) -> io::Result<()> {
+        let is_classic = {
+            use std::io::Read;
+            let mut magic = [0u8; 3];
+            std::fs::File::open(path)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok()
+                && &magic == b"CDF"
+        };
         let mut file = netcdf::append(path).map_err(netcdf_to_io_error)?;
+        if is_classic {
+            file.redef().map_err(netcdf_to_io_error)?;
+        }
         self.write_delivery_provenance_to_open_file(&mut file)?;
+        if is_classic {
+            file.enddef().map_err(netcdf_to_io_error)?;
+        }
         file.close().map_err(netcdf_to_io_error)
     }
 

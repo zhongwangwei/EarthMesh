@@ -243,23 +243,6 @@ pub fn one_to_n_i32(n: usize, name: &str) -> io::Result<Vec<i32>> {
         .collect()
 }
 
-pub(crate) fn write_one_to_n_i32_chunked(
-    file: &mut netcdf::FileMut,
-    name: &str,
-    dim: &str,
-    n: usize,
-) -> io::Result<()> {
-    usize_to_i32(name, n)?;
-    let mut var = file
-        .add_variable::<i32>(name, &[dim])
-        .map_err(netcdf_to_io_error)?;
-    if n == 0 {
-        return Ok(());
-    }
-    enable_nofill(&mut var);
-    put_one_to_n_i32_chunked(&mut var, n)
-}
-
 pub fn write_f64_1d(
     file: &mut netcdf::FileMut,
     name: &str,

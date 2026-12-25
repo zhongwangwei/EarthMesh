@@ -128,15 +128,19 @@ impl ProjectConfig {
         self.validate_certified_merge()?;
         self.validate_backend_serves_refinement_route()?;
         self.validate_certified_delivery_matches_target_cell()?;
+        self.validate_cvsm_options()?;
         self.validate_icon_refinement_on_closed_sphere()?;
         self.validate_icon_nest_target()?;
         self.validate_statistical_refinement_route()?;
         self.quality.validate()?;
         if self.quality.quality_policy == QualityPolicy::DomainExport
-            && self.refinement.backend != crate::RefinementBackend::Certified
+            && !matches!(
+                self.refinement.backend,
+                crate::RefinementBackend::Certified | crate::RefinementBackend::Cvsm
+            )
         {
             return Err(
-                "quality quality_policy=domain_export requires refinement.backend=certified"
+                "quality quality_policy=domain_export requires refinement.backend=certified or cvsm"
                     .to_string(),
             );
         }
@@ -165,7 +169,12 @@ impl ProjectConfig {
             }
         }
         self.validate_certified_regional_admission()?;
-        self.expert.validate()?;
+        let expert_max_level = if self.refinement.backend == crate::RefinementBackend::Cvsm {
+            self.refinement.cvsm.maximum_level
+        } else {
+            METHOD_C_MAX_AUTO_REFINE_LEVEL
+        };
+        self.expert.validate(expert_max_level)?;
         self.validate_expert_refinement_levels()?;
         if let Some(hydro_coast) = &self.hydro_coast {
             hydro_coast.validate()?;
@@ -191,6 +200,19 @@ impl ProjectConfig {
                 return Err("delivery colm_mesh requires target.model_format=CoLM".to_string());
             }
         }
+        if self.delivery.mpas_netcdf_format.is_some()
+            && !matches!(
+                self.target.model_format,
+                crate::ModelFormat::Mpas
+                    | crate::ModelFormat::MpasOcean
+                    | crate::ModelFormat::MpasSimple
+            )
+        {
+            return Err(
+                "delivery mpas_netcdf_format requires target.model_format=Mpas, MpasOcean, or MpasSimple"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 
@@ -210,6 +232,8 @@ impl ProjectConfig {
         let grades = self.refinement.enabled
             && self.refinement.backend != RefinementBackend::Stretch
             && self.refinement.backend != RefinementBackend::IconNest
+            && !(self.refinement.backend == RefinementBackend::Cvsm
+                && self.refinement.cvsm.allow_heptagons != Some(true))
             && !(self.refinement.backend == RefinementBackend::Certified
                 && matches!(
                     self.refinement.certified.mode,
@@ -223,7 +247,7 @@ impl ProjectConfig {
             && self.expected_euler_characteristic() == Some(2)
         {
             return Err(
-                "target.model_format=Icon cannot be refined on a closed global mesh by inserting cells: ICON allows at most 6 edges per vertex, which on a closed sphere leaves room for only the 12 icosahedral pentagons, while every local refinement adds paired degree-5/degree-7 vertices. Use refinement.backend=IconNest, which keeps the global grid and refines in ICON nests (separate grids of bisected parent triangles), or Stretch, which keeps the icosahedral grid and moves its vertices toward the demand (finer there, coarser elsewhere), or Certified with certified.mode=stretched_mother or equidistributed_mother, which move the vertices of a certified mother; or set refinement.enabled=false; or choose another model_format (the refined EarthMesh gridfile is written for every format)"
+                "target.model_format=Icon cannot be refined on a closed global mesh by inserting cells: ICON allows at most 6 edges per vertex, which on a closed sphere leaves room for only the 12 icosahedral pentagons, while every local refinement adds paired degree-5/degree-7 vertices. Use refinement.backend=IconNest, which keeps the global grid and refines in ICON nests (separate grids of bisected parent triangles), or Stretch, which keeps the icosahedral grid and moves its vertices toward the demand (finer there, coarser elsewhere), or Cvsm (with allow_heptagons=false or auto), or Certified with certified.mode=stretched_mother or equidistributed_mother; or set refinement.enabled=false; or choose another model_format (the refined EarthMesh gridfile is written for every format)"
                     .to_string(),
             );
         }
@@ -272,16 +296,24 @@ impl ProjectConfig {
         // 11.116); these two move the vertices of a closed sphere, for a
         // global ICON grid.
         if let mode @ (crate::CertifiedMode::StretchedMother
-        | crate::CertifiedMode::EquidistributedMother) = self.refinement.certified.mode
+        | crate::CertifiedMode::EquidistributedMother
+        | crate::CertifiedMode::DensityScvt) = self.refinement.certified.mode
         {
-            return Err(format!(
-                "CMRC mode {} moves the vertices of a closed sphere for a global grid; a \
-                 regional domain is built as its region, with mode reverse_coarsening or \
-                 safe_mother_only",
-                match mode {
-                    crate::CertifiedMode::StretchedMother => "stretched_mother",
-                    _ => "equidistributed_mother",
+            let (name, reason) = match mode {
+                crate::CertifiedMode::StretchedMother => (
+                    "stretched_mother",
+                    "moves the vertices of a closed sphere for a global grid",
+                ),
+                crate::CertifiedMode::DensityScvt => {
+                    ("density_scvt", "builds a closed global sphere")
                 }
+                _ => (
+                    "equidistributed_mother",
+                    "moves the vertices of a closed sphere for a global grid",
+                ),
+            };
+            return Err(format!(
+                "CMRC mode {name} {reason}; a regional domain is built as its region, with mode reverse_coarsening or safe_mother_only"
             ));
         }
         if self.target.kind == MeshDomainKind::Coupled {
@@ -301,6 +333,64 @@ impl ProjectConfig {
                     .to_string(),
             )
         }
+    }
+
+    fn validate_cvsm_options(&self) -> Result<(), String> {
+        if self.refinement.backend != RefinementBackend::Cvsm {
+            return Ok(());
+        }
+        let cvsm = &self.refinement.cvsm;
+        if cvsm.maximum_cells == 0 {
+            return Err("refinement.cvsm.maximum_cells must be positive".to_string());
+        }
+        if cvsm.gradation_rings_per_level == 0 {
+            return Err(
+                "refinement.cvsm.gradation_rings_per_level must be positive".to_string()
+            );
+        }
+        match (cvsm.delivery, self.target.cell) {
+            (crate::CertifiedDeliveryMode::Tri, MeshCellKind::Hex)
+            | (crate::CertifiedDeliveryMode::Hex, MeshCellKind::Tri) => {
+                return Err(
+                    "CVSM delivery must match target.cell unless delivery=coupled".to_string()
+                );
+            }
+            _ => {}
+        }
+        let fixed_topology = self.target.model_format.spec().forbids_5_7_pairs
+            && self.expected_euler_characteristic() == Some(2);
+        if fixed_topology && cvsm.allow_heptagons == Some(true) {
+            return Err(
+                "CVSM allow_heptagons=true is incompatible with a closed global target that forbids 5-7 defect pairs (such as ICON); set allow_heptagons to false or auto"
+                    .to_string(),
+            );
+        }
+        let effective_heptagons = if fixed_topology {
+            false
+        } else {
+            cvsm.allow_heptagons.unwrap_or(true)
+        };
+        if !cvsm.uniform_only && effective_heptagons && cvsm.allow_far_side_coarsening {
+            return Err(
+                "CVSM allow_far_side_coarsening=true applies only to zero-heptagon conformal stretching; set allow_heptagons=false or allow_far_side_coarsening=false"
+                    .to_string(),
+            );
+        }
+        if let DomainConfig::Regional { .. } = &self.domain {
+            if self.target.kind == MeshDomainKind::Coupled {
+                return Err(
+                    "CVSM regional cut-out delivery does not support coupled targets; deliver land/ocean regions separately"
+                        .to_string(),
+                );
+            }
+            if self.target.kind == MeshDomainKind::Ocean && self.target.cell != MeshCellKind::Tri {
+                return Err(
+                    "CVSM regional ocean cut-out delivery supports only TRI domains; HEX regional ocean regions are rejected before run"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn validate_data_layers(&self) -> Result<(), String> {
@@ -415,6 +505,8 @@ impl ProjectConfig {
         if self.has_specified_refinement_source()
             || self.has_calculated_refinement_source()
             || self.has_certified_merge_requirement()
+            || (self.refinement.backend == RefinementBackend::Cvsm
+                && self.refinement.cvsm.uniform_only)
         {
             Ok(())
         } else if self.has_active_hydro_refinement() && !self.refinement.threshold_enabled {
@@ -448,6 +540,12 @@ impl ProjectConfig {
                     .to_string(),
             );
         }
+        if self.refinement.backend == crate::RefinementBackend::Cvsm && wants_adaptive {
+            return Err(
+                "refinement.backend cvsm does not consume the &adaptive point-and-radius route; use threshold or named requirement sources, or turn refinement.adaptive off"
+                    .to_string(),
+            );
+        }
         if !wants_hfield {
             return Ok(());
         }
@@ -468,6 +566,10 @@ impl ProjectConfig {
             | crate::RefinementBackend::IconNest => Ok(()),
             crate::RefinementBackend::Certified => Err(
                 "refinement.backend certified does not consume the Method-C h-field route; use threshold or named requirement sources, or turn refinement.hfield off"
+                    .to_string(),
+            ),
+            crate::RefinementBackend::Cvsm => Err(
+                "refinement.backend cvsm does not consume the Method-C h-field route; use threshold or named requirement sources, or turn refinement.hfield off"
                     .to_string(),
             ),
         }
@@ -600,7 +702,7 @@ impl ProjectConfig {
             .as_ref()
             .is_none_or(|recipe| recipe.enabled);
         let supported = match self.refinement.backend {
-            crate::RefinementBackend::Certified => true,
+            crate::RefinementBackend::Certified | crate::RefinementBackend::Cvsm => true,
             crate::RefinementBackend::MethodC
                 if self.refinement.method_c.algorithm == MethodCAlgorithm::Canonical =>
             {
@@ -934,6 +1036,9 @@ impl RefinementRecipe {
         }
         if let Some(hfield) = &self.hfield {
             hfield.validate()?;
+            if self.backend != crate::RefinementBackend::Cvsm && hfield.enabled && hfield.max_level > 5 {
+                return Err("h-field max_level must be in 0..=5".to_string());
+            }
         }
         if let Some(adaptive) = &self.adaptive {
             if adaptive.max_level > METHOD_C_MAX_AUTO_REFINE_LEVEL {
@@ -960,10 +1065,25 @@ impl RefinementRecipe {
         if self.backend == crate::RefinementBackend::Certified && self.certified.merge.is_some() {
             return Ok(());
         }
+        // CVSM uniform_only builds a level-0 uniform sphere with no refinement passes.
+        if self.backend == crate::RefinementBackend::Cvsm && self.cvsm.uniform_only {
+            return Ok(());
+        }
         if self.max_passes == 0 {
             return Err("refinement max_passes must be > 0 when refinement is enabled".to_string());
         }
-        if self.max_passes > METHOD_C_MAX_AUTO_REFINE_LEVEL {
+        let max_allowed = if self.backend == crate::RefinementBackend::Cvsm {
+            self.cvsm.maximum_level
+        } else {
+            METHOD_C_MAX_AUTO_REFINE_LEVEL
+        };
+        if self.max_passes > max_allowed {
+            if self.backend == crate::RefinementBackend::Cvsm {
+                return Err(format!(
+                    "CVSM refinement max_passes ({}) must be <= cvsm.maximum_level ({})",
+                    self.max_passes, self.cvsm.maximum_level
+                ));
+            }
             return Err(format!(
                 "refinement max_passes must be <= {METHOD_C_MAX_AUTO_REFINE_LEVEL}"
             ));
@@ -1072,8 +1192,8 @@ impl HfieldRefinementRecipe {
         if !self.g.is_finite() || self.g <= 0.0 {
             return Err("h-field gradation g must be positive".to_string());
         }
-        if self.max_level > 5 {
-            return Err("h-field max_level must be in 0..=5".to_string());
+        if self.max_level > 20 {
+            return Err("h-field max_level must be in 0..=20".to_string());
         }
         if matches!(self.base_m, Some(base) if !base.is_finite() || base <= 0.0) {
             return Err("h-field base_m must be positive when set".to_string());
@@ -1183,7 +1303,7 @@ impl MeshTargetConfig {
 }
 
 impl ExpertOverrides {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, max_refine_level_u8: u8) -> Result<(), String> {
         if matches!(self.nxp, Some(n) if n <= 0) {
             return Err("expert nxp override must be > 0".to_string());
         }
@@ -1196,15 +1316,15 @@ impl ExpertOverrides {
         if matches!(self.niter_refine, Some(n) if n <= 0) {
             return Err("expert niter_refine override must be > 0".to_string());
         }
-        let max_refine_level = i32::from(METHOD_C_MAX_AUTO_REFINE_LEVEL);
+        let max_refine_level = i32::from(max_refine_level_u8);
         if matches!(self.max_iter_spc, Some(n) if !(0..=max_refine_level).contains(&n)) {
             return Err(format!(
-                "expert max_iter_spc override must be between 0 and {METHOD_C_MAX_AUTO_REFINE_LEVEL}"
+                "expert max_iter_spc override must be between 0 and {max_refine_level_u8}"
             ));
         }
         if matches!(self.max_iter_cal, Some(n) if !(0..=max_refine_level).contains(&n)) {
             return Err(format!(
-                "expert max_iter_cal override must be between 0 and {METHOD_C_MAX_AUTO_REFINE_LEVEL}"
+                "expert max_iter_cal override must be between 0 and {max_refine_level_u8}"
             ));
         }
         if matches!(self.regional_mother_levels, Some(n) if n > METHOD_C_MAX_AUTO_REFINE_LEVEL) {
