@@ -66,7 +66,7 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
         ),
         None => None,
     };
-    let (thresholds, on_violation) = match &quality_cfg_text {
+    let (mut thresholds, on_violation) = match &quality_cfg_text {
         Some(p) => {
             let q = earthmesh_core::QualityNamelist::from_quality_namelist(p)?;
             (
@@ -79,6 +79,20 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
             "warn".to_string(),
         ),
     };
+    let boundary_wall_vertices = if kind == "tri" {
+        earthmesh_cli::obc_boundary_io::read_gridfile_boundary_wall_mask(
+            &gridfile,
+            input.vertices.len(),
+        )
+        .map_err(|err| format!("read boundary wall mask: {err}"))?
+    } else {
+        None
+    };
+    if boundary_wall_vertices.is_some() {
+        thresholds
+            .boundary_triangle_angle_window_deg
+            .get_or_insert(earthmesh_quality::BOUNDARY_SNAPPED_TRIANGLE_ANGLE_WINDOW_DEG);
+    }
     if on_violation.eq_ignore_ascii_case("auto_refine") {
         return Err(
             "on_violation=auto_refine requires `mkgrd.x --project <project.yaml>` so EarthMesh can change refinement and rerun; standalone --mesh-quality is read-only"
@@ -86,7 +100,14 @@ pub(crate) fn run_mesh_quality(args: impl Iterator<Item = String>) -> Result<(),
         );
     }
 
-    let mut report = earthmesh_quality::compute(&input, &thresholds);
+    let mut report = earthmesh_quality::compute_with_options(
+        &input,
+        &thresholds,
+        earthmesh_quality::QualityComputationOptions {
+            boundary_wall_vertices,
+            ..Default::default()
+        },
+    );
     if land_surface {
         apply_land_surface_island_policy(&mut report);
     }

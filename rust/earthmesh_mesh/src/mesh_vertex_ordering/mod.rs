@@ -127,3 +127,64 @@ pub fn next_ccw_edge_candidate_slot(
 
     best_slot
 }
+
+/// Full-circle `[0, 2*PI)` CCW angle variant of [`next_ccw_edge_candidate_slot`].
+/// Handles reflex gaps `>= 180°` where no candidate lies strictly in `(0, PI)`.
+pub(crate) fn next_ccw_edge_candidate_slot_full_circle(
+    vertex: CartesianPoint,
+    canonical_edge: CartesianPoint,
+    candidate_edges: &[CartesianPoint],
+) -> Option<usize> {
+    let normal_mag = magnitude(vertex);
+    if !normal_mag.is_finite() || normal_mag <= 1.0e-15 {
+        return None;
+    }
+    let n_hat = CartesianPoint::new(
+        vertex.x / normal_mag,
+        vertex.y / normal_mag,
+        vertex.z / normal_mag,
+    );
+    let canon_vec = vector_between(vertex, canonical_edge);
+    let canon_dot_n = dot(canon_vec, n_hat);
+    let e1_raw = CartesianPoint::new(
+        canon_vec.x - n_hat.x * canon_dot_n,
+        canon_vec.y - n_hat.y * canon_dot_n,
+        canon_vec.z - n_hat.z * canon_dot_n,
+    );
+    let e1_mag = magnitude(e1_raw);
+    if !e1_mag.is_finite() || e1_mag <= 1.0e-15 {
+        return None;
+    }
+    let e1 = CartesianPoint::new(e1_raw.x / e1_mag, e1_raw.y / e1_mag, e1_raw.z / e1_mag);
+    let e2 = cross(n_hat, e1);
+
+    let mut min_angle = std::f64::consts::TAU;
+    let mut best_slot = None;
+    for (slot, candidate_edge) in candidate_edges.iter().copied().enumerate() {
+        let cand_vec = vector_between(vertex, candidate_edge);
+        let cand_dot_n = dot(cand_vec, n_hat);
+        let cand_t = CartesianPoint::new(
+            cand_vec.x - n_hat.x * cand_dot_n,
+            cand_vec.y - n_hat.y * cand_dot_n,
+            cand_vec.z - n_hat.z * cand_dot_n,
+        );
+        let cand_t_mag = magnitude(cand_t);
+        if !cand_t_mag.is_finite() || cand_t_mag <= 1.0e-15 {
+            continue;
+        }
+        let x = dot(cand_t, e1);
+        let y = dot(cand_t, e2);
+        if x > 0.0 && y.abs() <= 1.0e-15 * cand_t_mag {
+            continue;
+        }
+        let mut angle = y.atan2(x);
+        if angle <= 0.0 {
+            angle += std::f64::consts::TAU;
+        }
+        if angle < min_angle {
+            min_angle = angle;
+            best_slot = Some(slot);
+        }
+    }
+    best_slot
+}

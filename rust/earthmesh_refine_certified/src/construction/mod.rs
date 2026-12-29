@@ -106,6 +106,9 @@ pub struct CertifiedConstruction<R = ()> {
     pub final_cell_requirements: Option<crate::FinalCellRequirementCertificate>,
     pub delivered_level: usize,
     pub delivered_levels: Vec<usize>,
+    /// True area-measured levels before display-only isolated-peak suppression
+    /// (populated by `density_scvt` so MPAS cell widths reflect real geometry).
+    pub geometric_levels: Option<Vec<usize>>,
     pub coarsening_strategy: &'static str,
     pub initial_subdivision: usize,
     pub final_subdivision: usize,
@@ -258,6 +261,7 @@ fn build_density_scvt_construction<R>(
         final_cell_requirements: Some(built.final_requirements),
         delivered_level: built.delivered_levels.iter().copied().max().unwrap_or(0),
         delivered_levels: built.delivered_levels,
+        geometric_levels: Some(built.geometric_levels),
         coarsening_strategy: "density_scvt",
         initial_subdivision: base_nxp,
         final_subdivision: base_nxp,
@@ -312,6 +316,7 @@ fn build_adapted_mother_construction<R>(
         final_cell_requirements: Some(adapted.final_requirements),
         delivered_level: adapted.delivered_levels.iter().copied().max().unwrap_or(0),
         delivered_levels: adapted.delivered_levels,
+        geometric_levels: None,
         coarsening_strategy: adapted.strategy,
         initial_subdivision: adapted.subdivision,
         final_subdivision: adapted.subdivision,
@@ -331,23 +336,34 @@ fn build_adapted_mother_construction<R>(
     })
 }
 
-fn build_safe_mother_construction<R>(
+fn build_optimized_safe_mother_construction<R>(
     base_nxp: usize,
     chosen_level: usize,
     options: &CertifiedRunOptions,
     budget: usize,
 ) -> io::Result<CertifiedConstruction<R>> {
     let subdivision = certified_subdivision(base_nxp, chosen_level)?;
-    let mut config = crate::CertifiedConfig::mother_only(subdivision);
-    config.angle_contract = options.angle_contract;
-    config.max_cells = Some(budget);
-    config.grading_ring_width = options.gradation_rings_per_level;
-    config.delivery = match options.delivery {
-        CertifiedDelivery::Tri => crate::DeliveryMode::Triangular,
-        CertifiedDelivery::Hex => crate::DeliveryMode::Voronoi,
-        CertifiedDelivery::Coupled => crate::DeliveryMode::Coupled,
-    };
-    let geometry = match crate::generate_certified_mother_grid(&config) {
+    let required_cells = crate::mother_grid::mother_cell_count(subdivision).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mother subdivision count overflows usize or is zero",
+        )
+    })?;
+    if required_cells > budget {
+        return Err(certified_outcome_error(
+            crate::CertifiedMeshOutcome::CellBudgetInsufficient {
+                required_cells,
+                budget,
+            },
+        ));
+    }
+    let mother = crate::mother_grid::MotherGrid::generate_optimized_with(
+        subdivision,
+        options.uniform_objective,
+        options.icosahedron_orientation,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let geometry = match crate::certify_mother_grid_with_contract(mother, options.angle_contract) {
         crate::CertifiedMeshOutcome::GeometryCertified(mesh) => mesh,
         other => return Err(certified_outcome_error(other)),
     };
@@ -365,6 +381,7 @@ fn build_safe_mother_construction<R>(
         final_cell_requirements: None,
         delivered_level: chosen_level,
         delivered_levels: vec![chosen_level; cell_count],
+        geometric_levels: None,
         coarsening_strategy: "none",
         initial_subdivision: subdivision,
         final_subdivision: subdivision,
@@ -398,6 +415,15 @@ pub fn build_cvsm_construction<R>(
     max_tris: usize,
     fixed_topology: bool,
 ) -> io::Result<CertifiedConstruction<R>> {
+    if chosen_level > options.maximum_level {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "CVSM requested level {chosen_level} exceeds configured maximum_level {}",
+                options.maximum_level
+            ),
+        ));
+    }
     if fixed_topology && options.allow_heptagons == Some(true) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -491,7 +517,12 @@ pub fn build_cvsm_construction<R>(
                      uniform certified safe mother. {}",
                     reasons.join("; ")
                 );
-                return build_safe_mother_construction(base_nxp, chosen_level, &cert_opts, budget);
+                return build_optimized_safe_mother_construction(
+                    base_nxp,
+                    chosen_level,
+                    &cert_opts,
+                    budget,
+                );
             }
         }
     }
@@ -524,6 +555,22 @@ pub fn build_certified_construction<R>(
     lattice: Option<&crate::requirement::heterogeneity::HeterogeneityField>,
 ) -> io::Result<CertifiedConstruction<R>> {
     let budget = options.maximum_cells.min(max_tris);
+    let mixed_requirement = chosen_level > 0
+        && raster_requirements
+            .levels()
+            .iter()
+            .any(|&level| level < chosen_level);
+    // Both regional lattice merges and mixed raster coarsening run elastic
+    // transitions that can introduce 5/7 pairs. A complete global rebuild cannot.
+    if fixed_topology
+        && ((options.mode == CertifiedMode::ReverseCoarsening && mixed_requirement)
+            || (lattice.is_some() && chosen_level > 0))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CMRC mixed reverse_coarsening can introduce 5-7 defect pairs and is incompatible with fixed_topology=true",
+        ));
+    }
     // A run with a delivery domain is built as its region and published as
     // it; only a global run builds the whole sphere (guide 11.116). What
     // cannot be built as a region is refused, never rebuilt whole.
@@ -569,11 +616,6 @@ pub fn build_certified_construction<R>(
             "CMRC merge criteria need a regional domain",
         ));
     }
-    let mixed_requirement = chosen_level > 0
-        && raster_requirements
-            .levels()
-            .iter()
-            .any(|&level| level < chosen_level);
     // Moved mothers: the vertices of a certified mother move toward the
     // demand, the connectivity stays, so no heptagon appears.
     // Both `options.maximum_cells` and `max_tris` count triangles (~2V), while
@@ -581,6 +623,12 @@ pub fn build_certified_construction<R>(
     // Voronoi cells V (= F / 2 + 2).
     let moved_cell_budget = moved_cell_budget(budget);
     if options.mode == CertifiedMode::DensityScvt {
+        if fixed_topology {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CMRC mode density_scvt introduces 5-7 defect pairs and is incompatible with fixed_topology=true",
+            ));
+        }
         refuse_local_update(local_update, "density_scvt")?;
         return build_density_scvt_construction(
             base_nxp,
@@ -661,7 +709,7 @@ pub fn build_certified_construction<R>(
             | CertifiedMode::EquidistributedMother
     ) {
         refuse_local_update(local_update, "a safe mother")?;
-        return build_safe_mother_construction(base_nxp, chosen_level, options, budget);
+        return build_optimized_safe_mother_construction(base_nxp, chosen_level, options, budget);
     }
 
     if mixed_requirement {
@@ -749,6 +797,7 @@ pub fn build_certified_construction<R>(
             Ok(CertifiedConstruction {
                 pentagons: certified_mother_pentagons(mesh.primal())?,
                 delivered_levels: vec![chosen_level; mesh.primal().active_vertex_slots().count()],
+                geometric_levels: None,
                 coarsening_strategy: "complete_global_hierarchy_2_to_1",
                 geometry: mesh,
                 remap,
@@ -802,6 +851,7 @@ pub fn build_certified_construction<R>(
                 final_cell_requirements: None,
                 delivered_level: initial_level,
                 delivered_levels: vec![initial_level; cell_count],
+                geometric_levels: None,
                 coarsening_strategy: "retained_fine_mother_after_budget_exhaustion",
                 initial_subdivision,
                 final_subdivision: initial_subdivision,
@@ -1081,15 +1131,16 @@ fn domain_caps(domain: &GridRegion) -> Vec<([f64; 3], f64)> {
         return vec![([0.0, 0.0, 1.0], std::f64::consts::PI)];
     };
     let (south, north) = (bounds.south.max(-90.0), bounds.north.min(90.0));
-    // Caps about either pole hold any band; a box clear of the poles and
-    // narrower than the globe is held by the cap about its centre through
-    // its farthest corner (distance from the centre grows along both its
-    // parallels and its meridians towards the corners).
+    // Caps about either pole hold any band; a box clear of the poles and at
+    // most 180 deg wide is held by the cap about its centre through its
+    // farthest corner (for width > 180 deg, meridian interior points near the
+    // equator can lie farther from the centre than any corner, so only the
+    // pole caps are safe).
     let mut caps = vec![
         ([0.0, 0.0, 1.0], (90.0 - south).to_radians()),
         ([0.0, 0.0, -1.0], (90.0 + north).to_radians()),
     ];
-    if bounds.width < 360.0 && south > -90.0 && north < 90.0 {
+    if bounds.width <= 180.0 && south > -90.0 && north < 90.0 {
         let centre = unit_lon_lat(bounds.west + bounds.width / 2.0, (south + north) / 2.0);
         let east = bounds.west + bounds.width;
         let radius = [
@@ -1606,6 +1657,7 @@ fn build_region_certified_construction<R>(
         Ok(CertifiedConstruction {
             delivered_level: delivered_levels.iter().copied().max().unwrap_or(0),
             delivered_levels,
+            geometric_levels: None,
             coarsening_strategy: if report.is_some() {
                 "elastic_component_epochs"
             } else {
@@ -2265,6 +2317,7 @@ fn build_mixed_certified_construction_impl<R>(
     Ok(CertifiedConstruction {
         delivered_level: delivered_levels.iter().copied().max().unwrap_or(0),
         delivered_levels,
+        geometric_levels: None,
         coarsening_strategy: "elastic_component_epochs",
         pentagons,
         initial_subdivision,
@@ -2797,6 +2850,7 @@ fn build_global_on_demand_mixed_construction<R>(
             .max()
             .unwrap_or(0),
         delivered_levels: assembled.delivered_levels,
+        geometric_levels: None,
         coarsening_strategy: "elastic_component_epochs",
         pentagons,
         initial_subdivision,
@@ -3214,5 +3268,201 @@ mod tests {
         assert_eq!(parse_proc_status_kib(sample, "VmRSS:"), Some(32_768));
         assert_eq!(parse_proc_status_kib(sample, "VmHWM:"), Some(65_536));
         assert_eq!(parse_proc_status_kib(sample, "Missing:"), None);
+    }
+
+    #[test]
+    fn domain_caps_skips_center_cap_for_wide_bbox() {
+        let wide = GridRegion::Bbox {
+            west: -130.0,
+            east: 130.0,
+            south: -20.0,
+            north: 20.0,
+        };
+        let caps = domain_caps(&wide);
+        // Should not add a center cap centered at (lon=0, lat=0) covering only part of a >180° bbox.
+        let center_unit = [1.0, 0.0, 0.0];
+        let has_center = caps.iter().any(|(u, _)| {
+            (u[0] - center_unit[0]).abs() < 1e-6
+                && (u[1] - center_unit[1]).abs() < 1e-6
+                && (u[2] - center_unit[2]).abs() < 1e-6
+        });
+        assert!(
+            !has_center,
+            "wide >180° bbox must not emit a spurious center cap: {caps:?}"
+        );
+    }
+
+    #[test]
+    fn build_cvsm_construction_rejects_level_above_maximum_level() {
+        let raster = crate::RasterLevelField::new(4, 2, vec![0usize; 8]).expect("raster");
+        let opts = CvsmRunOptions {
+            maximum_level: 2,
+            ..CvsmRunOptions::default()
+        };
+        let err = match build_cvsm_construction::<()>(8, 3, &opts, &raster, 100_000, false) {
+            Ok(_) => panic!("chosen_level > maximum_level must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("exceeds configured maximum_level"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cmrc_safe_mother_and_fallbacks_preserve_orientation_and_objective() {
+        use earthmesh_mesh::IcosahedronOrientation::{Canonical, PoleAligned};
+        use earthmesh_mesh::UniformMeshObjective::{Balanced, HarmonicDualOrthogonal};
+
+        // A global level-one demand cannot be served by a coarser moved mother.
+        let raster = crate::RasterLevelField::new(4, 2, vec![1; 8]).unwrap();
+        let fingerprints = [
+            (PoleAligned, HarmonicDualOrthogonal),
+            (PoleAligned, Balanced),
+            (Canonical, HarmonicDualOrthogonal),
+        ]
+        .map(|(orientation, objective)| {
+            let reference =
+                crate::MotherGrid::generate_optimized_with(8, objective, orientation).unwrap();
+            let expected = crate::mesh_fingerprint(&reference.mesh);
+            for mode in [
+                CertifiedMode::SafeMotherOnly,
+                CertifiedMode::StretchedMother,
+                CertifiedMode::EquidistributedMother,
+            ] {
+                let options = CertifiedRunOptions {
+                    mode,
+                    icosahedron_orientation: orientation,
+                    uniform_objective: objective,
+                    ..Default::default()
+                };
+                let built = build_certified_construction::<()>(
+                    4, 1, &options, &raster, 1280, None, true, None, None,
+                )
+                .unwrap();
+                assert_eq!(built.coarsening_strategy, "none", "{mode:?}");
+                let mesh = built.geometry.primal();
+                assert_eq!(
+                    crate::mesh_fingerprint(mesh),
+                    expected,
+                    "{mode:?} {orientation:?} {objective:?}"
+                );
+                let north_pole = built
+                    .pentagons
+                    .iter()
+                    .any(|&v| (mesh.vertices()[v].z / mesh.sphere_radius() - 1.0).abs() < 1e-12);
+                assert_eq!(north_pole, orientation == PoleAligned, "{mode:?}");
+            }
+            expected
+        });
+        if std::env::var_os("EARTHMESH_UNIFORM_OPTIMIZER").is_none() {
+            assert_ne!(
+                fingerprints[0], fingerprints[1],
+                "objectives must be distinct"
+            );
+        }
+    }
+
+    #[test]
+    fn cvsm_zero_defect_fallback_preserves_orientation_and_objective() {
+        let raster = crate::RasterLevelField::new(4, 2, vec![1usize; 8]).expect("raster");
+        let pole_opts = CvsmRunOptions {
+            icosahedron_orientation: earthmesh_mesh::IcosahedronOrientation::PoleAligned,
+            uniform_objective: earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal,
+            allow_heptagons: Some(false),
+            ..Default::default()
+        };
+        let canon_opts = CvsmRunOptions {
+            icosahedron_orientation: earthmesh_mesh::IcosahedronOrientation::Canonical,
+            uniform_objective: earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal,
+            allow_heptagons: Some(false),
+            ..Default::default()
+        };
+        let pole = build_cvsm_construction::<()>(2, 1, &pole_opts, &raster, 9_999, true)
+            .expect("pole-aligned fallback");
+        let canon = build_cvsm_construction::<()>(2, 1, &canon_opts, &raster, 9_999, true)
+            .expect("canonical fallback");
+        let pole_grid = pole.geometry.primal();
+        let max_phi = pole
+            .pentagons
+            .iter()
+            .map(|&v| {
+                (pole_grid.vertices()[v].z / pole_grid.sphere_radius())
+                    .clamp(-1.0, 1.0)
+                    .asin()
+                    .to_degrees()
+            })
+            .fold(-90.0_f64, f64::max);
+        assert!(
+            max_phi > 89.0,
+            "PoleAligned fallback must keep pentagon at north pole, got {max_phi}"
+        );
+        assert_ne!(
+            crate::mesh_fingerprint(pole_grid),
+            crate::mesh_fingerprint(canon.geometry.primal()),
+            "PoleAligned and Canonical fallbacks must not collapse to the same mesh"
+        );
+    }
+
+    #[test]
+    fn mixed_reverse_coarsening_rejects_fixed_topology() {
+        let mut levels = vec![0; 32 * 16];
+        levels[8 * 32 + 16] = 2;
+        let raster = crate::RasterLevelField::new(32, 16, levels).unwrap();
+        let opts = CertifiedRunOptions {
+            mode: CertifiedMode::ReverseCoarsening,
+            gradation_rings_per_level: 1,
+            search_budget: 1000,
+            uniform_objective: earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal,
+            ..Default::default()
+        };
+        let region = GridRegion::Circle {
+            lon: 0.0,
+            lat: 0.0,
+            radius_km: 1200.0,
+        };
+        for domain in [None, Some(&region)] {
+            let err = build_certified_construction::<()>(
+                1, 2, &opts, &raster, 400, None, true, domain, None,
+            )
+            .err()
+            .expect("mixed coarsening can create degree-seven vertices");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("fixed_topology"), "{err}");
+        }
+    }
+
+    #[test]
+    fn uniform_reverse_coarsening_keeps_fixed_topology() {
+        let raster = crate::RasterLevelField::new(4, 2, vec![1; 8]).unwrap();
+        let opts = CertifiedRunOptions {
+            mode: CertifiedMode::ReverseCoarsening,
+            ..Default::default()
+        };
+        let built =
+            build_certified_construction::<()>(1, 1, &opts, &raster, 400, None, true, None, None)
+                .unwrap();
+        assert_eq!(
+            built.coarsening_strategy,
+            "complete_global_hierarchy_2_to_1"
+        );
+    }
+
+    #[test]
+    fn density_scvt_rejects_fixed_topology() {
+        let raster = crate::RasterLevelField::new(4, 2, vec![0usize; 8]).expect("raster");
+        let opts = CertifiedRunOptions {
+            mode: CertifiedMode::DensityScvt,
+            ..Default::default()
+        };
+        let err = match build_certified_construction::<()>(
+            4, 1, &opts, &raster, 40_000, None, true, None, None,
+        ) {
+            Ok(_) => panic!("DensityScvt with fixed_topology=true must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("fixed_topology"), "{err}");
     }
 }

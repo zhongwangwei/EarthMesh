@@ -375,8 +375,7 @@ impl SmoothSizeField {
                         let j = j_start + local_j;
                         let out_row = &mut out_chunk[local_j * nlon..(local_j + 1) * nlon];
                         let row_base = j * nlon;
-                        for (i, out_val) in
-                            out_row.iter_mut().enumerate().take(i_end).skip(i_start)
+                        for (i, out_val) in out_row.iter_mut().enumerate().take(i_end).skip(i_start)
                         {
                             let idx = row_base + i;
                             let mut best = dilated[idx];
@@ -431,11 +430,7 @@ impl SmoothSizeField {
             sin_lon.push(lon.sin());
         }
         let center_of = |i: usize, j: usize| -> P {
-            [
-                cos_lat[j] * cos_lon[i],
-                cos_lat[j] * sin_lon[i],
-                sin_lat[j],
-            ]
+            [cos_lat[j] * cos_lon[i], cos_lat[j] * sin_lon[i], sin_lat[j]]
         };
 
         // Precompute latitude-invariant 8-neighbor gradation step lengths
@@ -490,9 +485,17 @@ impl SmoothSizeField {
                         continue;
                     }
                     let iu = if di < 0 {
-                        if i == 0 { nlon - 1 } else { i - 1 }
+                        if i == 0 {
+                            nlon - 1
+                        } else {
+                            i - 1
+                        }
                     } else if di > 0 {
-                        if i + 1 >= nlon { 0 } else { i + 1 }
+                        if i + 1 >= nlon {
+                            0
+                        } else {
+                            i + 1
+                        }
                     } else {
                         i
                     };
@@ -531,7 +534,8 @@ impl SmoothSizeField {
             }
         }
 
-        let mut alpha_loc = vec![1.0_f64; len];
+        let base_alpha = (bg_cap * h_c_inv).clamp(0.12, 1.0).powf(1.15);
+        let mut alpha_loc = vec![base_alpha; len];
         let mut log_h = vec![log_bg; len];
         let mut next_log = vec![log_bg; len];
         for ty in 0..nty {
@@ -562,17 +566,30 @@ impl SmoothSizeField {
 
         let rows_per_chunk = TILE;
         let chunk_len = nlon * rows_per_chunk;
+        let mut dilate_stride = TILE;
+        if !nlon.is_multiple_of(TILE) {
+            dilate_stride = dilate_stride.min(nlon % TILE);
+        }
+        if !nlat.is_multiple_of(TILE) {
+            dilate_stride = dilate_stride.min(nlat % TILE);
+        }
+        let dilate_stride = dilate_stride.max(1);
         let mut active_tile_count = tile_non_bg.iter().filter(|&&b| b).count();
-        for _ in 0..smooth_passes {
+        for pass in 0..smooth_passes {
             if active_tile_count == 0 {
                 break;
             }
             let use_full_grid = active_tile_count * 2 >= ntiles;
-            if !use_full_grid {
+            let dilated_this_pass = !use_full_grid && pass % dilate_stride == 0;
+            if dilated_this_pass {
                 Self::dilate_tile_mask(&tile_non_bg, ntx, nty, &mut next_tile_non_bg);
                 active_tile_count = next_tile_non_bg.iter().filter(|&&b| b).count();
             }
-            let active_mask = &next_tile_non_bg;
+            let active_mask = if dilated_this_pass {
+                &next_tile_non_bg
+            } else {
+                &tile_non_bg
+            };
             next_log
                 .par_chunks_mut(chunk_len)
                 .enumerate()
@@ -667,7 +684,7 @@ impl SmoothSizeField {
                     }
                 });
             std::mem::swap(&mut log_h, &mut next_log);
-            if !use_full_grid {
+            if dilated_this_pass {
                 std::mem::swap(&mut tile_non_bg, &mut next_tile_non_bg);
             }
         }
@@ -768,8 +785,8 @@ impl SmoothSizeField {
         let lon = p[1].atan2(p[0]).to_degrees();
         let j = (((lat + 90.0) / 180.0 * self.nlat as f64).floor().max(0.0) as usize)
             .min(self.nlat - 1);
-        let i = (((lon + 180.0) / 360.0 * self.nlon as f64).floor())
-            .rem_euclid(self.nlon as f64) as usize;
+        let i = (((lon + 180.0) / 360.0 * self.nlon as f64).floor()).rem_euclid(self.nlon as f64)
+            as usize;
         j * self.nlon + i.min(self.nlon - 1)
     }
 

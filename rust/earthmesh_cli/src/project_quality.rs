@@ -527,12 +527,25 @@ fn write_quality_report_impl(
                 .map_err(|err| format!("project quality read {}: {err}", path.display()))
         })
         .transpose()?;
+    let mut effective_thresholds = spec.thresholds;
+    let boundary_wall_vertices = if spec.cell_kind == MeshCellKind::Tri {
+        crate::obc_boundary_io::read_gridfile_boundary_wall_mask(gridfile, input.vertices.len())
+            .map_err(|err| format!("read boundary wall mask: {err}"))?
+    } else {
+        None
+    };
+    if boundary_wall_vertices.is_some() {
+        effective_thresholds
+            .boundary_triangle_angle_window_deg
+            .get_or_insert(earthmesh_quality::BOUNDARY_SNAPPED_TRIANGLE_ANGLE_WINDOW_DEG);
+    }
     let mut report = earthmesh_quality::compute_with_options(
         &input,
-        &spec.thresholds,
+        &effective_thresholds,
         earthmesh_quality::QualityComputationOptions {
             expected_euler_characteristic: spec.expected_euler_characteristic,
             derive_neighbors_from_edges: !needs_cell_neighbors,
+            boundary_wall_vertices,
         },
     );
     if timing_enabled {

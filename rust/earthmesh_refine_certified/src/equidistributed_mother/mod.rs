@@ -415,6 +415,26 @@ pub fn equidistributed_certified_mother(
     max_cells: usize,
     below_subdivision: usize,
 ) -> Result<EquidistributedMother, Vec<String>> {
+    equidistributed_certified_mother_with_config(
+        base_subdivision,
+        raster,
+        angle_contract,
+        max_cells,
+        below_subdivision,
+        earthmesh_mesh::UniformMeshObjective::Balanced,
+        earthmesh_mesh::IcosahedronOrientation::PoleAligned,
+    )
+}
+
+pub fn equidistributed_certified_mother_with_config(
+    base_subdivision: usize,
+    raster: &RasterLevelField,
+    angle_contract: AngleContractId,
+    max_cells: usize,
+    below_subdivision: usize,
+    uniform_objective: earthmesh_mesh::UniformMeshObjective,
+    orientation: earthmesh_mesh::IcosahedronOrientation,
+) -> Result<EquidistributedMother, Vec<String>> {
     let mut rejected = Vec::new();
     let n0 = base_subdivision as f64;
     let base = (4.0 * std::f64::consts::PI / (10.0 * n0 * n0 + 2.0)).sqrt();
@@ -464,7 +484,11 @@ pub fn equidistributed_certified_mother(
             rejected.push(format!("n={subdivision}: {cells} cells exceed the budget"));
             break;
         }
-        let mother = match MotherGrid::generate(subdivision) {
+        let mother = match MotherGrid::generate_optimized_with(
+            subdivision,
+            uniform_objective,
+            orientation,
+        ) {
             Ok(grid) => grid.mesh,
             Err(error) => {
                 rejected.push(format!("n={subdivision}: {error}"));

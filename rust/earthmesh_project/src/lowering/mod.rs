@@ -628,8 +628,7 @@ impl ProjectConfig {
             && !matches!(
                 backend,
                 crate::RefinementBackend::Certified | crate::RefinementBackend::Cvsm
-            )
-        {
+            ) {
             match &self.refinement.adaptive {
                 Some(recipe) if recipe.enabled => Some(recipe.clone()),
                 Some(_) => None,

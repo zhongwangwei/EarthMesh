@@ -234,8 +234,11 @@ pub fn stretched_certified_mother_with_config(
                 continue;
             }
         };
-        let mother =
-            match MotherGrid::generate_optimized_with(subdivision, uniform_objective, orientation) {
+        let mother = match MotherGrid::generate_optimized_with(
+            subdivision,
+            uniform_objective,
+            orientation,
+        ) {
             Ok(grid) => grid.mesh,
             Err(error) => {
                 rejected.push(format!("n={subdivision}: {error}"));
@@ -427,13 +430,14 @@ pub fn stretched_certified_mother_fixed_cells_with_config(
         return Err(rejected);
     }
     let mother =
-        match MotherGrid::generate_optimized_with(base_subdivision, uniform_objective, orientation) {
-        Ok(grid) => grid.mesh,
-        Err(error) => {
-            rejected.push(format!("n={base_subdivision}: {error}"));
-            return Err(rejected);
-        }
-    };
+        match MotherGrid::generate_optimized_with(base_subdivision, uniform_objective, orientation)
+        {
+            Ok(grid) => grid.mesh,
+            Err(error) => {
+                rejected.push(format!("n={base_subdivision}: {error}"));
+                return Err(rejected);
+            }
+        };
     let active = mother.active_vertex_slots().collect::<Vec<_>>();
     let area0 = dual_areas(&mother);
     let mut factor = needed.factor;

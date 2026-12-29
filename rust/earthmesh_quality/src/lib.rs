@@ -475,6 +475,11 @@ impl WorstCell {
 /// this window; outside it the mesh fails, it does not merely warn.
 pub const TRIANGLE_ANGLE_WINDOW_DEG: (f64, f64) = (35.0, 85.0);
 
+/// Hard interior-angle window for outer-wall-touching triangles of a
+/// boundary-snapped regional TRI mesh (e.g., FVCOM). Strictly interior
+/// triangles still enforce [`TRIANGLE_ANGLE_WINDOW_DEG`] (`[35, 85]` deg).
+pub const BOUNDARY_SNAPPED_TRIANGLE_ANGLE_WINDOW_DEG: (f64, f64) = (28.0, 91.5);
+
 /// Conservative default thresholds; future config can override fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityThresholds {
@@ -484,6 +489,10 @@ pub struct QualityThresholds {
     /// it fails the mesh. Polygonal (hex) cells have interior angles near 120
     /// degrees and are judged by the other gates only.
     pub triangle_angle_window_deg: (f64, f64),
+    /// Optional two-tier hard interior-angle window applied only to triangles
+    /// touching an open boundary edge (e.g. boundary-snapped FVCOM outer walls).
+    /// Strictly interior triangles continue to enforce `triangle_angle_window_deg`.
+    pub boundary_triangle_angle_window_deg: Option<(f64, f64)>,
     pub angle_deviation_warn_deg: f64,
     pub aspect_ratio_warn: f64,
     pub aspect_ratio_fail: f64,
@@ -507,6 +516,7 @@ impl Default for QualityThresholds {
             min_angle_warn_deg: earthmesh_core::DEFAULT_MIN_ANGLE_WARN_DEG,
             min_angle_fail_deg: 5.0,
             triangle_angle_window_deg: TRIANGLE_ANGLE_WINDOW_DEG,
+            boundary_triangle_angle_window_deg: None,
             angle_deviation_warn_deg: 35.0,
             aspect_ratio_warn: 4.0,
             aspect_ratio_fail: 10.0,
@@ -525,7 +535,7 @@ impl Default for QualityThresholds {
 /// The legacy [`compute`] entry point uses `None`, because an Euler expectation
 /// cannot be inferred safely from connectivity alone (regional holes and
 /// multipart domains change it).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QualityComputationOptions {
     pub expected_euler_characteristic: Option<isize>,
     /// When `true`, derive unique cell neighbors from the built
@@ -534,6 +544,10 @@ pub struct QualityComputationOptions {
     /// and `neighbor_reciprocity`. Intended for admission/gridfile callers that
     /// obtain edges solely from `QualityCell::vertices`.
     pub derive_neighbors_from_edges: bool,
+    /// Optional mask of snapped vertices. It can narrow the outer perimeter
+    /// eligible for `boundary_triangle_angle_window_deg`, never extend it to
+    /// an interior vertex or a hole.
+    pub boundary_wall_vertices: Option<Vec<bool>>,
 }
 
 /// Full quality report. `to_*` serializers are in [`io`].
@@ -1299,32 +1313,49 @@ pub struct DomainPublicationAudit {
 /// Compute the lightweight domain-publication audit (parallel geometry validity
 /// and angle extrema plus topology summary).
 pub fn audit_domain_publication(input: &QualityMeshInput) -> DomainPublicationAudit {
-    #[derive(Clone, Copy)]
+    audit_domain_publication_with_boundary(input, None).0
+}
+
+/// Extrema for cells admitted under one angle window.
+#[derive(Debug, Clone, Copy)]
+pub struct PublicationAngles {
+    pub cells: usize,
+    pub minimum: f64,
+    pub maximum: f64,
+}
+
+impl Default for PublicationAngles {
+    fn default() -> Self {
+        Self {
+            cells: 0,
+            minimum: f64::INFINITY,
+            maximum: f64::NEG_INFINITY,
+        }
+    }
+}
+
+/// Audit all cells once, keeping separate extrema for interior and snapped-wall cells.
+pub fn audit_domain_publication_with_boundary(
+    input: &QualityMeshInput,
+    wall_vertices: Option<&[bool]>,
+) -> (DomainPublicationAudit, [PublicationAngles; 2]) {
+    #[derive(Clone, Copy, Default)]
     struct ChunkAudit {
         non_finite_cell_count: usize,
         invalid_polygon_count: usize,
         zero_area_cell_count: usize,
         negative_area_cell_count: usize,
         self_intersection_count: usize,
-        min_angle_deg: f64,
-        max_angle_deg: f64,
+        angles: [PublicationAngles; 2],
     }
 
-    impl Default for ChunkAudit {
-        fn default() -> Self {
-            Self {
-                non_finite_cell_count: 0,
-                invalid_polygon_count: 0,
-                zero_area_cell_count: 0,
-                negative_area_cell_count: 0,
-                self_intersection_count: 0,
-                min_angle_deg: f64::INFINITY,
-                max_angle_deg: f64::NEG_INFINITY,
-            }
-        }
-    }
-
-    let topo = topology::audit_topology_summary_derived_neighbors(input);
+    let (topo, wall_vertices) = {
+        let edges = topology::CompactEdgeTable::build(input);
+        let topo = topology::audit_topology_summary_with_edges(input, &edges, true, false);
+        let wall = wall_vertices
+            .map(|mask| outer_perimeter_boundary_vertices_with_edges(input, &edges, Some(mask)));
+        (topo, wall)
+    };
     let reduced = input
         .cells
         .par_chunks(QUALITY_CELL_CHUNK)
@@ -1367,8 +1398,13 @@ pub fn audit_domain_publication(input: &QualityMeshInput) -> DomainPublicationAu
                 if let Some((c_min, c_max, _)) =
                     interior_angle_stats(&ring_buf, spherical.winding, 0.0, &mut xyz_scratch)
                 {
-                    acc.min_angle_deg = acc.min_angle_deg.min(c_min);
-                    acc.max_angle_deg = acc.max_angle_deg.max(c_max);
+                    let on_wall = wall_vertices.as_ref().is_some_and(|mask| {
+                        cell.vertices.iter().any(|&v| mask.get(v) == Some(&true))
+                    });
+                    let tier = &mut acc.angles[usize::from(on_wall)];
+                    tier.cells += 1;
+                    tier.minimum = tier.minimum.min(c_min);
+                    tier.maximum = tier.maximum.max(c_max);
                 }
             }
             acc
@@ -1379,31 +1415,40 @@ pub fn audit_domain_publication(input: &QualityMeshInput) -> DomainPublicationAu
             a.zero_area_cell_count += b.zero_area_cell_count;
             a.negative_area_cell_count += b.negative_area_cell_count;
             a.self_intersection_count += b.self_intersection_count;
-            a.min_angle_deg = a.min_angle_deg.min(b.min_angle_deg);
-            a.max_angle_deg = a.max_angle_deg.max(b.max_angle_deg);
+            for (tier, other) in a.angles.iter_mut().zip(b.angles) {
+                tier.cells += other.cells;
+                tier.minimum = tier.minimum.min(other.minimum);
+                tier.maximum = tier.maximum.max(other.maximum);
+            }
             a
         });
 
-    DomainPublicationAudit {
-        cell_count: input.cells.len(),
-        min_angle_deg: if reduced.min_angle_deg.is_finite() {
-            reduced.min_angle_deg
-        } else {
-            f64::NAN
+    let [interior, wall] = reduced.angles;
+    let minimum = interior.minimum.min(wall.minimum);
+    let maximum = interior.maximum.max(wall.maximum);
+    (
+        DomainPublicationAudit {
+            cell_count: input.cells.len(),
+            min_angle_deg: if minimum.is_finite() {
+                minimum
+            } else {
+                f64::NAN
+            },
+            max_angle_deg: if maximum.is_finite() {
+                maximum
+            } else {
+                f64::NAN
+            },
+            non_finite_cell_count: reduced.non_finite_cell_count,
+            invalid_polygon_count: reduced.invalid_polygon_count,
+            zero_area_cell_count: reduced.zero_area_cell_count,
+            negative_area_cell_count: reduced.negative_area_cell_count,
+            self_intersection_count: reduced.self_intersection_count,
+            connected_component_count: topo.components,
+            topology_issues: topo.issues,
         },
-        max_angle_deg: if reduced.max_angle_deg.is_finite() {
-            reduced.max_angle_deg
-        } else {
-            f64::NAN
-        },
-        non_finite_cell_count: reduced.non_finite_cell_count,
-        invalid_polygon_count: reduced.invalid_polygon_count,
-        zero_area_cell_count: reduced.zero_area_cell_count,
-        negative_area_cell_count: reduced.negative_area_cell_count,
-        self_intersection_count: reduced.self_intersection_count,
-        connected_component_count: topo.components,
-        topology_issues: topo.issues,
-    }
+        reduced.angles,
+    )
 }
 
 const QUALITY_CELL_CHUNK: usize = 4096;
@@ -1439,6 +1484,10 @@ struct ChunkQualitySummary {
     compactnesses: Stat5Accumulator,
     min_angle_deg: f64,
     max_angle_deg: f64,
+    interior_min_angle_deg: f64,
+    interior_max_angle_deg: f64,
+    boundary_min_angle_deg: f64,
+    boundary_max_angle_deg: f64,
     defect_cell_indices: Vec<usize>,
     refine_none: Option<RefineLevelAccumulator>,
     refine_small: [Option<RefineLevelAccumulator>; SMALL_REFINE_LEVEL_SLOTS],
@@ -1476,6 +1525,10 @@ impl ChunkQualitySummary {
             compactnesses: Stat5Accumulator::default(),
             min_angle_deg: f64::INFINITY,
             max_angle_deg: f64::NEG_INFINITY,
+            interior_min_angle_deg: f64::INFINITY,
+            interior_max_angle_deg: f64::NEG_INFINITY,
+            boundary_min_angle_deg: f64::INFINITY,
+            boundary_max_angle_deg: f64::NEG_INFINITY,
             defect_cell_indices: Vec::new(),
             refine_none: None,
             refine_small: std::array::from_fn(|_| None),
@@ -1519,6 +1572,161 @@ fn unique_vertex_count_fast(vertices: &[usize]) -> usize {
     }
 }
 
+/// Identify vertices belonging only to **outer perimeter** boundary loops
+/// (positive signed spherical area with mesh interior on the left), excluding
+/// interior holes and island coastline loops so outer-wall angle relaxation
+/// never leaks onto internal coastlines.
+pub fn outer_perimeter_boundary_vertices(input: &QualityMeshInput) -> Vec<bool> {
+    let edge_table = topology::CompactEdgeTable::build(input);
+    outer_perimeter_boundary_vertices_with_edges(input, &edge_table, None)
+}
+
+fn outer_perimeter_boundary_vertices_with_edges(
+    input: &QualityMeshInput,
+    edge_table: &topology::CompactEdgeTable,
+    snapped: Option<&[bool]>,
+) -> Vec<bool> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let nv = input.vertices.len();
+    let mut bv = vec![false; nv];
+    let mut out_edges: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut all_half_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for e in &edge_table.edges {
+        if e.count() != 1 {
+            continue;
+        }
+        let ci = e.first_cell as usize;
+        let Some(cell) = input.cells.get(ci) else {
+            continue;
+        };
+        let n = cell.vertices.len();
+        // The edge table can retain a valid edge of an otherwise invalid ring.
+        if n < 3 || cell.vertices.iter().any(|&v| v >= nv) {
+            continue;
+        }
+        let ev0 = e.v0 as usize;
+        let ev1 = e.v1 as usize;
+        // Determine cell winding so the interior always lies to the LEFT of
+        // each directed boundary half-edge (u -> v).
+        let is_ccw = {
+            let p0 = lonlat_to_unit(input.vertices[cell.vertices[0]]);
+            let mut sum = 0.0_f64;
+            for k in 1..(n - 1) {
+                let p1 = lonlat_to_unit(input.vertices[cell.vertices[k]]);
+                let p2 = lonlat_to_unit(input.vertices[cell.vertices[k + 1]]);
+                let cx = p1[1] * p2[2] - p1[2] * p2[1];
+                let cy = p1[2] * p2[0] - p1[0] * p2[2];
+                let cz = p1[0] * p2[1] - p1[1] * p2[0];
+                sum += p0[0] * cx + p0[1] * cy + p0[2] * cz;
+            }
+            sum >= 0.0
+        };
+        // Find the cell's directed edge matching {ev0, ev1}.
+        let mut directed = None;
+        for k in 0..n {
+            let a = cell.vertices[k];
+            let b = cell.vertices[(k + 1) % n];
+            if a == ev0 && b == ev1 {
+                directed = Some(if is_ccw { (a, b) } else { (b, a) });
+                break;
+            }
+            if a == ev1 && b == ev0 {
+                directed = Some(if is_ccw { (a, b) } else { (b, a) });
+                break;
+            }
+        }
+        if let Some((u, v)) = directed {
+            if all_half_edges.insert((u, v)) {
+                out_edges.entry(u).or_default().push(v);
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let keys: Vec<usize> = out_edges.keys().copied().collect();
+    for start_u in keys {
+        let Some(first_vs) = out_edges.get(&start_u) else {
+            continue;
+        };
+        for &first_v in first_vs {
+            if !visited.insert((start_u, first_v)) {
+                continue;
+            }
+            let mut loop_verts = vec![start_u];
+            let mut cur = first_v;
+            let mut closed = false;
+            while cur != start_u {
+                loop_verts.push(cur);
+                let Some(nexts) = out_edges.get(&cur) else {
+                    break;
+                };
+                let Some(&nxt) = nexts.iter().find(|&&v| !visited.contains(&(cur, v))) else {
+                    break;
+                };
+                visited.insert((cur, nxt));
+                cur = nxt;
+                if loop_verts.len() > nv + 1 {
+                    break;
+                }
+            }
+            if cur == start_u && loop_verts.len() >= 3 {
+                closed = true;
+            }
+            if !closed {
+                continue;
+            }
+            // A disk has just one rim even when it spans more than a hemisphere,
+            // where a minor-area sign would otherwise reverse its classification.
+            if let Some(mask) = snapped.filter(|_| loop_verts.len() == all_half_edges.len()) {
+                for &v in &loop_verts {
+                    bv[v] = mask.get(v) == Some(&true);
+                }
+                return bv;
+            }
+            let mut centroid = [0.0_f64; 3];
+            let units: Vec<[f64; 3]> = loop_verts
+                .iter()
+                .map(|&v| {
+                    let u = lonlat_to_unit(input.vertices[v]);
+                    centroid[0] += u[0];
+                    centroid[1] += u[1];
+                    centroid[2] += u[2];
+                    u
+                })
+                .collect();
+            let cnorm =
+                (centroid[0] * centroid[0] + centroid[1] * centroid[1] + centroid[2] * centroid[2])
+                    .sqrt();
+            if !cnorm.is_finite() || cnorm <= 1.0e-12 {
+                continue;
+            }
+            let n_vec = [
+                centroid[0] / cnorm,
+                centroid[1] / cnorm,
+                centroid[2] / cnorm,
+            ];
+            let mut signed_area = 0.0_f64;
+            for i in 0..units.len() {
+                let a = units[i];
+                let b = units[(i + 1) % units.len()];
+                let cx = a[1] * b[2] - a[2] * b[1];
+                let cy = a[2] * b[0] - a[0] * b[2];
+                let cz = a[0] * b[1] - a[1] * b[0];
+                signed_area += n_vec[0] * cx + n_vec[1] * cy + n_vec[2] * cz;
+            }
+            // Only positive signed area loops represent outer perimeters with
+            // the mesh interior on the left; negative loops are interior holes.
+            if signed_area > 1.0e-12 {
+                for &v in &loop_verts {
+                    bv[v] = snapped.is_none_or(|mask| mask.get(v) == Some(&true));
+                }
+            }
+        }
+    }
+    bv
+}
+
 /// Compute the full quality report with explicit domain topology context.
 pub fn compute_with_options(
     input: &QualityMeshInput,
@@ -1536,6 +1744,19 @@ pub fn compute_with_options(
 
     let nv = input.vertices.len();
     let nc = input.cells.len();
+
+    let edge_table = topology::CompactEdgeTable::build(input);
+    let edge_table_ms = phase_started.elapsed().as_millis();
+    phase_started = Instant::now();
+    let boundary_verts: Option<Vec<bool>> =
+        thresholds.boundary_triangle_angle_window_deg.map(|_| {
+            outer_perimeter_boundary_vertices_with_edges(
+                input,
+                &edge_table,
+                options.boundary_wall_vertices.as_deref(),
+            )
+        });
+    let boundary_verts_ref = boundary_verts.as_deref();
 
     let mut cell_scales = vec![f64::NAN; nc];
     let chunk_results: Vec<ChunkQualitySummary> = input
@@ -1578,6 +1799,9 @@ pub fn compute_with_options(
                 // Single fused vertex fetch: validates bounds/finiteness, computes (lon_rad, lat_rad, cos_lat)
                 // once per vertex, and derives unit-sphere coordinates without re-indexing or re-evaluating trig.
                 let mut km_stack = [0.0f64; 16];
+                let mut pending_km_stack = [0.0f64; 16];
+                let mut pending_km_count = 0usize;
+                let mut pending_km_heap = Vec::new();
                 let mut xyz_stack = [[0.0; 3]; 16];
                 let mut rad_cos_stack = [(0.0f64, 0.0f64, 0.0f64); 16];
                 let mut finite_stack = [false; 16];
@@ -1623,7 +1847,8 @@ pub fn compute_with_options(
                             let (lon1, lat1, cos1) = rad_cos_stack[k];
                             let (lon2, lat2, cos2) = rad_cos_stack[next_k];
                             let len = haversine_km_from_rad_cos(lon1, lat1, cos1, lon2, lat2, cos2);
-                            summary.edge_lengths_km.push(len);
+                            pending_km_stack[pending_km_count] = len;
+                            pending_km_count += 1;
                             km_stack[k] = len;
                         }
                     }
@@ -1679,7 +1904,7 @@ pub fn compute_with_options(
                             let (lon1, lat1, cos1) = rad_cos_scratch[k];
                             let (lon2, lat2, cos2) = rad_cos_scratch[next_k];
                             let len = haversine_km_from_rad_cos(lon1, lat1, cos1, lon2, lat2, cos2);
-                            summary.edge_lengths_km.push(len);
+                            pending_km_heap.push(len);
                             km_heap[k] = len;
                         }
                     }
@@ -1754,6 +1979,16 @@ pub fn compute_with_options(
                     continue;
                 }
 
+                if m <= 16 {
+                    for &len in &pending_km_stack[..pending_km_count] {
+                        summary.edge_lengths_km.push(len);
+                    }
+                } else {
+                    for len in pending_km_heap {
+                        summary.edge_lengths_km.push(len);
+                    }
+                }
+
                 scales[offset] = area.sqrt();
                 summary.areas.push(area);
 
@@ -1815,15 +2050,28 @@ pub fn compute_with_options(
                 {
                     summary.min_angle_deg = summary.min_angle_deg.min(c_min);
                     summary.max_angle_deg = summary.max_angle_deg.max(c_max);
+                    let is_boundary_cell = boundary_verts_ref
+                        .is_some_and(|bv| cell.vertices.iter().any(|&v| v < bv.len() && bv[v]));
+                    if is_boundary_cell {
+                        summary.boundary_min_angle_deg = summary.boundary_min_angle_deg.min(c_min);
+                        summary.boundary_max_angle_deg = summary.boundary_max_angle_deg.max(c_max);
+                    } else {
+                        summary.interior_min_angle_deg = summary.interior_min_angle_deg.min(c_min);
+                        summary.interior_max_angle_deg = summary.interior_max_angle_deg.max(c_max);
+                    }
+                    let (cell_win_min, cell_win_max) = if is_boundary_cell {
+                        thresholds
+                            .boundary_triangle_angle_window_deg
+                            .unwrap_or(thresholds.triangle_angle_window_deg)
+                    } else {
+                        thresholds.triangle_angle_window_deg
+                    };
                     summary.angle_deviations_deg.push(ang_dev);
                     ang_dev_opt = Some(ang_dev);
                     if (c_min.is_finite()
                         && (c_min < thresholds.min_angle_warn_deg + DEFECT_SLACK
-                            || (m == 3
-                                && c_min < thresholds.triangle_angle_window_deg.0 + DEFECT_SLACK)))
-                        || (m == 3
-                            && c_max.is_finite()
-                            && c_max > thresholds.triangle_angle_window_deg.1 - DEFECT_SLACK)
+                            || (m == 3 && c_min < cell_win_min + DEFECT_SLACK)))
+                        || (m == 3 && c_max.is_finite() && c_max > cell_win_max - DEFECT_SLACK)
                         || ang_dev > thresholds.angle_deviation_warn_deg - DEFECT_SLACK
                     {
                         maybe_defect = true;
@@ -1874,6 +2122,10 @@ pub fn compute_with_options(
     let mut compactnesses = Stat5Accumulator::default();
     let mut min_angle = f64::INFINITY;
     let mut max_angle = f64::NEG_INFINITY;
+    let mut interior_min_angle = f64::INFINITY;
+    let mut interior_max_angle = f64::NEG_INFINITY;
+    let mut boundary_min_angle = f64::INFINITY;
+    let mut boundary_max_angle = f64::NEG_INFINITY;
     let mut triangle_mesh_all_len3 = nc > 0;
     let mut defect_cell_indices = Vec::new();
     let mut refine_groups: std::collections::BTreeMap<Option<u32>, RefineLevelAccumulator> =
@@ -1911,6 +2163,10 @@ pub fn compute_with_options(
         compactnesses.merge(&summary.compactnesses);
         min_angle = min_angle.min(summary.min_angle_deg);
         max_angle = max_angle.max(summary.max_angle_deg);
+        interior_min_angle = interior_min_angle.min(summary.interior_min_angle_deg);
+        interior_max_angle = interior_max_angle.max(summary.interior_max_angle_deg);
+        boundary_min_angle = boundary_min_angle.min(summary.boundary_min_angle_deg);
+        boundary_max_angle = boundary_max_angle.max(summary.boundary_max_angle_deg);
         if let Some(g) = summary.refine_none {
             refine_groups.entry(None).or_default().merge(g);
         }
@@ -1929,15 +2185,8 @@ pub fn compute_with_options(
             "earthmesh_quality: cmrc_timing phase=quality_geom_cells elapsed_ms={}",
             phase_started.elapsed().as_millis()
         );
-        phase_started = Instant::now();
-    }
-
-    let edge_table = topology::CompactEdgeTable::build(input);
-
-    if timing_enabled {
         eprintln!(
-            "earthmesh_quality: cmrc_timing phase=quality_edge_table elapsed_ms={}",
-            phase_started.elapsed().as_millis()
+            "earthmesh_quality: cmrc_timing phase=quality_edge_table elapsed_ms={edge_table_ms}"
         );
         phase_started = Instant::now();
     }
@@ -2053,12 +2302,12 @@ pub fn compute_with_options(
                                         }
                                     }
                                     if let Some(a) = la {
-                                        if a > 0 && !lb.is_some_and(|b| b < a) {
+                                        if a > 0 && lb.is_none_or(|b| b >= a) {
                                             set_cflag(&cell_flags, c0, CFLAG_NOT_ISOLATED_REFINED);
                                         }
                                     }
                                     if let Some(b) = lb {
-                                        if b > 0 && !la.is_some_and(|a| a < b) {
+                                        if b > 0 && la.is_none_or(|a| a >= b) {
                                             set_cflag(&cell_flags, c1, CFLAG_NOT_ISOLATED_REFINED);
                                         }
                                     }
@@ -2353,6 +2602,12 @@ pub fn compute_with_options(
         .into_iter()
         .map(|(level, acc)| acc.finish(level))
         .collect();
+    let split_angles = SplitTriangleAngles {
+        interior_min: interior_min_angle,
+        interior_max: interior_max_angle,
+        boundary_min: boundary_min_angle,
+        boundary_max: boundary_max_angle,
+    };
     let (gates, worst_cells, repair_cells, gate_verdict) = evaluate_with_candidates(
         input,
         &geom,
@@ -2360,6 +2615,9 @@ pub fn compute_with_options(
         &refine_level_groups,
         thresholds,
         Some((triangle_mesh_all_len3, &defect_cell_indices)),
+        boundary_verts_ref,
+        split_angles,
+        Some(&edge_table),
     );
     if timing_enabled {
         eprintln!(
@@ -2407,7 +2665,8 @@ pub fn compute_with_options(
     };
     let verdict = gate_verdict.worse(validator_level);
 
-    let operators = operators::compute_universal_operator_metrics(input, "");
+    let cell_view = if triangle_mesh_all_len3 { "tri" } else { "hex" };
+    let operators = operators::compute_universal_operator_metrics(input, cell_view);
 
     MeshQualityReport {
         mesh_name: String::new(),
@@ -2736,6 +2995,26 @@ pub fn attach_hfield_diagnostics(
     report.hfield = Some(diagnostics);
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SplitTriangleAngles {
+    interior_min: f64,
+    interior_max: f64,
+    boundary_min: f64,
+    boundary_max: f64,
+}
+
+impl Default for SplitTriangleAngles {
+    fn default() -> Self {
+        Self {
+            interior_min: f64::INFINITY,
+            interior_max: f64::NEG_INFINITY,
+            boundary_min: f64::INFINITY,
+            boundary_max: f64::NEG_INFINITY,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn evaluate_with_candidates(
     input: &QualityMeshInput,
     geom: &GeometryMetrics,
@@ -2743,6 +3022,9 @@ fn evaluate_with_candidates(
     refine_level_groups: &[RefineLevelQualitySummary],
     th: &QualityThresholds,
     worst_candidates: Option<(bool, &[usize])>,
+    boundary_verts: Option<&[bool]>,
+    split: SplitTriangleAngles,
+    edge_table: Option<&topology::CompactEdgeTable>,
 ) -> (
     Vec<GateResult>,
     Vec<WorstCell>,
@@ -2851,39 +3133,75 @@ fn evaluate_with_candidates(
     // all-triangle mesh is held to a hard window on both ends instead.
     let triangle_mesh = geom.cell_count > 0 && topo.triangle_cell_count == geom.cell_count;
     let (window_min, window_max) = th.triangle_angle_window_deg;
+    let two_tier_window = th.boundary_triangle_angle_window_deg;
     let min_angle_level = if !geom.min_angle_deg.is_finite() {
         QualityLevel::Pass
-    } else if geom.min_angle_deg < th.min_angle_fail_deg
-        || (triangle_mesh && geom.min_angle_deg < window_min)
-    {
+    } else if geom.min_angle_deg < th.min_angle_fail_deg {
         QualityLevel::Fail
+    } else if triangle_mesh {
+        let fails_window = if let Some((b_min, _)) = two_tier_window {
+            (split.interior_min.is_finite() && split.interior_min < window_min)
+                || (split.boundary_min.is_finite() && split.boundary_min < b_min)
+        } else {
+            geom.min_angle_deg < window_min
+        };
+        if fails_window {
+            QualityLevel::Fail
+        } else if geom.min_angle_deg < th.min_angle_warn_deg {
+            QualityLevel::Warn
+        } else {
+            QualityLevel::Pass
+        }
     } else if geom.min_angle_deg < th.min_angle_warn_deg {
         QualityLevel::Warn
     } else {
         QualityLevel::Pass
     };
+    let min_angle_detail = if !geom.min_angle_deg.is_finite() {
+        "N/A: no valid spherical corner-angle sample".to_string()
+    } else if triangle_mesh {
+        if let Some((b_min, b_max)) = two_tier_window {
+            format!(
+                "smallest interior angle; two-tier snapped windows: interior [{window_min}, {window_max}] deg, boundary-snapped [{b_min}, {b_max}] deg"
+            )
+        } else {
+            "smallest interior angle; triangles must stay within the hard angle window".to_string()
+        }
+    } else {
+        "smallest interior angle".to_string()
+    };
     push(
         "min_angle_deg",
         geom.min_angle_deg,
         min_angle_level,
-        if !geom.min_angle_deg.is_finite() {
-            "N/A: no valid spherical corner-angle sample"
-        } else if triangle_mesh {
-            "smallest interior angle; triangles must stay within the hard angle window"
-        } else {
-            "smallest interior angle"
-        },
+        &min_angle_detail,
     );
     if triangle_mesh && geom.max_angle_deg.is_finite() {
-        push(
-            "max_angle_deg",
-            geom.max_angle_deg,
-            if geom.max_angle_deg > window_max {
+        let max_angle_level = if let Some((_, b_max)) = two_tier_window {
+            if (split.interior_max.is_finite() && split.interior_max > window_max)
+                || (split.boundary_max.is_finite() && split.boundary_max > b_max)
+            {
                 QualityLevel::Fail
             } else {
                 QualityLevel::Pass
-            },
-            "largest interior angle; triangles must stay within the hard angle window",
+            }
+        } else if geom.max_angle_deg > window_max {
+            QualityLevel::Fail
+        } else {
+            QualityLevel::Pass
+        };
+        let max_angle_detail = if let Some((b_min, b_max)) = two_tier_window {
+            format!(
+                "largest interior angle; two-tier snapped windows: interior [{window_min}, {window_max}] deg, boundary-snapped [{b_min}, {b_max}] deg"
+            )
+        } else {
+            "largest interior angle; triangles must stay within the hard angle window".to_string()
+        };
+        push(
+            "max_angle_deg",
+            geom.max_angle_deg,
+            max_angle_level,
+            &max_angle_detail,
         );
     }
 
@@ -3009,10 +3327,15 @@ fn evaluate_with_candidates(
         .iter()
         .fold(QualityLevel::Pass, |acc, g| acc.worse(g.level));
     let (worst_cells, repair_cells) = match worst_candidates {
-        Some((triangle_mesh, candidate_cells)) => {
-            collect_worst_cells_from_candidates(input, th, triangle_mesh, candidate_cells)
-        }
-        None => collect_worst_cells(input, th),
+        Some((triangle_mesh, candidate_cells)) => collect_worst_cells_from_candidates(
+            input,
+            th,
+            triangle_mesh,
+            candidate_cells,
+            boundary_verts,
+            edge_table,
+        ),
+        None => collect_worst_cells(input, th, boundary_verts),
     };
     (gates, worst_cells, repair_cells, verdict)
 }
@@ -3022,9 +3345,12 @@ fn score_worst_cell(
     ci: usize,
     th: &QualityThresholds,
     triangle_mesh: bool,
+    boundary_verts: Option<&[bool]>,
 ) -> Option<WorstCell> {
     let cell = input.cells.get(ci)?;
     let ring = cell_ring(input, cell)?;
+    let is_boundary_cell =
+        boundary_verts.is_some_and(|bv| cell.vertices.iter().any(|&v| v < bv.len() && bv[v]));
     let (metric, value, level) = match try_spherical_polygon_area(&ring) {
         Err(SphericalPolygonError::NonFiniteCoordinate { .. }) => return None,
         Err(SphericalPolygonError::SelfIntersection { .. }) => {
@@ -3037,7 +3363,7 @@ fn score_worst_cell(
         Ok(area) if area.minor_sr * EARTH_RADIUS_KM * EARTH_RADIUS_KM <= 1.0e-12 => {
             ("zero_area".to_string(), 0.0, QualityLevel::Fail)
         }
-        Ok(area) => worst_local_shape_defect(&ring, area, th, triangle_mesh)?,
+        Ok(area) => worst_local_shape_defect(&ring, area, th, triangle_mesh, is_boundary_cell)?,
     };
     Some(WorstCell {
         cell_index: ci,
@@ -3054,6 +3380,7 @@ fn finalize_worst_and_repair(
     input: &QualityMeshInput,
     mut scored: Vec<WorstCell>,
     th: &QualityThresholds,
+    edge_table: Option<&topology::CompactEdgeTable>,
 ) -> (Vec<WorstCell>, Vec<WorstCell>) {
     // Fail before Warn; within a level, compare threshold-normalized severity
     // so values with different units remain attributable.
@@ -3067,8 +3394,13 @@ fn finalize_worst_and_repair(
             })
             .then_with(|| a.cell_index.cmp(&b.cell_index))
     });
-    let repair_cells =
-        connected_repair_batch(input, &scored, th.repair_batch_limit, th.repair_level_cap);
+    let repair_cells = connected_repair_batch(
+        input,
+        &scored,
+        th.repair_batch_limit,
+        th.repair_level_cap,
+        edge_table,
+    );
     scored.truncate(th.worst_cells_limit);
     (scored, repair_cells)
 }
@@ -3078,33 +3410,36 @@ fn collect_worst_cells_from_candidates(
     th: &QualityThresholds,
     triangle_mesh: bool,
     candidate_cells: &[usize],
+    boundary_verts: Option<&[bool]>,
+    edge_table: Option<&topology::CompactEdgeTable>,
 ) -> (Vec<WorstCell>, Vec<WorstCell>) {
     let scored: Vec<WorstCell> = if candidate_cells.len() >= 1024 {
         candidate_cells
             .par_iter()
-            .filter_map(|&ci| score_worst_cell(input, ci, th, triangle_mesh))
+            .filter_map(|&ci| score_worst_cell(input, ci, th, triangle_mesh, boundary_verts))
             .collect()
     } else {
         candidate_cells
             .iter()
-            .filter_map(|&ci| score_worst_cell(input, ci, th, triangle_mesh))
+            .filter_map(|&ci| score_worst_cell(input, ci, th, triangle_mesh, boundary_verts))
             .collect()
     };
-    finalize_worst_and_repair(input, scored, th)
+    finalize_worst_and_repair(input, scored, th, edge_table)
 }
 
 /// Worst cells: invalid rings first, then locally repairable shape defects.
 fn collect_worst_cells(
     input: &QualityMeshInput,
     th: &QualityThresholds,
+    boundary_verts: Option<&[bool]>,
 ) -> (Vec<WorstCell>, Vec<WorstCell>) {
     let triangle_mesh =
         !input.cells.is_empty() && input.cells.iter().all(|cell| cell.vertices.len() == 3);
     let scored: Vec<WorstCell> = (0..input.cells.len())
         .into_par_iter()
-        .filter_map(|ci| score_worst_cell(input, ci, th, triangle_mesh))
+        .filter_map(|ci| score_worst_cell(input, ci, th, triangle_mesh, boundary_verts))
         .collect();
-    finalize_worst_and_repair(input, scored, th)
+    finalize_worst_and_repair(input, scored, th, None)
 }
 
 fn worst_local_shape_defect(
@@ -3112,6 +3447,7 @@ fn worst_local_shape_defect(
     area: SphericalArea,
     th: &QualityThresholds,
     triangle_mesh: bool,
+    is_boundary_cell: bool,
 ) -> Option<(String, f64, QualityLevel)> {
     let angles = interior_angles_deg(ring, area.winding);
     let edge_lengths = (0..ring.len())
@@ -3125,7 +3461,12 @@ fn worst_local_shape_defect(
     let mut defects = Vec::with_capacity(5);
 
     let min_angle = angles.iter().copied().fold(f64::INFINITY, f64::min);
-    let (window_min, window_max) = th.triangle_angle_window_deg;
+    let (window_min, window_max) = if is_boundary_cell {
+        th.boundary_triangle_angle_window_deg
+            .unwrap_or(th.triangle_angle_window_deg)
+    } else {
+        th.triangle_angle_window_deg
+    };
     if min_angle.is_finite()
         && (min_angle < th.min_angle_warn_deg || (triangle_mesh && min_angle < window_min))
     {
@@ -3223,6 +3564,7 @@ fn connected_repair_batch(
     scored: &[WorstCell],
     limit: usize,
     level_cap: Option<u32>,
+    edge_table: Option<&topology::CompactEdgeTable>,
 ) -> Vec<WorstCell> {
     let Some(seed) = scored
         .iter()
@@ -3256,6 +3598,24 @@ fn connected_repair_batch(
             }
         }
         let mut neighbors = input.cells[cell_index].neighbors.clone();
+        if neighbors.is_empty() {
+            if let Some(edges) = edge_table {
+                let verts = &input.cells[cell_index].vertices;
+                let mut inline_buf = [0u32; 2];
+                for k in 0..verts.len() {
+                    let a = verts[k];
+                    let b = verts[(k + 1) % verts.len()];
+                    if let Some(entry) = edges.get(a, b) {
+                        for &adj in edges.entry_cells(entry, &mut inline_buf) {
+                            let adj = adj as usize;
+                            if adj != cell_index {
+                                neighbors.push(adj);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         neighbors.sort_unstable();
         neighbors.dedup();
         for neighbor in neighbors {
@@ -3522,6 +3882,29 @@ mod tests {
             .worst_cells
             .iter()
             .any(|cell| cell.metric == "zero_area"));
+    }
+
+    #[test]
+    fn boundary_detection_skips_invalid_rings_but_quality_reports_them() {
+        let mesh = QualityMeshInput {
+            vertices: vec![Point::new(0., 0.), Point::new(1., 0.), Point::new(0., 1.)],
+            cells: vec![QualityCell {
+                vertices: vec![0, 1, 99],
+                ..Default::default()
+            }],
+        };
+        assert_eq!(outer_perimeter_boundary_vertices(&mesh), vec![false; 3]);
+        let report = compute(
+            &mesh,
+            &QualityThresholds {
+                boundary_triangle_angle_window_deg: Some(
+                    BOUNDARY_SNAPPED_TRIANGLE_ANGLE_WINDOW_DEG,
+                ),
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.topology.invalid_vertex_index_count, 1);
+        assert_eq!(report.verdict, QualityLevel::Fail);
     }
 
     #[test]
@@ -4397,6 +4780,7 @@ mod tests {
             QualityComputationOptions {
                 expected_euler_characteristic: None,
                 derive_neighbors_from_edges: false,
+                ..Default::default()
             },
         );
         let derived = compute_with_options(
@@ -4408,6 +4792,7 @@ mod tests {
             QualityComputationOptions {
                 expected_euler_characteristic: None,
                 derive_neighbors_from_edges: true,
+                ..Default::default()
             },
         );
 
@@ -4497,6 +4882,7 @@ mod tests {
             QualityComputationOptions {
                 expected_euler_characteristic: None,
                 derive_neighbors_from_edges: true,
+                ..Default::default()
             },
         );
         assert_eq!(report.geometry.negative_area_cell_count, 1);
@@ -4572,6 +4958,7 @@ mod tests {
             QualityComputationOptions {
                 expected_euler_characteristic: None,
                 derive_neighbors_from_edges: true,
+                ..Default::default()
             },
         );
         let explicit = compute_with_options(
@@ -4580,6 +4967,7 @@ mod tests {
             QualityComputationOptions {
                 expected_euler_characteristic: None,
                 derive_neighbors_from_edges: false,
+                ..Default::default()
             },
         );
         // Cell 0 is isolated refined (L2 > L0); Cell 2 touches Cell 3 (None) -> NOT isolated; Cell 4 has m<3 -> skipped.
@@ -4666,6 +5054,9 @@ mod tests {
             &report.refine_level_groups,
             &th,
             None,
+            None,
+            SplitTriangleAngles::default(),
+            Some(&topology::CompactEdgeTable::build(&input)),
         );
         assert_eq!(report.worst_cells.len(), ref_worst.len());
         for (a, b) in report.worst_cells.iter().zip(ref_worst.iter()) {
@@ -4719,8 +5110,206 @@ mod tests {
             &hex_report.refine_level_groups,
             &hex_th,
             None,
+            None,
+            SplitTriangleAngles::default(),
+            None,
         );
         assert!(hex_report.worst_cells.is_empty());
         assert_eq!(hex_report.worst_cells.len(), hex_ref_worst.len());
+    }
+
+    #[test]
+    fn two_tier_boundary_angle_window_passes_snapped_walls_and_guards_interior() {
+        // Build a 2-ring regular hexagonal triangle patch (19 verts, 24 tris):
+        // the 6 inner triangles around vertex 0 are strictly interior (~60 deg),
+        // and the 18 outer triangles touch the open boundary ring (7..19).
+        let make_hex_patch = |scale_center: f64, scale_b8: f64| -> QualityMeshInput {
+            let mut vertices = Vec::with_capacity(19);
+            vertices.push(Point::new(scale_center, 0.0));
+            for k in 0..6 {
+                let a = (k as f64) * std::f64::consts::FRAC_PI_3;
+                vertices.push(Point::new(0.5 * a.cos(), 0.5 * a.sin()));
+            }
+            for k in 0..12 {
+                let a = (k as f64) * (std::f64::consts::PI / 6.0);
+                let rr = if k % 2 == 0 {
+                    1.0
+                } else {
+                    0.5 * 3.0_f64.sqrt()
+                };
+                let s = if k == 1 { scale_b8 } else { 1.0 };
+                vertices.push(Point::new(rr * s * a.cos(), rr * s * a.sin()));
+            }
+            let mut cells = Vec::with_capacity(24);
+            let push_tri = |cells: &mut Vec<QualityCell>, a: usize, b: usize, c: usize| {
+                cells.push(QualityCell {
+                    vertices: vec![a, b, c],
+                    neighbors: Vec::new(),
+                    refine_level: Some(0),
+                    center: None,
+                });
+            };
+            for k in 0..6 {
+                push_tri(&mut cells, 0, 1 + k, 1 + (k + 1) % 6);
+            }
+            for k in 0..6 {
+                let b0 = 7 + 2 * k;
+                let b1 = 7 + (2 * k + 1) % 12;
+                let b2 = 7 + (2 * k + 2) % 12;
+                let i0 = 1 + k;
+                let i1 = 1 + (k + 1) % 6;
+                push_tri(&mut cells, i0, b0, b1);
+                push_tri(&mut cells, i0, b1, i1);
+                push_tri(&mut cells, i1, b1, b2);
+            }
+            QualityMeshInput { vertices, cells }
+        };
+        let opts = QualityComputationOptions {
+            derive_neighbors_from_edges: true,
+            ..Default::default()
+        };
+        let strict_th = QualityThresholds {
+            min_angle_warn_deg: 25.0,
+            boundary_triangle_angle_window_deg: None,
+            ..Default::default()
+        };
+        let two_tier_th = QualityThresholds {
+            min_angle_warn_deg: 25.0,
+            boundary_triangle_angle_window_deg: Some(BOUNDARY_SNAPPED_TRIANGLE_ANGLE_WINDOW_DEG),
+            ..Default::default()
+        };
+        // Nudge boundary vertex 8 inward to ~88 deg (outside [35, 85], inside [28, 91.5]).
+        let mesh = make_hex_patch(0.0, 0.80);
+        let strict_rep = compute_with_options(&mesh, &strict_th, opts.clone());
+        let two_tier_rep = compute_with_options(&mesh, &two_tier_th, opts.clone());
+        assert!(
+            strict_rep.geometry.min_angle_deg >= 28.0
+                && strict_rep.geometry.max_angle_deg <= 91.5
+                && (strict_rep.geometry.min_angle_deg < 35.0
+                    || strict_rep.geometry.max_angle_deg > 85.0),
+            "test fixture angles out of expected band: min={} max={}",
+            strict_rep.geometry.min_angle_deg,
+            strict_rep.geometry.max_angle_deg
+        );
+        assert_eq!(strict_rep.verdict, QualityLevel::Fail);
+        assert_ne!(two_tier_rep.verdict, QualityLevel::Fail);
+
+        // In-range but stale W rows must not exempt the same distorted triangles.
+        for (rows, accepted) in [(&[8][..], true), (&[1, 2][..], false), (&[12][..], false)] {
+            let mut mask = vec![false; mesh.vertices.len()];
+            for &row in rows {
+                mask[row] = true;
+            }
+            let report = compute_with_options(
+                &mesh,
+                &two_tier_th,
+                QualityComputationOptions {
+                    boundary_wall_vertices: Some(mask),
+                    ..opts.clone()
+                },
+            );
+            assert_eq!(report.verdict != QualityLevel::Fail, accepted, "{rows:?}");
+        }
+
+        // A boundary triangle outside [28, 91.5] STILL fails the two-tier gate.
+        let bad_boundary = make_hex_patch(0.0, 0.65);
+        let bad_b_rep = compute_with_options(&bad_boundary, &two_tier_th, opts.clone());
+        assert_eq!(bad_b_rep.verdict, QualityLevel::Fail);
+
+        // An interior triangle outside [35, 85] STILL fails the two-tier gate.
+        let bad_interior = make_hex_patch(0.25, 1.0);
+        let bad_int_rep = compute_with_options(&bad_interior, &two_tier_th, opts);
+        assert_eq!(bad_int_rep.verdict, QualityLevel::Fail);
+    }
+
+    #[test]
+    fn explicit_snap_on_a_disk_larger_than_a_hemisphere_keeps_its_rim() {
+        let mut mesh = QualityMeshInput::default();
+        mesh.vertices.push(Point::new(0., 90.));
+        for i in 0..12 {
+            mesh.vertices.push(Point::new(30. * i as f64 - 180., -30.));
+            mesh.cells.push(QualityCell {
+                vertices: vec![0, i + 1, (i + 1) % 12 + 1],
+                neighbors: vec![],
+                refine_level: None,
+                center: None,
+            });
+        }
+        // Only the two triangles incident on row 1 qualify, even if the pole is listed.
+        let mut mask = vec![false; mesh.vertices.len()];
+        mask[0] = true;
+        mask[1] = true;
+        let (_, [interior, wall]) = audit_domain_publication_with_boundary(&mesh, Some(&mask));
+        assert_eq!((interior.cells, wall.cells), (10, 2));
+    }
+
+    #[test]
+    fn annulus_inner_hole_is_never_relaxed_by_outer_wall_window() {
+        let n = 12usize;
+        let r_in = 0.25_f64;
+        let r_out = 0.55_f64;
+        let mut vertices = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let ang = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
+            let r = if i == 0 { r_in * 0.72 } else { r_in };
+            vertices.push(Point::new(30.0 + r * ang.cos(), r * ang.sin()));
+        }
+        for i in 0..n {
+            let ang = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
+            vertices.push(Point::new(30.0 + r_out * ang.cos(), r_out * ang.sin()));
+        }
+        let mut cells = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let ni = (i + 1) % n;
+            let i0 = i;
+            let i1 = ni;
+            let o0 = n + i;
+            let o1 = n + ni;
+            cells.push(QualityCell {
+                center: None,
+                vertices: vec![o0, o1, i0],
+                neighbors: vec![],
+                refine_level: None,
+            });
+            cells.push(QualityCell {
+                center: None,
+                vertices: vec![i0, o1, i1],
+                neighbors: vec![],
+                refine_level: None,
+            });
+        }
+        let input = QualityMeshInput { vertices, cells };
+        let outer_mask = outer_perimeter_boundary_vertices(&input);
+        assert!(
+            (0..n).all(|i| !outer_mask[i]),
+            "inner hole vertices must not be classified as outer wall: {outer_mask:?}"
+        );
+        assert!(
+            (n..2 * n).all(|i| outer_mask[i]),
+            "outer perimeter vertices must be classified as outer wall: {outer_mask:?}"
+        );
+        let mut mask = vec![false; input.vertices.len()];
+        mask[0] = true;
+        let (_, [interior, wall]) = audit_domain_publication_with_boundary(&input, Some(&mask));
+        assert_eq!(wall.cells, 0);
+        assert_eq!(interior.cells, input.cells.len());
+        mask[n] = true;
+        let (_, [_, wall]) = audit_domain_publication_with_boundary(&input, Some(&mask));
+        assert_eq!(wall.cells, 3);
+        let th = QualityThresholds {
+            min_angle_warn_deg: 25.0,
+            boundary_triangle_angle_window_deg: Some(BOUNDARY_SNAPPED_TRIANGLE_ANGLE_WINDOW_DEG),
+            ..Default::default()
+        };
+        let rep = compute_with_options(
+            &input,
+            &th,
+            QualityComputationOptions {
+                derive_neighbors_from_edges: true,
+                boundary_wall_vertices: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rep.verdict, QualityLevel::Fail);
     }
 }

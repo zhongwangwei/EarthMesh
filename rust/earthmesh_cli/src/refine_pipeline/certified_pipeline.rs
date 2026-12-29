@@ -203,9 +203,23 @@ pub(super) fn elastic_report_json(
 pub(super) struct CertifiedDomainPublication {
     pub(super) report: crate::UnstructuredMeshWriteReport,
     pub(super) kept_cells: usize,
+    pub(super) boundary_edge_flips: usize,
     pub(super) topology: serde_json::Value,
     pub(super) quality_topology: (usize, Vec<serde_json::Value>),
     pub(super) geometry: serde_json::Value,
+}
+
+fn certified_mpas_step(
+    geometric_levels: Option<&[usize]>,
+    delivered_level: usize,
+) -> io::Result<usize> {
+    // MPAS describes the producer geometry before display peak suppression
+    // and domain cropping, just like its W-cell widths.
+    geometric_levels
+        .and_then(|levels| levels.iter().copied().max())
+        .unwrap_or(delivered_level)
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "certified MPAS step overflow"))
 }
 
 pub(super) fn certified_mpas_cellwidth(
@@ -233,6 +247,32 @@ pub(super) fn certified_mpas_cellwidth(
         .collect()
 }
 
+fn certify_angle_tier(
+    name: &str,
+    tier: earthmesh_quality::PublicationAngles,
+    window: earthmesh_refine_certified::AngleWindow,
+) -> io::Result<serde_json::Value> {
+    let populated = tier.cells > 0;
+    let passed = !populated || window.contains_range(tier.minimum, tier.maximum);
+    if !passed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{name} triangle angle contract failed: [{}, {}] is outside [{}, {}]",
+                tier.minimum, tier.maximum, window.minimum_degrees, window.maximum_degrees
+            ),
+        ));
+    }
+    Ok(serde_json::json!({
+        "cells": tier.cells,
+        "minimum_angle_deg": populated.then_some(tier.minimum),
+        "maximum_angle_deg": populated.then_some(tier.maximum),
+        "contract_minimum_deg": window.minimum_degrees,
+        "contract_maximum_deg": window.maximum_degrees,
+        "contract_pass": populated.then_some(passed),
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn publish_certified_domain_gridfile(
     source_gridfile: &Path,
@@ -247,6 +287,7 @@ pub(super) fn publish_certified_domain_gridfile(
 ) -> io::Result<CertifiedDomainPublication> {
     let mode_grid = config.mode_grid.trim();
     let mesh_type = config.mesh_type.trim();
+    let mut snap = crate::regional_gridfile_writers::BoundarySnapOutcome::default();
     let kept_cells = if let (Some(region), "earthmesh" | "atmos" | "atmosmesh") =
         (domain_region, mesh_type)
     {
@@ -270,11 +311,18 @@ pub(super) fn publish_certified_domain_gridfile(
         let gridnum_perdegree = crate::mkgrd_gridinit_driver::landtype_gridnum_perdegree(
             Path::new(config.landtype_file.trim()),
         )?;
-        if let (Some(region), "landmesh", "hex") = (domain_region, mesh_type, mode_grid) {
+        if let (Some(region), "landmesh" | "oceanmesh", "hex") =
+            (domain_region, mesh_type, mode_grid)
+        {
             return super::cmrc_region::publish_regional_hex(
                 source_gridfile,
                 output_gridfile,
-                Some((Path::new(config.landtype_file.trim()), gridnum_perdegree)),
+                Some(super::cmrc_region::RegionalHexSurfaceMask {
+                    landtype_file: Path::new(config.landtype_file.trim()),
+                    gridnum_perdegree,
+                    mesh_type,
+                    isolated_ocean: mesh_type == "oceanmesh" && config.isolated_ocean,
+                }),
                 region,
                 workdir,
             );
@@ -287,22 +335,29 @@ pub(super) fn publish_certified_domain_gridfile(
         if let Some(region) = clean_region {
             let delivery_window =
                 earthmesh_refine_certified::AngleContract::for_id(angle_contract).final_delivery;
-            let snap_options = allow_boundary_snap.then(|| {
+            let force_snap = match std::env::var("EARTHMESH_BOUNDARY_SNAP").ok().as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => allow_boundary_snap,
+            };
+            let snap_options = force_snap.then(|| {
                 crate::regional_gridfile_writers::BoundarySnapOptions::for_angle_window(
                     delivery_window.minimum_degrees + 0.5,
                     delivery_window.maximum_degrees - 0.5,
                 )
             });
-            let plan = crate::regional_gridfile_writers::write_clean_regional_ocean_gridfile_for_region_with_snap_options(
-                source_gridfile,
-                region,
-                Path::new(config.landtype_file.trim()),
-                base_nxp,
-                gridnum_perdegree,
-                config.mask_sea_ratio,
-                workdir,
-                snap_options,
-            )?;
+            let (plan, report) =
+                crate::regional_gridfile_writers::carve_regional_ocean_with_snap_report(
+                    source_gridfile,
+                    region,
+                    Path::new(config.landtype_file.trim()),
+                    base_nxp,
+                    gridnum_perdegree,
+                    config.mask_sea_ratio,
+                    workdir,
+                    snap_options,
+                )?;
+            snap = report;
             // The boundary context travels in the gridfile, where the shared
             // FVCOM delivery reads it.
             fs::copy(&plan.result_gridfile, output_gridfile)?;
@@ -353,7 +408,8 @@ pub(super) fn publish_certified_domain_gridfile(
         }
     };
 
-    let quality_mesh = crate::read_gridfile_mesh_points(output_gridfile)?;
+    let boundary_edge_flips = snap.report.flipped_edges;
+    let mut quality_mesh = crate::read_gridfile_mesh_points(output_gridfile)?;
     let topology = earthmesh_delivery::check_gridfile_mesh_points_topology(&quality_mesh);
     if !topology.is_consistent() {
         return Err(io::Error::new(
@@ -364,13 +420,6 @@ pub(super) fn publish_certified_domain_gridfile(
             ),
         ));
     }
-    if domain_region.is_some() && mesh_type != "oceanmesh" {
-        crate::regional_gridfile_writers::lineage::verify_whole_triangle_lineage(
-            source_gridfile,
-            output_gridfile,
-            &quality_mesh,
-        )?;
-    }
     let quality_input = match mode_grid {
         "hex" => crate::grid_quality_pipeline::quality_input_from_gridfile_hex_without_neighbors(
             &quality_mesh,
@@ -379,9 +428,69 @@ pub(super) fn publish_certified_domain_gridfile(
             &quality_mesh,
         )?,
     };
-    let quality_audit = earthmesh_quality::audit_domain_publication(&quality_input);
-    drop(quality_input);
+    if domain_region.is_some() && mode_grid == "tri" {
+        if boundary_edge_flips == 0 {
+            // Only this in-memory copy is used for exact parent identity. The
+            // quality input above already owns the final, post-snap coordinates.
+            for (sites, lon, lat) in [
+                (
+                    &snap.original_m_sites,
+                    &mut quality_mesh.m_lon,
+                    &mut quality_mesh.m_lat,
+                ),
+                (
+                    &snap.original_w_sites,
+                    &mut quality_mesh.w_lon,
+                    &mut quality_mesh.w_lat,
+                ),
+            ] {
+                for &(row, point) in sites {
+                    if row >= lon.len() || row >= lat.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "snap row outside published grid",
+                        ));
+                    }
+                    lon[row] = point.lon;
+                    lat[row] = point.lat;
+                }
+            }
+            crate::regional_gridfile_writers::lineage::verify_whole_triangle_lineage(
+                source_gridfile,
+                output_gridfile,
+                &quality_mesh,
+            )?;
+        } else {
+            crate::regional_gridfile_writers::lineage::verify_partial_triangle_lineage_with_flips(
+                source_gridfile,
+                output_gridfile,
+                &quality_mesh,
+                boundary_edge_flips,
+            )?;
+        }
+    }
     drop(quality_mesh);
+    let wall_mask = crate::obc_boundary_io::read_gridfile_boundary_wall_mask(
+        output_gridfile,
+        quality_input.vertices.len(),
+    )?;
+    let marked = wall_mask
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(row, &flag)| flag.then_some(row));
+    if !marked.eq(snap.report.snapped_wall_w_rows.iter().copied()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "published wall mask disagrees with final snap report",
+        ));
+    }
+    let (quality_audit, [interior, wall]) =
+        earthmesh_quality::audit_domain_publication_with_boundary(
+            &quality_input,
+            wall_mask.as_deref(),
+        );
+    drop(quality_input);
     earthmesh_delivery::release_unused_heap_memory();
     let published_minimum = quality_audit.min_angle_deg;
     let published_maximum = quality_audit.max_angle_deg;
@@ -393,14 +502,39 @@ pub(super) fn publish_certified_domain_gridfile(
             "CMRC published domain has non-finite cell angles",
         ));
     }
-    if mode_grid == "tri" && !delivery_window.contains_range(published_minimum, published_maximum) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "CMRC published domain angle contract failed: [{published_minimum}, {published_maximum}] is outside [{}, {}]",
-                delivery_window.minimum_degrees, delivery_window.maximum_degrees
-            ),
-        ));
+    let mut geometry = serde_json::json!({
+        "cell_view": mode_grid,
+        "cells": quality_audit.cell_count,
+        "minimum_angle_deg": published_minimum,
+        "maximum_angle_deg": published_maximum,
+        "geometry_modified": snap.geometry_changed(),
+    });
+    if mode_grid == "tri" {
+        if interior.cells + wall.cells != quality_audit.cell_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "published triangle has no valid angles",
+            ));
+        }
+        let (wall_min, wall_max) = earthmesh_quality::BOUNDARY_SNAPPED_TRIANGLE_ANGLE_WINDOW_DEG;
+        let wall_window = earthmesh_refine_certified::AngleWindow {
+            minimum_degrees: delivery_window.minimum_degrees.min(wall_min),
+            maximum_degrees: delivery_window.maximum_degrees.max(wall_max),
+        };
+        geometry["interior"] = certify_angle_tier("interior", interior, delivery_window)?;
+        geometry["wall"] = certify_angle_tier("outer-wall", wall, wall_window)?;
+        // The top-level range describes all cells. The stricter interior
+        // window remains mandatory even when the mesh includes wall cells.
+        let overall = if wall.cells > 0 {
+            wall_window
+        } else {
+            delivery_window
+        };
+        geometry["contract_minimum_deg"] = overall.minimum_degrees.into();
+        geometry["contract_maximum_deg"] = overall.maximum_degrees.into();
+        geometry["contract_pass"] = overall
+            .contains_range(published_minimum, published_maximum)
+            .into();
     }
     if mode_grid == "hex"
         && (quality_audit.non_finite_cell_count > 0
@@ -461,6 +595,7 @@ pub(super) fn publish_certified_domain_gridfile(
     Ok(CertifiedDomainPublication {
         report: crate::unstructured_mesh_write_report_from_file(output_gridfile)?,
         kept_cells: kept_cells.unwrap_or(quality_audit.cell_count),
+        boundary_edge_flips,
         topology: serde_json::json!({
             "boundary_loops": topology.boundary_loop_count,
             "boundary_vertex_degree_violations": topology.boundary_vertex_degree_violation_count,
@@ -469,15 +604,7 @@ pub(super) fn publish_certified_domain_gridfile(
             "violations": topology.violations,
         }),
         quality_topology: (component_count, quality_issue_json),
-        geometry: serde_json::json!({
-            "cell_view": mode_grid,
-            "cells": quality_audit.cell_count,
-            "minimum_angle_deg": published_minimum,
-            "maximum_angle_deg": published_maximum,
-            "contract_minimum_deg": (mode_grid == "tri").then_some(delivery_window.minimum_degrees),
-            "contract_maximum_deg": (mode_grid == "tri").then_some(delivery_window.maximum_degrees),
-            "contract_pass": (mode_grid == "tri").then_some(true),
-        }),
+        geometry,
     })
 }
 
@@ -520,6 +647,7 @@ pub(super) struct CertifiedRefinement {
     chosen_level: usize,
     delivered_level: usize,
     delivered_levels: earthmesh_refine_certified::TargetLevelField,
+    geometric_levels: Option<Vec<usize>>,
     coarsening_strategy: &'static str,
     initial_subdivision: usize,
     subdivision: usize,
@@ -587,8 +715,13 @@ pub(super) fn refine_with_cvsm_as_grid(
         quality_thresholds: cvsm_options.quality_thresholds,
         ..CertifiedRunOptions::default()
     };
-    let (refinement, output_mesh) =
-        refine_with_certified_or_cvsm(contents, config, shadow_options, Some(cvsm_options), max_tris)?;
+    let (refinement, output_mesh) = refine_with_certified_or_cvsm(
+        contents,
+        config,
+        shadow_options,
+        Some(cvsm_options),
+        max_tris,
+    )?;
     finish_certified_or_cvsm_grid(refinement, output_mesh, config, workdir, output_dir)
 }
 
@@ -672,11 +805,13 @@ fn refine_with_certified_or_cvsm(
         .transpose()?
         .flatten();
     let is_surface_masked = matches!(config.mesh_type.trim(), "landmesh" | "oceanmesh");
+    let is_coupled_loc = config.mesh_type.trim() == "LOCmesh";
     let is_domain_export = is_surface_masked || regional_domain.is_some();
-    let regional_whole_cells = matches!(
+    let regional_whole_cells = (matches!(
         config.mesh_type.trim(),
         "earthmesh" | "atmos" | "atmosmesh" | "landmesh"
     ) && matches!(config.mode_grid.trim(), "hex" | "tri")
+        || (is_cvsm && config.mesh_type.trim() == "oceanmesh" && config.mode_grid.trim() == "hex"))
         && matches!(
             regional_domain,
             Some(
@@ -710,13 +845,15 @@ fn refine_with_certified_or_cvsm(
             ),
         ));
     }
-    if is_surface_masked
+    if (is_surface_masked || is_coupled_loc)
         && !(crate::namelist_sets_landtype_file(contents)
             && crate::landtype_file_is_real(&config.landtype_file))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{owner} certified land/ocean publication requires a real NL%landtype_file"),
+            format!(
+                "{owner} certified land/ocean/coupled publication requires a real NL%landtype_file"
+            ),
         ));
     }
     let requested_view = config.mode_grid.trim();
@@ -833,6 +970,45 @@ fn refine_with_certified_or_cvsm(
             ),
         ));
     }
+    // Validate retained explicit named regions BEFORE collapsing a zero-demand
+    // raster into SafeMotherOnly so an unsampled explicit region is never
+    // silently delivered as level 0 with a passing certificate.
+    for (index, region) in requirements.regions.iter().enumerate() {
+        let requested = region.level();
+        if requested == 0 {
+            continue;
+        }
+        if options.mode == CertifiedMode::SafeMotherOnly {
+            if chosen_level < requested {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "{owner} CriterionNotCertifiable: refinement region {index} at level {requested} cannot be satisfied by level-{chosen_level} safe mother on the {requirement_nlon}x{requirement_nlat} requirement raster"
+                    ),
+                ));
+            }
+            continue;
+        }
+        let sampled = (0..requirement_nlat).any(|j| {
+            let row_offset = j * requirement_nlon;
+            let lat = -90.0 + (j as f64 + 0.5) * 180.0 / requirement_nlat as f64;
+            (0..requirement_nlon).any(|i| {
+                required_levels[row_offset + i] >= requested
+                    && region.contains_lonlat_canonical(earthmesh_mesh::LonLatDegrees::new(
+                        -180.0 + (i as f64 + 0.5) * 360.0 / requirement_nlon as f64,
+                        lat,
+                    ))
+            })
+        });
+        if !sampled {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{owner} CriterionNotCertifiable: refinement region {index} at level {requested} has no qualifying HField sample centers on the {requirement_nlon}x{requirement_nlat} requirement raster"
+                ),
+            ));
+        }
+    }
     // Without any source, a uniform requirement is reverse coarsening's own
     // complete-hierarchy epoch (level 1 back to 0, with its lineage); with
     // sources that asked for nothing, it is an answer.
@@ -845,33 +1021,6 @@ fn refine_with_certified_or_cvsm(
     } else {
         options
     };
-    if options.mode != CertifiedMode::SafeMotherOnly {
-        for (index, region) in requirements.regions.iter().enumerate() {
-            let requested = region.level();
-            if requested == 0 {
-                continue;
-            }
-            let sampled = (0..requirement_nlat).any(|j| {
-                let row_offset = j * requirement_nlon;
-                let lat = -90.0 + (j as f64 + 0.5) * 180.0 / requirement_nlat as f64;
-                (0..requirement_nlon).any(|i| {
-                    required_levels[row_offset + i] >= requested
-                        && region.contains_lonlat_canonical(earthmesh_mesh::LonLatDegrees::new(
-                            -180.0 + (i as f64 + 0.5) * 360.0 / requirement_nlon as f64,
-                            lat,
-                        ))
-                })
-            });
-            if !sampled {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "{owner} CriterionNotCertifiable: refinement region {index} at level {requested} has no qualifying HField sample centers on the {requirement_nlon}x{requirement_nlat} requirement raster"
-                    ),
-                ));
-            }
-        }
-    }
     let raster_requirements = earthmesh_refine_certified::RasterLevelField::new(
         requirement_nlon,
         requirement_nlat,
@@ -907,6 +1056,7 @@ fn refine_with_certified_or_cvsm(
         final_cell_requirements,
         delivered_level,
         delivered_levels,
+        geometric_levels,
         coarsening_strategy,
         initial_subdivision,
         final_subdivision: subdivision,
@@ -927,7 +1077,7 @@ fn refine_with_certified_or_cvsm(
     } = if let Some(mut cvsm_opts) = cvsm_options {
         let spec = earthmesh_project::ModelFormat::parse_str(config.output_format.trim())
             .map(|fmt| fmt.spec());
-        let fixed_topology = spec.is_some_and(|s| s.forbids_5_7_pairs);
+        let fixed_topology = spec.is_some_and(|s| s.forbids_5_7_pairs) && !is_domain_export;
         if let Some(s) = spec {
             cvsm_opts.uniform_objective = match s.uniform_objective {
                 earthmesh_project::UniformMeshObjective::Balanced => {
@@ -1001,10 +1151,11 @@ fn refine_with_certified_or_cvsm(
             &raster_requirements,
             max_tris,
             apply_local_update.as_ref().map(|apply| {
-                apply as &earthmesh_refine_certified::construction::LocalUpdate<'_, serde_json::Value>
+                apply
+                    as &earthmesh_refine_certified::construction::LocalUpdate<'_, serde_json::Value>
             }),
             // Some target models (declared via ModelSpec::forbids_5_7_pairs) take no 5/7 pair: a closed refined sphere needs them.
-            spec.is_some_and(|s| s.forbids_5_7_pairs),
+            spec.is_some_and(|s| s.forbids_5_7_pairs) && !is_domain_export,
             regional_domain.as_ref(),
             requirements.lattice.as_ref(),
         )?
@@ -1201,6 +1352,7 @@ fn refine_with_certified_or_cvsm(
         chosen_level,
         delivered_level,
         delivered_levels,
+        geometric_levels,
         coarsening_strategy,
         initial_subdivision,
         subdivision,
@@ -1229,6 +1381,16 @@ fn refine_with_certified_or_cvsm(
     Ok((refinement, output_mesh))
 }
 
+/// All intermediate files belong to this invocation, including unfinished
+/// land/ocean exports. Only publish_artifacts moves them into public paths.
+struct CertifiedStage(PathBuf);
+
+impl Drop for CertifiedStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// CMRC's delivery: gridfile(s), remap table, certificate, manifest and model
 /// exports, staged and published atomically.
 pub(super) fn deliver_certified(
@@ -1238,6 +1400,7 @@ pub(super) fn deliver_certified(
     realized: RealizedResolution,
     config: &EarthmeshConfig,
     file_dir: &Path,
+    source_gridnum_perdegree: Option<usize>,
 ) -> io::Result<RefinePipelineRunReport> {
     let CertifiedRefinement {
         options,
@@ -1252,6 +1415,7 @@ pub(super) fn deliver_certified(
         chosen_level,
         delivered_level,
         delivered_levels,
+        geometric_levels,
         coarsening_strategy,
         initial_subdivision,
         subdivision,
@@ -1298,18 +1462,22 @@ pub(super) fn deliver_certified(
     } else {
         "certified"
     };
-    let output_path = result_dir.join(format!(
-        "gridfile_NXP{base_nxp:04}_{}{domain_suffix}{gridfile_suffix}.nc4",
+    let output_stem = format!(
+        "gridfile_NXP{base_nxp:04}_{}{domain_suffix}{gridfile_suffix}",
         config.mode_grid.trim(),
+    );
+    let output_path = result_dir.join(format!("{output_stem}.nc4"));
+    let stage_dir = result_dir.join(format!(
+        ".cmrc-tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
     ));
-    let temporary_path = result_dir.join(format!(
-        ".{}.cmrc-tmp-{}",
-        output_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("gridfile.nc4"),
-        std::process::id()
-    ));
+    fs::create_dir(&stage_dir)?;
+    let stage = CertifiedStage(stage_dir);
+    let temporary_path = stage.0.join("gridfile.nc4");
     // The parent the domain is cut from: the closed sphere, or for a regional
     // publication the built region (domain, transition ring and frame).
     let parent_kind = if region.is_some() {
@@ -1328,10 +1496,7 @@ pub(super) fn deliver_certified(
     } else {
         "pre_export_closed_sphere"
     };
-    let temporary_source_path = result_dir.join(format!(
-        ".certified_source_grid.cmrc-tmp-{}",
-        std::process::id()
-    ));
+    let temporary_source_path = stage.0.join("parent.nc4");
     let remap_role = if is_domain_export {
         "pre_export_remap"
     } else {
@@ -1346,28 +1511,15 @@ pub(super) fn deliver_certified(
             "pre_export_remap"
         }
     ));
-    let temporary_remap_path = result_dir.join(format!(
-        ".certified_remap.csv.cmrc-tmp-{}",
-        std::process::id()
-    ));
+    let temporary_remap_path = stage.0.join("remap.csv");
     let certificate_path = result_dir.join(format!("{artifact_stem}_certificate.json"));
-    let temporary_certificate_path = result_dir.join(format!(
-        ".certified_certificate.json.cmrc-tmp-{}",
-        std::process::id()
-    ));
+    let temporary_certificate_path = stage.0.join("certificate.json");
     let manifest_path = result_dir.join(format!("{artifact_stem}_manifest.json"));
-    let temporary_manifest_path = result_dir.join(format!(
-        ".certified_manifest.json.cmrc-tmp-{}",
-        std::process::id()
-    ));
+    let temporary_manifest_path = stage.0.join("manifest.json");
     let resources_path = result_dir.join(format!("{artifact_stem}_resources.json"));
-    let temporary_resources_path = result_dir.join(format!(
-        ".certified_resources.json.cmrc-tmp-{}",
-        std::process::id()
-    ));
+    let temporary_resources_path = stage.0.join("resources.json");
     let ready_marker = result_dir.join(format!("{artifact_stem}_ready"));
-    let temporary_ready_marker =
-        result_dir.join(format!(".certified_ready.cmrc-tmp-{}", std::process::id()));
+    let temporary_ready_marker = stage.0.join("ready");
     let certificate = final_mesh.certificate();
     let geometry_report = &certificate.geometry;
     let backend_name = if cvsm.is_some() { "cvsm" } else { "certified" };
@@ -1389,9 +1541,16 @@ pub(super) fn deliver_certified(
             CertifiedMode::DensityScvt => "density_scvt",
         }
     };
-    let physical_balance_scope = if matches!(
+    let physical_balance_scope = if requirements.lattice.is_some() {
+        "final_voronoi_cells_conservative_lattice_remap"
+    } else if matches!(
         coarsening_strategy,
-        "elastic_component_epochs" | "density_scvt" | "cvsm_uniform" | "cvsm_conformal_stretch"
+        "elastic_component_epochs"
+            | "density_scvt"
+            | "cvsm_uniform"
+            | "cvsm_conformal_stretch"
+            | "schmidt_stretch"
+            | "equidistribution"
     ) {
         "final_voronoi_cells_exact_raster_overlap"
     } else {
@@ -1401,6 +1560,23 @@ pub(super) fn deliver_certified(
         requirements.layer_report(elastic_report.as_ref(), options.gradation_rings_per_level);
     let effective_dual_repair = options.dual_repair.resolve_with_env();
     let elastic_report_json = elastic_report.as_ref().map(elastic_report_json);
+    let is_coupled_loc = config.mesh_type.trim() == "LOCmesh" && regional_domain.is_none();
+    let suppressed_isolated_refined_peaks = geometric_levels
+        .as_deref()
+        .map(|geo| {
+            geo.iter()
+                .zip(delivered_levels.levels().iter())
+                .filter(|(&g, &d)| g > d)
+                .count()
+        })
+        .unwrap_or(0);
+    let geometric_delivered_histogram = geometric_levels.as_deref().map(|geo| {
+        let mut hist = std::collections::BTreeMap::<usize, usize>::new();
+        for &lvl in geo {
+            *hist.entry(lvl).or_default() += 1;
+        }
+        hist
+    });
     let mut certificate_document = serde_json::json!({
         "backend": backend_name,
         "angle_contract": options.angle_contract.as_str(),
@@ -1448,6 +1624,8 @@ pub(super) fn deliver_certified(
             "delivered_level_min": fulfillment.delivered_level_min,
             "delivered_level_max": fulfillment.delivered_level_max,
             "delivered_histogram": fulfillment.delivered_histogram,
+            "geometric_delivered_histogram": geometric_delivered_histogram,
+            "suppressed_isolated_refined_peaks": suppressed_isolated_refined_peaks,
             "mixed_levels_requested": fulfillment.mixed_levels_requested,
             "mixed_levels_delivered": fulfillment.mixed_levels_delivered,
             "initial_faces": fulfillment.initial_faces,
@@ -1550,18 +1728,6 @@ pub(super) fn deliver_certified(
         m: m_refine_levels,
         w: w_refine_levels,
     } = cell_levels;
-    let temporary_paths = [
-        temporary_path.as_path(),
-        temporary_source_path.as_path(),
-        temporary_remap_path.as_path(),
-        temporary_certificate_path.as_path(),
-        temporary_manifest_path.as_path(),
-        temporary_resources_path.as_path(),
-        temporary_ready_marker.as_path(),
-    ];
-    for path in &temporary_paths {
-        let _ = fs::remove_file(path);
-    }
     let voronoi_cells = geometry_report.voronoi_cells;
     let mother_cells = geometry_report.faces;
     let minimum_angle_deg = geometry_report.min_angle_degrees;
@@ -1576,9 +1742,29 @@ pub(super) fn deliver_certified(
     log_cmrc_phase(timing_enabled, "artifact_assembly", &mut phase_started);
     let output_m_len = output_mesh.m_points.len();
     let output_w_len = output_mesh.w_points.len();
-    let mut output_mesh = Some(output_mesh);
+    let geometric_levels = geometric_levels
+        .as_deref()
+        .filter(|levels| !levels.is_empty());
+    let mpas_widths = if let Some(geo) = geometric_levels {
+        let published = region.as_ref().map(|r| r.published(geo));
+        let (_, w) =
+            certified_gridfile_refine_levels(&output_mesh, published.as_deref().unwrap_or(geo))?;
+        certified_mpas_cellwidth(base_nxp, &w)?
+    } else {
+        certified_mpas_cellwidth(base_nxp, &w_refine_levels)?
+    };
+    let mpas_context = crate::mpas_gridfile_context::MpasGridfileContext::from_producer(
+        &output_mesh,
+        mpas_widths,
+        base_nxp,
+        certified_mpas_step(geometric_levels, delivered_level)?,
+        crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
+    )?;
+    let mut coupled_publications = Vec::new();
+    let mut coupled_outputs = None;
     let mut raw_output = None;
-    let staged = (|| -> io::Result<(crate::UnstructuredMeshWriteReport, Option<usize>)> {
+    let (temporary, landtype_masked_cells) = {
+        let mut coupled_hard_center_demand = None;
         {
             let mut writer = BufWriter::new(fs::File::create(&temporary_remap_path)?);
             write_remap_csv(&mut writer, remap.rows())?;
@@ -1594,6 +1780,7 @@ pub(super) fn deliver_certified(
         log_cmrc_phase(timing_enabled, "remap_csv", &mut phase_started);
         fs::write(&temporary_manifest_path, manifest_json)?;
         fs::write(&temporary_ready_marker, format!("{product_outcome}\n"))?;
+        let mut published_boundary_edge_flips = 0usize;
         let (
             report,
             landtype_masked_cells,
@@ -1605,19 +1792,7 @@ pub(super) fn deliver_certified(
             let requested_center_lineages;
             let hard_center_demand;
             {
-                let mesh_ref = output_mesh
-                    .as_ref()
-                    .expect("output mesh must still be present for domain export");
-                let mpas_context =
-                    crate::mpas_gridfile_context::MpasGridfileContext::from_producer(
-                        mesh_ref,
-                        certified_mpas_cellwidth(base_nxp, &w_refine_levels)?,
-                        base_nxp,
-                        delivered_level.checked_add(1).ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidInput, format!("{owner} MPAS step overflow"))
-                        })?,
-                        crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
-                    )?;
+                let mesh_ref = &output_mesh;
                 let (m_pre_export_lineage, w_pre_export_lineage) =
                     certified_gridfile_pre_export_lineages(mesh_ref);
                 // The cells the run named outright, as the shared tail takes them
@@ -1659,9 +1834,13 @@ pub(super) fn deliver_certified(
                 parent_report.output = global_parent_path.as_ref().unwrap().clone();
                 raw_output = Some(parent_report);
             }
-            drop(output_mesh.take());
-            let domain_workdir =
-                result_dir.join(format!(".certified_domain.cmrc-tmp-{}", std::process::id()));
+            drop(output_mesh);
+            drop(mpas_context);
+            let domain_workdir = stage.0.join("domain");
+            let output_requires_exact_parent =
+                earthmesh_project::ModelFormat::parse_str(config.output_format.trim())
+                    .is_some_and(|fmt| fmt.spec().requires_closed_parent_for_regional);
+            let allow_boundary_snap = cvsm.is_some() && !output_requires_exact_parent;
             let published = publish_certified_domain_gridfile(
                 &temporary_source_path,
                 &temporary_path,
@@ -1671,10 +1850,9 @@ pub(super) fn deliver_certified(
                 regional_domain.as_ref(),
                 options.angle_contract,
                 hard_center_demand.as_deref(),
-                cvsm.is_some(),
-            );
-            let _ = fs::remove_dir_all(&domain_workdir);
-            let published = published?;
+                allow_boundary_snap,
+            )?;
+            published_boundary_edge_flips = published.boundary_edge_flips;
             let region_center_retention = if let Some(requested) =
                 requested_center_lineages.as_ref()
             {
@@ -1732,19 +1910,14 @@ pub(super) fn deliver_certified(
             )
         } else {
             let report = {
-                let mesh_ref = output_mesh
-                    .as_ref()
-                    .expect("output mesh must still be present for export");
-                let mpas_context =
-                    crate::mpas_gridfile_context::MpasGridfileContext::from_producer(
+                let mesh_ref = &output_mesh;
+                if is_coupled_loc && !requirements.regions.is_empty() {
+                    coupled_hard_center_demand = Some(region_center_demand(
+                        &requirements.regions,
+                        requested_view,
                         mesh_ref,
-                        certified_mpas_cellwidth(base_nxp, &w_refine_levels)?,
-                        base_nxp,
-                        delivered_level.checked_add(1).ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidInput, format!("{owner} MPAS step overflow"))
-                        })?,
-                        crate::mpas_gridfile_context::MpasWidthSource::CertifiedDeliveredLevels,
-                    )?;
+                    ));
+                }
                 crate::write_unstructured_mesh_netcdf_with_metadata(
                     &temporary_path,
                     mesh_ref,
@@ -1756,7 +1929,8 @@ pub(super) fn deliver_certified(
                     },
                 )?
             };
-            drop(output_mesh.take());
+            drop(output_mesh);
+            drop(mpas_context);
             (report, None, None, None, None, None)
         };
         log_cmrc_phase(
@@ -1764,6 +1938,31 @@ pub(super) fn deliver_certified(
             "domain_export_and_audit",
             &mut phase_started,
         );
+        if is_domain_export && requested_view == "tri" {
+            let obj = certificate_document
+                .as_object_mut()
+                .expect("CMRC certificate document is an object");
+            obj.insert(
+                "published_grid_is_certified_face_subset".to_string(),
+                serde_json::Value::from(published_boundary_edge_flips == 0),
+            );
+            obj.insert(
+                "published_grid_boundary_edge_flips".to_string(),
+                serde_json::Value::from(published_boundary_edge_flips),
+            );
+            obj.insert(
+                "published_grid_topology_modified".to_string(),
+                serde_json::Value::from(published_boundary_edge_flips > 0),
+            );
+            if published_boundary_edge_flips > 0 {
+                obj.insert(
+                    "published_grid_lineage_scope".to_string(),
+                    serde_json::Value::from(format!(
+                        "{pre_export_scope}_canonical_ids_excluding_boundary_flips"
+                    )),
+                );
+            }
+        }
         if let Some(published_geometry) = &published_geometry {
             certificate_document
                 .as_object_mut()
@@ -1786,6 +1985,28 @@ pub(super) fn deliver_certified(
             &temporary_certificate_path,
             serde_json::to_vec_pretty(&certificate_document).map_err(io::Error::other)?,
         )?;
+        let landtype_masked_cells = if is_coupled_loc {
+            let (kept, coupled) = super::outputs::write_coupled_loc_outputs(
+                config,
+                source_gridnum_perdegree,
+                file_dir,
+                base_nxp,
+                gridfile_suffix,
+                &temporary_path,
+                &output_stem,
+                coupled_hard_center_demand.as_deref(),
+                "certified LOC coupling",
+                |destination| {
+                    let staged = stage.0.join(destination.file_name().unwrap());
+                    coupled_publications.push((staged.clone(), destination.to_path_buf()));
+                    staged
+                },
+            )?;
+            coupled_outputs = Some(coupled);
+            Some(kept)
+        } else {
+            landtype_masked_cells
+        };
         let resource_json = serde_json::to_vec_pretty(&serde_json::json!({
             "certification_elapsed_ms": started.elapsed().as_millis(),
             "requirement_layers": requirement_layers,
@@ -1818,16 +2039,7 @@ pub(super) fn deliver_certified(
         .map_err(io::Error::other)?;
         fs::write(&temporary_resources_path, resource_json)?;
         log_cmrc_phase(timing_enabled, "artifact_staging", &mut phase_started);
-        Ok((report, landtype_masked_cells))
-    })();
-    let (temporary, landtype_masked_cells) = match staged {
-        Ok(report) => report,
-        Err(error) => {
-            for path in &temporary_paths {
-                let _ = fs::remove_file(path);
-            }
-            return Err(error);
-        }
+        (report, landtype_masked_cells)
     };
     let mut publications = vec![
         (
@@ -1842,24 +2054,12 @@ pub(super) fn deliver_certified(
     if let Some(parent) = &global_parent_path {
         publications.push((temporary_source_path.as_path(), parent.as_path()));
     }
+    publications.extend(
+        coupled_publications
+            .iter()
+            .map(|(src, dst)| (src.as_path(), dst.as_path())),
+    );
     publications.push((temporary_ready_marker.as_path(), ready_marker.as_path()));
-    if let Err(error) = publish_artifacts(&publications, &[&obsolete_remap_path]) {
-        for path in &temporary_paths {
-            let _ = fs::remove_file(path);
-        }
-        return Err(io::Error::new(
-            error.kind(),
-            format!("{owner} atomic artifact publication failed: {error}"),
-        ));
-    }
-    log_cmrc_phase(timing_enabled, "artifact_publish", &mut phase_started);
-    let output = crate::UnstructuredMeshWriteReport {
-        output: output_path.clone(),
-        sjx_points: temporary.sjx_points,
-        lbx_points: temporary.lbx_points,
-        dimc: temporary.dimc,
-    };
-
     let runtime_state = refined_runtime_state_with_counts(
         config,
         &refine,
@@ -1869,6 +2069,20 @@ pub(super) fn deliver_certified(
         pentagons,
         delivered_level + 1,
     )?;
+
+    publish_artifacts(&publications, &[&obsolete_remap_path]).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("{owner} atomic artifact publication failed: {error}"),
+        )
+    })?;
+    log_cmrc_phase(timing_enabled, "artifact_publish", &mut phase_started);
+    let output = crate::UnstructuredMeshWriteReport {
+        output: output_path.clone(),
+        sjx_points: temporary.sjx_points,
+        lbx_points: temporary.lbx_points,
+        dimc: temporary.dimc,
+    };
 
     Ok(RefinePipelineRunReport {
         gridinit: None,
@@ -1918,7 +2132,7 @@ pub(super) fn deliver_certified(
         spring_nest_iterations: 0,
         raw_output,
         landtype_masked_cells,
-        coupled_outputs: None,
+        coupled_outputs,
         output,
         runtime_state,
     })
@@ -2875,7 +3089,9 @@ pub(super) fn certified_requirement_plan(
     if crate::adaptive_refine::read_adaptive_refine_options(contents)?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("{owner} CriterionNotCertifiable: &adaptive demand has no final-cell certificate"),
+            format!(
+                "{owner} CriterionNotCertifiable: &adaptive demand has no final-cell certificate"
+            ),
         ));
     }
     if native_grid_refinement_requested(contents, config.mesh_type.trim())? {
@@ -2887,9 +3103,18 @@ pub(super) fn certified_requirement_plan(
 
     let configured_hfield = crate::hfield_refine::read_hfield_refine_options(contents)?;
     let mut hfield = configured_hfield.clone().unwrap_or_default();
+    let hydro_cap = if is_cvsm {
+        crate::certified_options::read_cvsm_options(contents)?
+            .maximum_level
+            .clamp(1, 20) as u8
+    } else {
+        5
+    };
     let hydro_level = configured_hfield
         .as_ref()
-        .map(crate::hydro_refinement_adapter::hydro_target_max_level)
+        .map(|opts| {
+            crate::hydro_refinement_adapter::hydro_target_max_level_with_cap(opts, hydro_cap)
+        })
         .transpose()?
         .unwrap_or(0);
     let mesh_type = config.mesh_type.trim();
@@ -2924,6 +3149,28 @@ pub(super) fn certified_requirement_plan(
             io::ErrorKind::NotFound,
             format!("{owner} found no certifiable specified, calculated, threshold, or hydro requirement source"),
         ));
+    }
+
+    // Upgrade default 720x360 (~55 km) HField raster for deep CVSM runs (L >= 5)
+    // BEFORE filtering regional domains so small/boundary-straddling regions
+    // are tested at the final raster resolution rather than the coarse default.
+    let base_m = hfield.base_m.unwrap_or_else(|| {
+        2.0 * std::f64::consts::PI * earthmesh_hfield::EARTH_RADIUS_METERS / (5.0 * base_nxp as f64)
+    });
+    let preliminary_max_level = specified_level
+        .max(calculated_level)
+        .max(hydro_level)
+        .max(1);
+    let preliminary_field_max = hfield.max_level.unwrap_or(preliminary_max_level);
+    let auto_upgrade_raster = is_cvsm
+        && !configured_hfield
+            .as_ref()
+            .is_some_and(|opts| opts.explicit_raster_shape);
+    if auto_upgrade_raster {
+        let (nlon, nlat) =
+            crate::hfield_refine::default_cvsm_hfield_shape(base_m, preliminary_field_max);
+        hfield.nlon = nlon;
+        hfield.nlat = nlat;
     }
 
     // A regional run publishes its domain alone, yet the requirement set the
@@ -2997,20 +3244,10 @@ pub(super) fn certified_requirement_plan(
             format!("{owner} h-field maximum level must fit u8"),
         )
     })?;
-    let base_m = hfield.base_m.unwrap_or_else(|| {
-        2.0 * std::f64::consts::PI * earthmesh_hfield::EARTH_RADIUS_METERS / (5.0 * base_nxp as f64)
-    });
-    // Upgrade default 720x360 (~55 km) HField raster for deep CVSM runs (L >= 5)
-    // so fine coastlines and ridges do not alias into coarse 55 km blocks.
-    if is_cvsm && configured_hfield.is_none() && field_max_level >= 5 {
-        let finest_m = base_m / 2f64.powi(field_max_level.min(20) as i32);
-        if finest_m < 18_000.0 {
-            hfield.nlon = 2880;
-            hfield.nlat = 1440;
-        } else if finest_m < 35_000.0 {
-            hfield.nlon = 1440;
-            hfield.nlat = 720;
-        }
+    if auto_upgrade_raster {
+        let (nlon, nlat) = crate::hfield_refine::default_cvsm_hfield_shape(base_m, field_max_level);
+        hfield.nlon = nlon;
+        hfield.nlat = nlat;
     }
     // The requirement every raster route starts from (`compose_requirement`);
     // what follows -- quantizing it at the base, and raising what a
@@ -3059,23 +3296,51 @@ pub(super) fn certified_requirement_plan(
     // The safe-mother path is global, so retaining its declared level is the
     // conservative bound and costs no additional geometric machinery. Over a
     // regional domain the bound is the domain's: the rest is carved away.
-    let raise = |levels: &mut Vec<usize>, level: usize| match domain {
-        Some(domain) => {
-            for (i, j, ..) in domain_sample_centers(domain, field.nlon(), field.nlat()) {
-                let at = &mut levels[j * field.nlon() + i];
-                *at = (*at).max(level);
+    let raise = |levels: &mut Vec<usize>, level: usize| -> bool {
+        match domain {
+            Some(domain) => {
+                let centers = domain_sample_centers(domain, field.nlon(), field.nlat());
+                if centers.is_empty() {
+                    return false;
+                }
+                for (i, j, ..) in centers {
+                    let at = &mut levels[j * field.nlon() + i];
+                    *at = (*at).max(level);
+                }
+                true
+            }
+            None => {
+                levels.fill(level);
+                !levels.is_empty()
             }
         }
-        None => levels.fill(level),
     };
     let specified_target = specified_requested_max.min(field_max_level);
     let calculated_target = calculated_requested_max.min(field_max_level);
     if specified_target > 0 && levels.iter().copied().max().unwrap_or(0) < specified_target {
-        raise(&mut levels, specified_target);
+        if !raise(&mut levels, specified_target) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{owner} CriterionNotCertifiable: regional domain has no HField sample centers on the {}x{} requirement raster to certify requested refinement level {specified_target}",
+                    field.nlon(),
+                    field.nlat()
+                ),
+            ));
+        }
         conservative_global_bound = true;
     }
     if calculated_target > 0 && levels.iter().copied().max().unwrap_or(0) < calculated_target {
-        raise(&mut levels, calculated_target);
+        if !raise(&mut levels, calculated_target) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{owner} CriterionNotCertifiable: regional domain has no HField sample centers on the {}x{} requirement raster to certify requested refinement level {calculated_target}",
+                    field.nlon(),
+                    field.nlat()
+                ),
+            ));
+        }
         conservative_global_bound = true;
     }
     Ok(CertifiedRequirementPlan {
@@ -3541,5 +3806,111 @@ mod tests {
         let direct =
             build_certified_cmrc_gridfile_direct(certified_primal, built.pentagons).unwrap();
         assert_eq!(direct, reference, "mixed coarsened mesh bit-for-bit parity");
+    }
+
+    #[test]
+    fn regional_domain_with_no_hfield_sample_centers_fails_instead_of_dropping_demand() {
+        let contents = "&hfield\n NL%hfield_nlon=4\n NL%hfield_nlat=2\n/\n";
+        let config = EarthmeshConfig {
+            refine: true,
+            refine_backend: "cvsm".into(),
+            ..EarthmeshConfig::default()
+        };
+        let refine = RefineConfig {
+            refine_spc: true,
+            max_iter_spc: 1,
+            mask_refine_spc_type: "circle".into(),
+            mask_refine_spc_fprefix: "inline:circle:lon=0,lat=0,radius_km=300".into(),
+            ..RefineConfig::default()
+        };
+        let domain = GridRegion::Bbox {
+            west: -20.0,
+            east: 20.0,
+            south: -20.0,
+            north: 20.0,
+        };
+        let err = certified_requirement_plan(contents, &config, &refine, 16, 1, 0, Some(&domain))
+            .err()
+            .expect("empty domain sample centers must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("CriterionNotCertifiable"), "{err}");
+    }
+
+    #[test]
+    fn suppressed_highest_peak_keeps_native_step_and_mpas_nominal_width_in_sync() {
+        let dir = std::env::temp_dir().join(format!("earthmesh_mpas_peak_{}", std::process::id()));
+        let config = EarthmeshConfig {
+            nxp: 4,
+            mesh_type: "atmosmesh".into(),
+            output_format: "MPAS".into(),
+            mode_grid: "hex".into(),
+            mask_domain_global: true,
+            refine: false,
+            ..Default::default()
+        };
+        // Inject a single suppressed peak at the construction/delivery boundary
+        // so this regression does not depend on a particular SCVT relaxation.
+        let (mut refinement, mesh) =
+            refine_with_certified("", &config, CertifiedRunOptions::default(), 1_000).unwrap();
+        let displayed = refinement.delivered_levels.levels();
+        assert_eq!(refinement.delivered_level, 0);
+        let (m, w) = certified_gridfile_refine_levels(&mesh, displayed).unwrap();
+        let mut geometry = displayed.to_vec();
+        geometry[0] = 1;
+        refinement.geometric_levels = Some(geometry);
+        let run = deliver_certified(
+            refinement,
+            mesh,
+            CellRefineLevels { m, w },
+            RealizedResolution {
+                max_level: 0,
+                finest_cell_km: 0.0,
+                coarsest_cell_km: 0.0,
+                region_halvings: 0.0,
+            },
+            &config,
+            &dir,
+            None,
+        )
+        .unwrap();
+        let native = crate::mpas_gridfile_context::read_mpas_gridfile_context(&run.output.output)
+            .unwrap()
+            .unwrap();
+        assert_eq!(native.step, 2);
+        assert_eq!(native.density_reference_width_km, 960.0);
+        let (mpas, _) = crate::mpas_gridfile_writers::write_mpas_from_final_gridfile(
+            &run.output.output,
+            dir.join("mpas"),
+            earthmesh_project::ModelFormat::Mpas,
+        )
+        .unwrap();
+        let nominal = netcdf::open(mpas)
+            .unwrap()
+            .variable("nominalMinDc")
+            .unwrap()
+            .get_values::<f64, _>(..)
+            .unwrap();
+        assert_eq!(
+            nominal,
+            vec![960.0 / earthmesh_core::EARTH_RADIUS_METERS * 1000.0]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn certified_mpas_cellwidth_reflects_geometric_levels_not_suppressed_display_levels() {
+        let base_width = 7680.0 / 16.0;
+        let geometric_w = vec![0, 0, 1, 0];
+        let suppressed_w = vec![0, 0, 0, 0];
+        let widths_geo = certified_mpas_cellwidth(16, &geometric_w).unwrap();
+        let widths_sup = certified_mpas_cellwidth(16, &suppressed_w).unwrap();
+        assert_eq!(widths_geo[2], base_width / 2.0);
+        assert_eq!(widths_sup[2], base_width);
+        let step = certified_mpas_step(Some(&[0, 0, 1, 0]), 0).unwrap();
+        assert_eq!(step, 2);
+        assert_eq!(widths_geo[2], base_width / 2_f64.powi(step as i32 - 1));
+        assert_eq!(certified_mpas_step(None, 2).unwrap(), 3);
+        assert_eq!(certified_mpas_step(Some(&[]), 2).unwrap(), 3);
+        assert!(certified_mpas_step(Some(&[usize::MAX]), 0).is_err());
     }
 }

@@ -320,15 +320,12 @@ impl ModelDeliveryAdapter for IconDeliveryAdapter {
                 ..ModelDeliveryOutcome::default()
             });
         }
-        let nxp = request
-            .nxp
-            .filter(|&nxp| nxp > 0)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ICON model export requires a positive NXP",
-                )
-            })?;
+        let nxp = request.nxp.filter(|&nxp| nxp > 0).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ICON model export requires a positive NXP",
+            )
+        })?;
         let spec = request.format.spec();
         let output = standard_output_file(
             request.gridfile,
@@ -428,14 +425,12 @@ impl ModelDeliveryAdapter for FvcomDeliveryAdapter {
         outcome
             .summary_kv
             .push(("fvcom_mesh_input", report.output.display().to_string()));
-        outcome.summary_kv.push((
-            "fvcom_grd",
-            native_dat.grd_output.display().to_string(),
-        ));
-        outcome.summary_kv.push((
-            "fvcom_obc",
-            native_dat.obc_output.display().to_string(),
-        ));
+        outcome
+            .summary_kv
+            .push(("fvcom_grd", native_dat.grd_output.display().to_string()));
+        outcome
+            .summary_kv
+            .push(("fvcom_obc", native_dat.obc_output.display().to_string()));
         outcome.summary_kv.push((
             "fvcom_stats",
             format!(
@@ -446,12 +441,8 @@ impl ModelDeliveryAdapter for FvcomDeliveryAdapter {
         outcome
             .artifacts
             .insert(spec.primary_artifact_key, report.output);
-        outcome
-            .artifacts
-            .insert("fvcom_grd", native_dat.grd_output);
-        outcome
-            .artifacts
-            .insert("fvcom_obc", native_dat.obc_output);
+        outcome.artifacts.insert("fvcom_grd", native_dat.grd_output);
+        outcome.artifacts.insert("fvcom_obc", native_dat.obc_output);
         Ok(outcome)
     }
 }

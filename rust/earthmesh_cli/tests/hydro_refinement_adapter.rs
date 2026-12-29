@@ -184,3 +184,115 @@ fn hydro_target_levels_execute_the_real_method_c_pipeline() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn cvsm_hydro_adapter_omits_default_hfield_shape_so_deep_upgrade_applies() {
+    let shape_l6 = earthmesh_inputs::hfield_refine::default_cvsm_hfield_shape(
+        2.0 * std::f64::consts::PI * earthmesh_hfield::EARTH_RADIUS_METERS / (5.0 * 16.0),
+        6,
+    );
+    assert_eq!(shape_l6, (2880, 1440));
+    let shape_l2 = earthmesh_inputs::hfield_refine::default_cvsm_hfield_shape(
+        2.0 * std::f64::consts::PI * earthmesh_hfield::EARTH_RADIUS_METERS / (5.0 * 16.0),
+        2,
+    );
+    assert_eq!(shape_l2, (720, 360));
+
+    let root = std::env::temp_dir().join(format!(
+        "earthmesh_cli_cvsm_hydro_shape_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let parsed_implicit = earthmesh_inputs::hfield_refine::read_hfield_refine_options(
+        "&hfield\n  NL%hfield_on=.true.\n/\n",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!parsed_implicit.explicit_raster_shape);
+    let parsed_explicit = earthmesh_inputs::hfield_refine::read_hfield_refine_options(
+        "&hfield\n  NL%hfield_on=.true.\n  NL%hfield_nlon=1440\n  NL%hfield_nlat=720\n/\n",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(parsed_explicit.explicit_raster_shape);
+
+    let initial_gridfile =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hydro_method_c_parent.nc4");
+    for (level, explicit, nlon, nlat) in [
+        (1, false, 720, 360),
+        (5, false, 1440, 720),
+        (6, false, 2880, 1440),
+        (5, true, 720, 360),
+    ] {
+        let case = root.join(format!("l{level}_explicit_{explicit}"));
+        fs::create_dir_all(&case).unwrap();
+        let source = case.join("cvsm_source.nml");
+        let cells = case.join("intersections.geojson");
+        let levels = case.join("refinement_plan.json");
+        let adapter = case.join("cvsm_adapter.nml");
+        // Specifying one axis also opts out of automatic shape selection.
+        let shape = if explicit {
+            "&hfield\n  NL%hfield_on=.true.\n  NL%hfield_nlon=720\n/\n"
+        } else {
+            ""
+        };
+        fs::write(
+            &source,
+            format!(
+                "&mkgrd\n  NL%EXPNME='cvsm_hydro'\n  NL%base_dir='{}/'\n  NL%NXP=8\n  NL%mesh_type='atmosmesh'\n  NL%mode_grid='hex'\n  NL%mode_file='none'\n  NL%mode_file_description='none'\n  NL%refine=.true.\n  NL%refine_backend='cvsm'\n  NL%landtype_file='none'\n  NL%mask_domain_global=.true.\n  NL%mask_patch_on=.false.\n  NL%output_format='MPAS'\n  NL%defer_model_exports=.true.\n/\n&cvsm\n  NL%uniform_only=.false.\n  NL%delivery='coupled'\n  NL%maximum_level=6\n/\n{shape}",
+                case.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &cells,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"cell_id":"1","center_lon":0.0,"center_lat":0.0},"geometry":{"type":"Polygon","coordinates":[[[-0.1,-0.1],[0.1,-0.1],[0.1,0.1],[-0.1,0.1],[-0.1,-0.1]]]}}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            &levels,
+            serde_json::json!({
+                "kind": "earthmesh_refinement_plan",
+                "total_cells": 1,
+                "cells_refined": 1,
+                "max_level": level,
+                "cells": [{"cell":0, "target_level":level}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = earthmesh_cli::hydro_refinement_runs::run_hydro_refinement_adapter(
+            &source,
+            &initial_gridfile,
+            &cells,
+            &levels,
+            &adapter,
+            &case,
+            200_000,
+            None,
+        )
+        .expect("CVSM hydro adapter run should succeed");
+        assert_eq!(report.target.max_level, level);
+        let adapter_text = fs::read_to_string(&adapter).unwrap();
+        let reparsed = earthmesh_inputs::hfield_refine::read_hfield_refine_options(&adapter_text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reparsed.explicit_raster_shape, explicit);
+        let cert_path = report.pipeline.certified_run.unwrap().certificate;
+        let cert: serde_json::Value =
+            serde_json::from_slice(&fs::read(cert_path).unwrap()).unwrap();
+        assert_eq!(
+            cert["requirement_grid"],
+            serde_json::json!({"nlon":nlon,"nlat":nlat})
+        );
+        assert_eq!(cert["requirement_max_level"], level);
+        assert_eq!(cert["delivered_level_max"], level);
+        assert_eq!(
+            fs::read_dir(case.join(".earthmesh-cache")).unwrap().count(),
+            1,
+            "only the final target shape should have been cached"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}

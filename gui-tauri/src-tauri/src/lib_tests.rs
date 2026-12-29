@@ -1211,6 +1211,7 @@ fn mesh_kind_rejects_invalid_values() {
         Some("square".to_string()),
         Some(25.0),
         Some("warn".to_string()),
+        None,
     ) {
         Err(e) => assert!(e.contains("mesh kind must be tri or hex")),
         Ok(_) => panic!("invalid mesh_quality kind should fail"),
@@ -2259,7 +2260,7 @@ fn set_expert_updates_custom_overrides() {
         None,
         None,
         None,
-        None
+        None,
     )
     .is_err());
 }
@@ -2385,6 +2386,7 @@ fn close_boundary_command_updates_specified_close_cap() {
         None,
         None,
         Some("./masks/refine_close.nml".to_string()),
+        None,
     )
     .expect("set specified close");
     let yaml = set_close_boundary(
@@ -2419,6 +2421,7 @@ fn a_circle_chain_is_visible_in_the_summary() {
         Some(113.5),
         Some(22.0),
         Some(80.0),
+        None,
         None,
         None,
         None,
@@ -2462,6 +2465,7 @@ fn a_circle_chain_is_visible_in_the_summary() {
         None,
         None,
         None,
+        None,
     )
     .expect("unchanged chain head preserves the chain");
     let saved = ProjectConfig::from_yaml(&saved).expect("saved yaml");
@@ -2489,6 +2493,7 @@ fn a_circle_chain_is_visible_in_the_summary() {
         None,
         None,
         None,
+        None,
     )
     .expect_err("editing a chain through the single-circle control must fail");
     assert!(error.contains("chain of 2 circles"), "got {error}");
@@ -2504,6 +2509,7 @@ fn set_specified_refinement_updates_project() {
         Some(113.5),
         Some(22.0),
         Some(80.0),
+        None,
         None,
         None,
         None,
@@ -2529,7 +2535,8 @@ fn set_specified_refinement_updates_project() {
         None,
         None,
         None,
-        None
+        None,
+        None,
     )
     .is_err());
 }
@@ -2544,6 +2551,7 @@ fn specified_refinement_does_not_replace_missing_geometry_with_defaults() {
         None,
         Some(22.0),
         Some(80.0),
+        None,
         None,
         None,
         None,
@@ -2565,6 +2573,7 @@ fn specified_refinement_does_not_replace_missing_geometry_with_defaults() {
         Some(21.0),
         Some(24.0),
         None,
+        None,
     )
     .expect_err("missing bbox west longitude must not become zero");
     assert!(bbox.contains("west longitude is required"), "{bbox}");
@@ -2584,6 +2593,7 @@ fn set_specified_refinement_accepts_bbox_region() {
         Some(115.0),
         Some(21.0),
         Some(24.0),
+        None,
         None,
     )
     .expect("set specified bbox refinement");
@@ -2605,6 +2615,7 @@ fn set_specified_refinement_accepts_bbox_region() {
         Some(-170.0),
         Some(21.0),
         Some(24.0),
+        None,
         None,
     )
     .expect("set antimeridian specified bbox refinement");
@@ -2907,6 +2918,7 @@ fn set_specified_refinement_accepts_close_shapefile() {
         None,
         None,
         Some("input/region.shp".to_string()),
+        None,
     )
     .expect("set specified close shapefile");
     let summary = project_summary(yaml).expect("summary");
@@ -4618,6 +4630,7 @@ fn certified_delivery_cell_mismatch_is_rejected_by_gui_commands() {
         None,
         None,
         None,
+        None,
     )
     .expect("specified refinement");
     let active = set_refinement(active, true, false, 3).expect("enable refinement");
@@ -4870,6 +4883,7 @@ fn active_ocean_project_yaml(name: &str) -> String {
         Some(0.0),
         Some(50.0),
         None,
+        None,
     )
     .expect("specified bbox refinement");
     set_refinement(yaml, true, true, 1).expect("active refinement")
@@ -5004,6 +5018,15 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
             false,
         ),
         (
+            "ocean_snapped",
+            MeshDomainKind::Ocean,
+            MeshCellKind::Tri,
+            ModelFormat::Fvcom,
+            false,
+            RefinementBackend::Cvsm,
+            true,
+        ),
+        (
             "grid_only",
             MeshDomainKind::Atmosphere,
             MeshCellKind::Tri,
@@ -5044,7 +5067,20 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
                 threshold_value: None,
             });
         }
-        if circle_domain {
+        let snapped = name == "ocean_snapped";
+        if snapped {
+            cfg.target.resolution = ResolutionSpec::Nxp(32);
+            cfg.refinement.enabled = true;
+            cfg.refinement.cvsm.uniform_only = true;
+            cfg.domain = DomainConfig::Regional {
+                shape: RegionShape::Circle {
+                    lon: 114.0,
+                    lat: 18.0,
+                    radius_km: 1400.0,
+                },
+                sea_ratio: None,
+            };
+        } else if circle_domain {
             cfg.domain = DomainConfig::Regional {
                 shape: RegionShape::Circle {
                     lon: 113.0,
@@ -5055,8 +5091,7 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
                 },
                 sea_ratio: Some(default_mask_sea_ratio()),
             };
-        }
-        if kind == MeshDomainKind::Ocean {
+        } else if kind == MeshDomainKind::Ocean {
             let close = root.join("ocean-domain.nml");
             fs::write(
                 &close,
@@ -5082,7 +5117,12 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
         let yaml = cfg.to_yaml().unwrap();
         fs::write(dir.join("project.yaml"), &yaml).unwrap();
         let run = mesh_process::begin_run().unwrap();
-        let child = mesh_runner::project_cli_command(&engine, &dir.join("project.yaml"), &dir)
+        let mut command =
+            mesh_runner::project_cli_command(&engine, &dir.join("project.yaml"), &dir);
+        if snapped {
+            command.env("EARTHMESH_BOUNDARY_SNAP", "1");
+        }
+        let child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -5125,6 +5165,20 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
         )
         .unwrap();
         assert_eq!(quality["mesh_name"], gridfile);
+        if snapped {
+            let min = quality["geometry"]["min_angle_deg"].as_f64().unwrap();
+            assert!((cfg.quality.min_angle_deg..38.0).contains(&min), "{min}");
+            assert_eq!(quality["verdict"], "pass");
+        }
+        assert_eq!(delivery["quality"]["verdict"], quality["verdict"]);
+        assert_eq!(
+            delivery["quality"]["cell_count"],
+            quality["geometry"]["cell_count"]
+        );
+        assert_eq!(
+            delivery["quality"]["min_angle_deg"],
+            quality["geometry"]["min_angle_deg"]
+        );
         let selected = Path::new(&gridfile);
         let final_quality_path = Path::new(
             delivery["report"]["final_quality"]["report"]
@@ -5144,6 +5198,7 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
             Some(view.into()),
             Some(cfg.quality.min_angle_deg),
             Some("warn".into()),
+            None,
         )
         .unwrap();
         let gui_quality = serde_json::to_value(gui_quality).unwrap();
@@ -5182,8 +5237,9 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
                 path.display()
             );
         }
+        let certified = mesh_runner::read_certified_bundle_for_gridfile(&gridfile);
         records.push(serde_json::json!({"name":name,"summary": project_summary(yaml).unwrap(), "quality":quality,"gui_quality":gui_quality,"preview":preview,
-            "result":dto::RunResult {ok, code, cell: cell.engine_str().to_string(), outdir:dir.display().to_string(), gridfile:Some(gridfile), delivery:Some(delivery), certified:None, auto_refine_decisions:Vec::new()}}));
+            "result":dto::RunResult {ok, code, cell: cell.engine_str().to_string(), outdir:dir.display().to_string(), gridfile:Some(gridfile), delivery:Some(delivery), certified, auto_refine_decisions:Vec::new()}}));
     }
     fs::write(
         root.join("gui-records.json"),
@@ -5193,4 +5249,302 @@ fn gui_real_project_delivery_land_atmosphere_ocean() {
         .unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn cvsm_max_passes_l6_roundtrips_through_tauri_commands() {
+    let yaml = preset_yaml("cvsm_l6", MeshIntentPreset::AtmosphereMpas);
+    let yaml = set_project_target(yaml, "atmosphere".to_string(), "mpas".to_string())
+        .expect("atmosphere MPAS target");
+    let yaml = set_target_cell(yaml, "hex".to_string()).expect("hex target");
+    let yaml = set_specified_refinement(
+        yaml,
+        true,
+        Some("radius".to_string()),
+        Some(113.5),
+        Some(22.5),
+        Some(600.0),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("specified circle");
+    let yaml = set_refinement_backend(yaml, "cvsm".to_string()).expect("cvsm backend");
+    let yaml = set_cvsm_options(
+        yaml,
+        false,
+        Some(true),
+        false,
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        3,
+    )
+    .expect("cvsm options");
+    let yaml = set_refinement(yaml, true, false, 6).expect("cvsm L6 max_passes");
+    let summary = project_summary(yaml).expect("summary");
+    assert_eq!(summary.refinement_backend, "cvsm");
+    assert_eq!(summary.max_passes, 6);
+    assert_eq!(summary.cvsm_maximum_level, 8);
+}
+
+#[test]
+#[ignore = "requires built earthmesh_cli binary (set EARTHMESH_TEST_CLI_BIN or build earthmesh_cli)"]
+fn cvsm_mpas_cdf5_real_sidecar_run_emits_cdf5_mesh_and_certificate() {
+    let _guard = RUN_STATE_TEST_LOCK.lock().expect("lock run-state test");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sidecar = env::var_os("EARTHMESH_TEST_CLI_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            engine::source_sidecar_candidates(&repo_root)
+                .into_iter()
+                .chain([
+                    repo_root.join("target/release/earthmesh_cli"),
+                    repo_root.join("target/debug/earthmesh_cli"),
+                ])
+                .find(|p| p.is_file())
+        })
+        .expect("earthmesh_cli binary missing; set EARTHMESH_TEST_CLI_BIN or build earthmesh_cli")
+        .canonicalize()
+        .expect("resolve the selected CLI sidecar");
+
+    let root = std::env::temp_dir().join(format!(
+        "earthmesh_gui_cvsm_cdf5_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create isolated e2e dir");
+
+    let yaml = scaffold_project(
+        "gui_cvsm_cdf5_n16".to_string(),
+        "AtmosphereMpas".to_string(),
+        Some(16),
+        None,
+        None,
+    )
+    .expect("scaffold n16");
+    let yaml = set_project_target(yaml, "atmosphere".to_string(), "mpas".to_string())
+        .expect("mpas target");
+    let yaml = set_target_cell(yaml, "hex".to_string()).expect("hex");
+    let yaml = set_mpas_netcdf_format(yaml, Some("cdf5".to_string())).expect("cdf5 format");
+    let yaml = set_refinement_backend(yaml, "cvsm".to_string()).expect("cvsm backend");
+    let yaml = set_cvsm_options(
+        yaml,
+        true,
+        None,
+        false,
+        "coupled".to_string(),
+        "domain_quality_38_to_82_v1".to_string(),
+        8,
+        10_000_000,
+        3,
+    )
+    .expect("cvsm uniform options");
+    let yaml = set_refinement(yaml, true, false, 0).expect("enable uniform cvsm");
+    let yaml_path = root.join("project.yaml");
+    fs::write(&yaml_path, &yaml).expect("write project.yaml");
+
+    let run = mesh_process::begin_run().expect("reserve run");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&logs);
+    let child = Command::new(&sidecar)
+        .arg("--project")
+        .arg(&yaml_path)
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn staged sidecar");
+    let (ok, code, reported) =
+        mesh_runner::capture_mesh_child_with_logger(child, run.id(), move |line| {
+            captured.lock().unwrap().push(line)
+        })
+        .expect("capture sidecar");
+    assert!(
+        ok && code == Some(0),
+        "sidecar failed (code={code:?}): {}",
+        logs.lock().unwrap().join("\n")
+    );
+    let gridfile = reported
+        .gridfile
+        .expect("sidecar must report final gridfile");
+    assert!(
+        Path::new(&gridfile).is_file(),
+        "reported gridfile missing: {gridfile}"
+    );
+    let bundle = mesh_runner::read_certified_bundle_for_gridfile(&gridfile)
+        .expect("CVSM certified bundle must load");
+    assert_eq!(bundle["certificate"]["backend"], "cvsm");
+    assert_eq!(bundle["certificate"]["mode"], "uniform");
+    assert_eq!(bundle["certificate"]["coarsening_strategy"], "cvsm_uniform");
+    assert_eq!(
+        bundle["certificate"]["product_outcome"],
+        "certified_adaptive"
+    );
+    // NXP=16 icosahedral sphere: 10 * 16^2 + 2 = 2562 primal vertices.
+    assert_eq!(bundle["certificate"]["geometry"]["vertices"], 2562);
+
+    let delivery = crate::project_delivery::read_project_delivery(
+        &ProjectConfig::from_yaml(&yaml).unwrap(),
+        &root,
+        Some(&gridfile),
+        reported.delivery_report.as_deref(),
+        ok,
+    )
+    .expect("Studio must accept the selected CLI delivery")
+    .expect("CLI must report its project delivery");
+    let mesh_nc = Path::new(
+        delivery["report"]["model_artifacts"]["mpas_mesh_input"]
+            .as_str()
+            .expect("MPAS CDF-5 mesh.nc must be delivered"),
+    );
+    let magic = fs::read(mesh_nc).expect("read mesh.nc");
+    assert!(
+        magic.starts_with(b"CDF\x05"),
+        "expected CDF-5 magic header in {}, got {:?}",
+        mesh_nc.display(),
+        &magic[..magic.len().min(8)]
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn preserve_unexposed_project_fields_keeps_cvsm_backend_for_high_max_passes() {
+    let mut base = ProjectConfig::scaffold(
+        "cvsm_high_passes",
+        MeshIntentPreset::AtmosphereMpas,
+        DomainConfig::Global,
+        ResolutionSpec::Nxp(16),
+    );
+    base.refinement.enabled = false;
+    base.refinement.max_passes = 0;
+    base.refinement.backend = earthmesh_project::RefinementBackend::Cvsm;
+    base.refinement.cvsm.maximum_level = 8;
+    base.expert.max_iter_spc = Some(8);
+    let base_yaml = base.to_yaml().expect("base cvsm yaml must serialize");
+
+    let scaffold = ProjectConfig::scaffold(
+        "cvsm_high_passes",
+        MeshIntentPreset::AtmosphereMpas,
+        DomainConfig::Global,
+        ResolutionSpec::Nxp(16),
+    );
+    let scaffold_yaml = scaffold.to_yaml().expect("scaffold yaml");
+    let merged =
+        preserve_unexposed_project_fields(base_yaml, scaffold_yaml, false).expect("preserve ok");
+    let parsed = ProjectConfig::from_yaml(&merged).expect("merged yaml parses");
+    assert_eq!(
+        parsed.refinement.backend,
+        earthmesh_project::RefinementBackend::Cvsm
+    );
+    assert_eq!(parsed.expert.max_iter_spc, Some(8));
+}
+
+#[test]
+fn project_summary_handles_domain_export_policy() {
+    let mut cfg = ProjectConfig::scaffold(
+        "domain_export_summary",
+        MeshIntentPreset::AtmosphereMpas,
+        DomainConfig::Regional {
+            shape: earthmesh_project::RegionShape::Bbox {
+                w: 110.0,
+                e: 120.0,
+                s: 20.0,
+                n: 30.0,
+            },
+            sea_ratio: None,
+        },
+        ResolutionSpec::Nxp(40),
+    );
+    cfg.refinement.backend = earthmesh_project::RefinementBackend::Certified;
+    cfg.quality.quality_policy = earthmesh_project::QualityPolicy::DomainExport;
+    cfg.quality.spatial_quality_domain = Some(earthmesh_project::SpatialQualityDomain {
+        spec: earthmesh_project::SpatialQualityDomainSpec::Global,
+        critical_features: Vec::new(),
+        working_halo: earthmesh_project::DistanceSpec::GraphRings(0),
+    });
+    let yaml = cfg.to_yaml().expect("domain export yaml");
+    let summary = project_summary(yaml).expect("project_summary must succeed on DomainExport");
+    assert_eq!(summary.nxp, Some(40));
+    assert!(summary.effective_nxp > 0);
+}
+
+#[test]
+fn preserve_unexposed_project_fields_drops_incompatible_delivery_on_model_switch() {
+    let mut base = ProjectConfig::scaffold(
+        "mpas_cdf5_to_colm",
+        MeshIntentPreset::Custom,
+        DomainConfig::Global,
+        ResolutionSpec::Nxp(16),
+    );
+    base.target.kind = MeshDomainKind::Atmosphere;
+    base.target.cell = earthmesh_project::MeshCellKind::Hex;
+    base.target.model_format = ModelFormat::Mpas;
+    base.delivery.mpas_netcdf_format = Some(earthmesh_project::MpasNetcdfFormat::Cdf5);
+    base.refinement.enabled = false;
+    base.refinement.max_passes = 0;
+
+    let mut colm_scaffold = ProjectConfig::scaffold(
+        "mpas_cdf5_to_colm",
+        MeshIntentPreset::HydrologyLand,
+        DomainConfig::Global,
+        ResolutionSpec::Nxp(16),
+    );
+    colm_scaffold.target.kind = MeshDomainKind::Land;
+    colm_scaffold.target.cell = earthmesh_project::MeshCellKind::Hex;
+    colm_scaffold.target.model_format = ModelFormat::CoLM;
+    colm_scaffold.refinement.enabled = false;
+    colm_scaffold.refinement.max_passes = 0;
+
+    let merged = preserve_unexposed_project_fields(
+        base.to_yaml().expect("base yaml"),
+        colm_scaffold.to_yaml().expect("colm yaml"),
+        false,
+    )
+    .expect("switching MPAS CDF-5 to CoLM must not fail on stale mpas_netcdf_format");
+    let parsed = ProjectConfig::from_yaml(&merged).expect("merged yaml parses");
+    assert_eq!(parsed.target.model_format, ModelFormat::CoLM);
+    assert!(parsed.delivery.mpas_netcdf_format.is_none());
+}
+
+#[test]
+fn set_specified_refinement_preserves_dormant_geometry_when_requested() {
+    let mut cfg = ProjectConfig::scaffold(
+        "dormant_circle",
+        MeshIntentPreset::AtmosphereMpas,
+        DomainConfig::Global,
+        ResolutionSpec::Nxp(16),
+    );
+    cfg.refinement.enabled = false;
+    cfg.refinement.max_passes = 0;
+    cfg.refinement.specified_circle = Some(earthmesh_project::SpecifiedCircleRefinements::One(
+        earthmesh_project::SpecifiedCircleRefinement {
+            lon: 114.0,
+            lat: 22.0,
+            radius_km: 600.0,
+        },
+    ));
+    let yaml = cfg.to_yaml().expect("yaml");
+    let kept = set_specified_refinement(
+        yaml,
+        false,
+        Some("radius".to_string()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(true),
+    )
+    .expect("preserve dormant circle");
+    let parsed = ProjectConfig::from_yaml(&kept).expect("parse kept");
+    assert!(!parsed.refinement.enabled);
+    assert!(parsed.refinement.specified_circle.is_some());
 }

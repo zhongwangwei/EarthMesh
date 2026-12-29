@@ -1,5 +1,12 @@
 mod gridfile;
+pub use gridfile::read_gridfile_boundary_wall_flipped_edges;
+pub use gridfile::read_gridfile_boundary_wall_mask;
+pub use gridfile::read_gridfile_boundary_wall_snapped;
+pub use gridfile::read_gridfile_boundary_wall_snapped_w_rows;
 pub use gridfile::read_gridfile_obc_order;
+pub use gridfile::write_gridfile_boundary_wall_flipped_edges;
+pub use gridfile::write_gridfile_boundary_wall_snapped;
+pub use gridfile::write_gridfile_boundary_wall_snapped_w_rows;
 pub use gridfile::write_gridfile_obc_order;
 mod paths;
 mod read;

@@ -163,6 +163,13 @@ check-mesh-quality-views:
 test-gui: check-gui-js
 	CARGO_TARGET_DIR=$(GUI_TARGET_DIR) $(CARGO) test --manifest-path gui-tauri/src-tauri/Cargo.toml --all-targets
 
+.PHONY: test-gui-sidecar
+test-gui-sidecar:
+	$(CARGO) build --manifest-path $(CLI_MANIFEST) --bin earthmesh_cli $(CLI_FEATURES)
+	EARTHMESH_TEST_CLI_BIN="$(abspath $(CARGO_TARGET_DIR))/debug/earthmesh_cli" \
+		CARGO_TARGET_DIR=$(GUI_TARGET_DIR) $(CARGO) test --manifest-path gui-tauri/src-tauri/Cargo.toml --lib \
+		-- --ignored --exact tests::cvsm_mpas_cdf5_real_sidecar_run_emits_cdf5_mesh_and_certificate
+
 # Full crate tests (includes cli with static-netcdf — slow first build).
 test: test-fast
 	$(CARGO) test --manifest-path rust/earthmesh_delivery/Cargo.toml --all-targets $(CLI_FEATURES)

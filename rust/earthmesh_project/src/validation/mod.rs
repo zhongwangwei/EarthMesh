@@ -344,15 +344,19 @@ impl ProjectConfig {
             return Err("refinement.cvsm.maximum_cells must be positive".to_string());
         }
         if cvsm.gradation_rings_per_level == 0 {
-            return Err(
-                "refinement.cvsm.gradation_rings_per_level must be positive".to_string()
-            );
+            return Err("refinement.cvsm.gradation_rings_per_level must be positive".to_string());
+        }
+        if cvsm.maximum_level > 20 {
+            return Err(format!(
+                "refinement.cvsm.maximum_level must be <= 20, got {}",
+                cvsm.maximum_level
+            ));
         }
         match (cvsm.delivery, self.target.cell) {
             (crate::CertifiedDeliveryMode::Tri, MeshCellKind::Hex)
             | (crate::CertifiedDeliveryMode::Hex, MeshCellKind::Tri) => {
                 return Err(
-                    "CVSM delivery must match target.cell unless delivery=coupled".to_string()
+                    "CVSM delivery must match target.cell unless delivery=coupled".to_string(),
                 );
             }
             _ => {}
@@ -380,12 +384,6 @@ impl ProjectConfig {
             if self.target.kind == MeshDomainKind::Coupled {
                 return Err(
                     "CVSM regional cut-out delivery does not support coupled targets; deliver land/ocean regions separately"
-                        .to_string(),
-                );
-            }
-            if self.target.kind == MeshDomainKind::Ocean && self.target.cell != MeshCellKind::Tri {
-                return Err(
-                    "CVSM regional ocean cut-out delivery supports only TRI domains; HEX regional ocean regions are rejected before run"
                         .to_string(),
                 );
             }
@@ -1036,7 +1034,10 @@ impl RefinementRecipe {
         }
         if let Some(hfield) = &self.hfield {
             hfield.validate()?;
-            if self.backend != crate::RefinementBackend::Cvsm && hfield.enabled && hfield.max_level > 5 {
+            if self.backend != crate::RefinementBackend::Cvsm
+                && hfield.enabled
+                && hfield.max_level > 5
+            {
                 return Err("h-field max_level must be in 0..=5".to_string());
             }
         }
@@ -1122,10 +1123,10 @@ impl crate::CertifiedRefinementRecipe {
                 }
                 if [&criterion.path, &criterion.variable]
                     .iter()
-                    .any(|text| text.contains(['\'', '\n']))
+                    .any(|text| text.contains(['\'', '\n', '\r', '\0']))
                 {
                     return Err(format!(
-                        "refinement.certified.merge criterion {index}: a path or variable cannot hold a quote or a line break"
+                        "refinement.certified.merge criterion {index}: a path or variable cannot hold a quote, line break, or control character"
                     ));
                 }
                 if !criterion.threshold.is_finite() || criterion.threshold < 0.0 {
@@ -1466,6 +1467,14 @@ impl CoupledMeshConfig {
     fn validate(&self, project: &ProjectConfig) -> Result<(), String> {
         if matches!(&self.cama_root, Some(path) if path.trim().is_empty()) {
             return Err("coupling cama_root must not be empty when set".to_string());
+        }
+        if let Some(path) = self.cama_root.as_deref() {
+            if path.contains(['\'', '\n', '\r', '\0']) {
+                return Err(
+                    "coupling cama_root cannot hold a quote, line break, or control character"
+                        .to_string(),
+                );
+            }
         }
         if project.target.kind != MeshDomainKind::Coupled {
             return Err("coupling config requires the coupled target kind".to_string());

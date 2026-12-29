@@ -8,7 +8,7 @@ import sys
 import netCDF4
 import numpy as np
 
-from run_colm_mesh_smoke import audit, run, shared_object_targets
+from run_colm_mesh_smoke import audit, resolve_compile_flags, run, shared_object_targets
 
 
 def main():
@@ -145,6 +145,9 @@ def main():
     assert shared_object_targets('all:\n\t@true\n') == (
         '-j4', ['MOD_LandElm.o', 'MOD_SrfdataRestart.o']
     )
+    assert '-fcheck=bounds' in resolve_compile_flags(False, 14)
+    assert '-fcheck=bounds' not in resolve_compile_flags(False, 16)
+    assert '-fcheck=all' in resolve_compile_flags(True, 16)
 
 
 if __name__ == '__main__':

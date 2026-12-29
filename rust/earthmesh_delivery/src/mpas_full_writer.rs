@@ -131,9 +131,8 @@ fn add_mpas_netcdf_header(
     n_edges: usize,
     container: MpasNetcdfFormat,
 ) -> io::Result<netcdf::FileMut> {
-    let mut file =
-        crate::create_netcdf_with_options(output, mpas_netcdf_create_options(container))
-            .map_err(netcdf_to_io_error)?;
+    let mut file = crate::create_netcdf_with_options(output, mpas_netcdf_create_options(container))
+        .map_err(netcdf_to_io_error)?;
     file.add_dimension("nCells", n_cells)
         .map_err(netcdf_to_io_error)?;
     file.add_dimension("nVertices", n_vertices)
@@ -412,12 +411,30 @@ fn fill_weight_chunk(
                         "failed to compute MPAS weightsOnEdge payload",
                     )
                 })?;
+                let mut nw = nw;
                 if let Some(maps) = subset_maps {
-                    eoe = eoe.map(|x| remap_id(x, &maps.new_edge));
-                    for slot in 0..20 {
-                        if eoe[slot] == 0 {
-                            woe[slot] = 0.0;
+                    let is_boundary = parent.cells_on_edge[parent_edge].iter().any(|&c| {
+                        c == 0 || maps.new_cell.get(c as usize).copied().unwrap_or(0) == 0
+                    });
+                    if is_boundary {
+                        nw = 0;
+                        eoe = [0; 20];
+                        woe = [0.0; 20];
+                    } else {
+                        let mut comp_eoe = [0i32; 20];
+                        let mut comp_woe = [0.0f64; 20];
+                        let mut count = 0usize;
+                        for slot in 0..(nw.max(0) as usize).min(20) {
+                            let mapped = remap_id(eoe[slot], &maps.new_edge);
+                            if mapped != 0 {
+                                comp_eoe[count] = mapped;
+                                comp_woe[count] = woe[slot];
+                                count += 1;
+                            }
                         }
+                        eoe = comp_eoe;
+                        woe = comp_woe;
+                        nw = count as i32;
                     }
                 }
                 *n_out = nw as u8;
@@ -932,8 +949,14 @@ fn write_mpas_mesh_netcdf_with_radius(
     )?;
 
     put_one_to_n_i32_chunked(&mut existing_var(&mut file, "indexToCellID")?, n_cells)?;
-    put_f64_1d(&mut existing_var(&mut file, "latCell")?, &mesh.lat_cell[1..])?;
-    put_f64_1d(&mut existing_var(&mut file, "lonCell")?, &mesh.lon_cell[1..])?;
+    put_f64_1d(
+        &mut existing_var(&mut file, "latCell")?,
+        &mesh.lat_cell[1..],
+    )?;
+    put_f64_1d(
+        &mut existing_var(&mut file, "lonCell")?,
+        &mesh.lon_cell[1..],
+    )?;
     put_existing_scaled_f64_1d_slice(&mut file, "xCell", &mesh.x_cell[1..], sphere_radius)?;
     put_existing_scaled_f64_1d_slice(&mut file, "yCell", &mesh.y_cell[1..], sphere_radius)?;
     put_existing_scaled_f64_1d_slice(&mut file, "zCell", &mesh.z_cell[1..], sphere_radius)?;
@@ -950,8 +973,14 @@ fn write_mpas_mesh_netcdf_with_radius(
     put_existing_scaled_f64_1d_slice(&mut file, "yVertex", &mesh.y_vertex[1..], sphere_radius)?;
     put_existing_scaled_f64_1d_slice(&mut file, "zVertex", &mesh.z_vertex[1..], sphere_radius)?;
     put_one_to_n_i32_chunked(&mut existing_var(&mut file, "indexToEdgeID")?, n_edges)?;
-    put_f64_1d(&mut existing_var(&mut file, "latEdge")?, &mesh.lat_edge[1..])?;
-    put_f64_1d(&mut existing_var(&mut file, "lonEdge")?, &mesh.lon_edge[1..])?;
+    put_f64_1d(
+        &mut existing_var(&mut file, "latEdge")?,
+        &mesh.lat_edge[1..],
+    )?;
+    put_f64_1d(
+        &mut existing_var(&mut file, "lonEdge")?,
+        &mesh.lon_edge[1..],
+    )?;
     put_existing_scaled_f64_1d_slice(&mut file, "xEdge", &mesh.x_edge[1..], sphere_radius)?;
     put_existing_scaled_f64_1d_slice(&mut file, "yEdge", &mesh.y_edge[1..], sphere_radius)?;
     put_existing_scaled_f64_1d_slice(&mut file, "zEdge", &mesh.z_edge[1..], sphere_radius)?;
@@ -970,7 +999,10 @@ fn write_mpas_mesh_netcdf_with_radius(
         .par_iter()
         .map(|row| i32::from(row.iter().filter(|cell| **cell > 0).count() == 1))
         .collect::<Vec<_>>();
-    put_i32_1d(&mut existing_var(&mut file, "boundaryVertex")?, &boundary_vertex)?;
+    put_i32_1d(
+        &mut existing_var(&mut file, "boundaryVertex")?,
+        &boundary_vertex,
+    )?;
     put_i32_fixed_rows(
         &mut existing_var(&mut file, "cellsOnEdge")?,
         &mesh.cells_on_edge[1..],
@@ -1000,7 +1032,10 @@ fn write_mpas_mesh_netcdf_with_radius(
     )?;
     put_existing_scaled_f64_1d_slice(&mut file, "dvEdge", &mesh.dv_edge[1..], sphere_radius)?;
     put_existing_scaled_f64_1d_slice(&mut file, "dcEdge", &mesh.dc_edge[1..], sphere_radius)?;
-    put_f64_1d(&mut existing_var(&mut file, "angleEdge")?, &mesh.angle_edge[1..])?;
+    put_f64_1d(
+        &mut existing_var(&mut file, "angleEdge")?,
+        &mesh.angle_edge[1..],
+    )?;
     put_existing_scaled_f64_matrix_rows(
         &mut file,
         "weightsOnEdge",
@@ -1524,7 +1559,9 @@ mod tests {
             MpasNetcdfFormat::Cdf5,
         )
         .unwrap();
-        assert!(std::fs::read(&cdf5_compact).unwrap().starts_with(b"CDF\x05"));
+        assert!(std::fs::read(&cdf5_compact)
+            .unwrap()
+            .starts_with(b"CDF\x05"));
         assert_netcdf_bit_exact(&ref_full, &cdf5_compact);
 
         let ref_ocean = root.join("ocean.nc4");

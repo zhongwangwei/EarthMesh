@@ -85,14 +85,19 @@ impl ProjectConfig {
             ],
             max_level: if self.refinement.enabled
                 && self.refinement.threshold_enabled
+                && !(self.refinement.backend == crate::RefinementBackend::Cvsm
+                    && self.refinement.cvsm.uniform_only)
                 && (hydro.has_river_refinement()
                     || (hydro.coast_refinement_enabled
                         && (hydro.coast_land_refinement_enabled
                             || hydro.coast_ocean_refinement_enabled)))
             {
-                self.refinement
-                    .max_passes
-                    .clamp(1, METHOD_C_MAX_AUTO_REFINE_LEVEL)
+                let cap = if self.refinement.backend == crate::RefinementBackend::Cvsm {
+                    self.refinement.cvsm.maximum_level.clamp(1, 20)
+                } else {
+                    METHOD_C_MAX_AUTO_REFINE_LEVEL
+                };
+                self.refinement.max_passes.clamp(1, cap)
             } else {
                 0
             },

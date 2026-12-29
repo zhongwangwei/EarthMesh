@@ -2465,6 +2465,12 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     return "";
   }
 
+  function cappedPassOverrides(cap) {
+    // At uniform level 0, dormant sources cannot have an explicit zero override.
+    const limit = value => value == null || cap === 0 ? null : Math.min(value, cap);
+    return { maxIterSpc: limit(expertEdit.maxIterSpc), maxIterCal: limit(expertEdit.maxIterCal) };
+  }
+
   // `pending` carries a target or cell edit being committed, so the draft is
   // composed with it rather than with the old one: otherwise leaving a
   // combination the old target makes invalid (ICON + inserting refinement)
@@ -2474,7 +2480,10 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     const resolution = template && template.nxp
       ? { nxp: template.nxp, approxKm: null, approxDegree: null } : currentResolution();
     const refine = template ? templateSpecifiedRefinement(template) : specifiedRefine;
-    const refinementError = specifiedRefinementError(refine) || refinementNumberError(refine);
+    const mergeOn = refine.algorithm === "certified" && refine.certifiedRequirement === "merge";
+    const cvsmUniformOn = refine.algorithm === "cvsm" && !!refine.cvsmUniformOnly;
+    const specifiedOn = !!refine.enabled && !mergeOn && !cvsmUniformOn;
+    const refinementError = (specifiedOn ? specifiedRefinementError(refine) : "") || refinementNumberError(refine);
     if (refinementError) throw new Error(refinementError);
     const domain = template ? null : domainEdit;
     let yaml = await invoke("scaffold_project",
@@ -2564,59 +2573,35 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       riverWidthThresholdM: hydroRefine.riverWidthThresholdM,
       riverUpstreamAreaThresholdKm2: hydroRefine.riverUpstreamAreaThresholdKm2
     });
-    const spring = springTypesFor(expertEdit.springStrategy);
-    const validInt = (value) => value == null || Number.isInteger(value);
-    const validFloat = (value) => value == null || Number.isFinite(value);
-    const validIntList = (value) => value == null || (Array.isArray(value) && value.every(Number.isInteger));
-    if (![expertEdit.openmp, expertEdit.niter, expertEdit.niterRefine].every(validInt) ||
-        ![expertEdit.beta, expertEdit.relax].every(validFloat) ||
-        ![expertEdit.halo, expertEdit.maxTransitionRow].every(validIntList)) {
-      throw new Error(zh() ? "专家参数包含无效数字；请修正后重试。" : "Expert settings contain invalid numbers; correct them before saving or running.");
-    }
-    yaml = await invoke("set_expert", {
-      yaml, nxp: expertEdit.nxp, openmp: expertEdit.openmp, niter: expertEdit.niter,
-      niterRefine: expertEdit.niterRefine, maxIterSpc: expertEdit.maxIterSpc, maxIterCal: expertEdit.maxIterCal,
-      halo: expertEdit.halo,
-      maxTransitionRow: expertEdit.maxTransitionRow,
-      setDisType: expertEdit.setDisType,
-      numRc: expertEdit.numRc,
-      vertexPretectLayers: expertEdit.vertexPretectLayers,
-      springGlobalType: spring.springGlobalType, springRegionalType: spring.springRegionalType,
-      beta: expertEdit.beta, relax: expertEdit.relax,
-      weakConcavEliminate: expertEdit.weakConcavEliminate,
-      isolatedOcean: expertEdit.isolatedOcean
-    });
-    const summary = await invoke("project_summary", { yaml });
-    // CMRC's merge criteria are the requirement on their own: the specified
-    // and threshold sources keep their settings but take no part.
-    const mergeOn = refine.algorithm === "certified" && refine.certifiedRequirement === "merge";
-    const cvsmUniformOn = refine.algorithm === "cvsm" && !!refine.cvsmUniformOnly;
-    const specifiedOn = !!refine.enabled && !mergeOn && !cvsmUniformOn;
-    const thresholdSourceEnabled = !mergeOn && !cvsmUniformOn && thresholdRefine.enabled && (hasEnabledThresholdLayer(summary) || hasEnabledHydroRefinement(summary));
-    const refinementEnabled = thresholdSourceEnabled || specifiedOn || mergeOn || cvsmUniformOn;
-    const maxRefinePasses = METHOD_C_MAX_REFINEMENT_LEVEL;
-    const requestedPasses = template && template.maxPasses != null ? template.maxPasses : maxPasses;
-    const refinementPasses = refinementEnabled
-      ? Math.min(maxRefinePasses, Math.max(1, requestedPasses == null ? (summary.max_passes || 1) : requestedPasses))
-      : 0;
-    if (specifiedOn) {
-      const required = refine.kind === "radius" ? [refine.lon, refine.lat, refine.radiusKm]
-        : refine.kind === "bbox" ? [refine.w, refine.e, refine.s, refine.n] : [];
-      if (!required.every(Number.isFinite)) {
-        throw new Error(zh() ? "指定细化坐标或半径无效；请在细化步骤修正后重试。" : "Specified refinement coordinates or radius are invalid; correct them in the Refinement step.");
+    const capTarget = refine.algorithm === "cvsm" ? refine.cvsmMaximumLevel : METHOD_C_MAX_REFINEMENT_LEVEL;
+    const { maxIterSpc, maxIterCal } = cappedPassOverrides(capTarget);
+    // Each command validates its output. Lower stale overrides before narrowing
+    // the cap, but defer any increases until the new backend is in place.
+    if (baseProjectYaml) {
+      const preExpertSum = await invoke("project_summary", { yaml });
+      const curSpc = preExpertSum.expert_max_iter_spc;
+      const curCal = preExpertSum.expert_max_iter_cal;
+      if (curSpc > capTarget || curCal > capTarget) {
+        yaml = await invoke("set_expert", {
+          yaml, nxp: preExpertSum.expert_nxp ?? null, openmp: preExpertSum.expert_openmp ?? null,
+          niter: preExpertSum.expert_niter ?? null, niterRefine: preExpertSum.expert_niter_refine ?? null,
+          maxIterSpc: curSpc > capTarget ? maxIterSpc : curSpc,
+          maxIterCal: curCal > capTarget ? maxIterCal : curCal,
+          halo: preExpertSum.expert_halo ?? null,
+          maxTransitionRow: preExpertSum.expert_max_transition_row ?? null,
+          setDisType: preExpertSum.expert_set_dis_type ?? null,
+          numRc: preExpertSum.expert_num_rc ?? null,
+          vertexPretectLayers: preExpertSum.expert_vertex_pretect_layers ?? null,
+          springGlobalType: preExpertSum.expert_spring_global_type ?? null,
+          springRegionalType: preExpertSum.expert_spring_regional_type ?? null,
+          beta: preExpertSum.expert_beta ?? null, relax: preExpertSum.expert_relax ?? null,
+          weakConcavEliminate: preExpertSum.expert_weak_concav_eliminate ?? null,
+          isolatedOcean: preExpertSum.expert_isolated_ocean ?? null
+        });
       }
     }
-    yaml = await invoke("set_specified_refinement", {
-      yaml, enabled: specifiedOn,
-      kind: refine.kind || "radius",
-      ...(specifiedOn && (refine.kind || "radius") === "radius" ? { lon: refine.lon ?? 0, lat: refine.lat ?? 0, radiusKm: refine.radiusKm ?? 100 } : {}),
-      ...(specifiedOn && refine.kind === "bbox" ? { w: refine.w ?? DEFAULT_BBOX[0], e: refine.e ?? DEFAULT_BBOX[1], s: refine.s ?? DEFAULT_BBOX[2], n: refine.n ?? DEFAULT_BBOX[3] } : {}),
-      path: refine.path
-    });
-    if (specifiedOn && refine.kind === "close") {
-      yaml = await applyCloseBoundary(yaml, "specified", refine.closeBoundary);
-    }
-
+    // Configure backend and algorithm options BEFORE final set_expert so CVSM
+    // projects with max_iter_{spc,cal} > 5 validate cleanly.
     const adaptiveOn = refine.algorithm !== "certified" && refine.algorithm !== "cvsm" && (refine.route || "adaptive") === "adaptive";
     const hfieldOn = refine.algorithm !== "certified" && refine.algorithm !== "cvsm" && (refine.route || "adaptive") === "hfield";
     yaml = await invoke("set_adaptive_refinement", {
@@ -2633,10 +2618,6 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     yaml = await invoke("set_refinement_backend", {
       yaml, backend: refine.algorithm || "method_c"
     });
-    // Algorithm options go in before refinement is switched on: set_refinement
-    // validates the whole project, and some combinations are valid only with
-    // the options applied (CMRC safe_mother_only is how a closed global ICON
-    // mesh may be refined).
     if (refine.algorithm === "lepp_delaunay") {
       yaml = await invoke("set_method_c_algorithm_options", {
         yaml,
@@ -2676,21 +2657,80 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       });
     }
     if (refine.algorithm === "cvsm") {
+      const preSummary = await invoke("project_summary", { yaml });
+      const isIconClosedSphere = String(preSummary.model_format || "").toLowerCase() === "icon"
+        && preSummary.cell === "tri"
+        && (preSummary.target_kind === "atmosphere" || preSummary.target_kind === "earth")
+        && preSummary.domain === "global";
+      const cvsmHeptagonsEffective = !isIconClosedSphere && refine.cvsmAllowHeptagons !== "false";
+      const cvsmFarSideAllowed = !cvsmUniformOn && !cvsmHeptagonsEffective;
       yaml = await invoke("set_cvsm_options", {
         yaml,
         uniformOnly: !!refine.cvsmUniformOnly,
         allowHeptagons: refine.cvsmAllowHeptagons === "auto" ? null : refine.cvsmAllowHeptagons === "true",
-        allowFarSideCoarsening: !!refine.cvsmAllowFarSideCoarsening,
-        delivery: refine.cvsmDelivery,
+        allowFarSideCoarsening: cvsmFarSideAllowed && !!refine.cvsmAllowFarSideCoarsening,
+        // A single-shape delivery follows an explicit target cell edit.
+        delivery: pending?.cell && refine.cvsmDelivery !== "coupled" ? cell : refine.cvsmDelivery,
         angleContract: refine.cvsmAngleContract,
         maximumLevel: refine.cvsmMaximumLevel,
         maximumCells: refine.cvsmMaximumCells,
         gradationRingsPerLevel: refine.cvsmGradationRingsPerLevel
       });
     }
+    const spring = springTypesFor(expertEdit.springStrategy);
+    const validInt = (value) => value == null || Number.isInteger(value);
+    const validFloat = (value) => value == null || Number.isFinite(value);
+    const validIntList = (value) => value == null || (Array.isArray(value) && value.every(Number.isInteger));
+    if (![expertEdit.openmp, expertEdit.niter, expertEdit.niterRefine].every(validInt) ||
+        ![expertEdit.beta, expertEdit.relax].every(validFloat) ||
+        ![expertEdit.halo, expertEdit.maxTransitionRow].every(validIntList)) {
+      throw new Error(zh() ? "专家参数包含无效数字；请修正后重试。" : "Expert settings contain invalid numbers; correct them before saving or running.");
+    }
+    yaml = await invoke("set_expert", {
+      yaml, nxp: expertEdit.nxp, openmp: expertEdit.openmp, niter: expertEdit.niter,
+      niterRefine: expertEdit.niterRefine, maxIterSpc, maxIterCal,
+      halo: expertEdit.halo,
+      maxTransitionRow: expertEdit.maxTransitionRow,
+      setDisType: expertEdit.setDisType,
+      numRc: expertEdit.numRc,
+      vertexPretectLayers: expertEdit.vertexPretectLayers,
+      springGlobalType: spring.springGlobalType, springRegionalType: spring.springRegionalType,
+      beta: expertEdit.beta, relax: expertEdit.relax,
+      weakConcavEliminate: expertEdit.weakConcavEliminate,
+      isolatedOcean: expertEdit.isolatedOcean
+    });
+    const summary = await invoke("project_summary", { yaml });
+    const thresholdSourceEnabled = !refine.suspended && !mergeOn && !cvsmUniformOn && thresholdRefine.enabled && (hasEnabledThresholdLayer(summary) || hasEnabledHydroRefinement(summary));
+    const refinementEnabled = !refine.suspended && (thresholdSourceEnabled || specifiedOn || mergeOn || cvsmUniformOn);
+    const maxRefinePasses = refine.algorithm === "cvsm"
+      ? (Number.isFinite(Number(refine.cvsmMaximumLevel)) && Number(refine.cvsmMaximumLevel) >= 1 ? Math.min(20, Math.trunc(Number(refine.cvsmMaximumLevel))) : 1)
+      : METHOD_C_MAX_REFINEMENT_LEVEL;
+    const requestedPasses = template && template.maxPasses != null ? template.maxPasses : maxPasses;
+    const refinementPasses = refinementEnabled && !cvsmUniformOn
+      ? Math.min(maxRefinePasses, Math.max(1, requestedPasses == null ? (summary.max_passes || 1) : requestedPasses))
+      : 0;
+    if (specifiedOn) {
+      const required = refine.kind === "radius" ? [refine.lon, refine.lat, refine.radiusKm]
+        : refine.kind === "bbox" ? [refine.w, refine.e, refine.s, refine.n] : [];
+      if (!required.every(Number.isFinite)) {
+        throw new Error(zh() ? "指定细化坐标或半径无效；请在细化步骤修正后重试。" : "Specified refinement coordinates or radius are invalid; correct them in the Refinement step.");
+      }
+    }
+    yaml = await invoke("set_specified_refinement", {
+      yaml, enabled: specifiedOn,
+      kind: refine.kind || "radius",
+      ...(specifiedOn && (refine.kind || "radius") === "radius" ? { lon: refine.lon ?? 0, lat: refine.lat ?? 0, radiusKm: refine.radiusKm ?? 100 } : {}),
+      ...(specifiedOn && refine.kind === "bbox" ? { w: refine.w ?? DEFAULT_BBOX[0], e: refine.e ?? DEFAULT_BBOX[1], s: refine.s ?? DEFAULT_BBOX[2], n: refine.n ?? DEFAULT_BBOX[3] } : {}),
+      path: refine.path,
+      ...(!specifiedOn && !thresholdSourceEnabled && !template && (!!baseProjectYaml || cvsmUniformOn) ? { preserveWhenDisabled: true } : {})
+    });
+    if (specifiedOn && refine.kind === "close") {
+      yaml = await applyCloseBoundary(yaml, "specified", refine.closeBoundary);
+    }
+
     // Validate active demands only after their consuming route is configured.
     yaml = await invoke("set_refinement", {
-      yaml, enabled: refinementEnabled, thresholdEnabled: !!thresholdRefine.enabled && !mergeOn,
+      yaml, enabled: refinementEnabled, thresholdEnabled: !!thresholdRefine.enabled && (refine.suspended || (!mergeOn && !cvsmUniformOn)),
       maxPasses: refinementPasses
     });
     if (baseProjectYaml) {
@@ -2741,6 +2781,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     const result = projectEditQueue.then(async () => {
       const deliveryDraft = colmMeshDelivery;
       const mpasFormatDraft = mpasNetcdfFormat;
+      const cvsmDeliveryDraft = specifiedRefine.cvsmDelivery;
       let yaml, summary;
       try {
         yaml = await candidateYaml();
@@ -2754,6 +2795,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       lastSummary = { ...summary, _valid: true, _err: null };
       targetEdit = { kind: summary.target_kind, modelFormat: summary.model_format };
       cellEdit = String(summary.cell || "").toLowerCase() === "tri" ? "tri" : "hex";
+      if (summary.refinement_backend === "cvsm" && specifiedRefine.cvsmDelivery === cvsmDeliveryDraft) specifiedRefine.cvsmDelivery = summary.cvsm_delivery;
       if (colmMeshDelivery === deliveryDraft) colmMeshDelivery = { enabled: !!summary.colm_mesh_enabled, pixelsPerDegree: summary.colm_mesh_pixels_per_degree || 240 };
       if (mpasNetcdfFormat === mpasFormatDraft) mpasNetcdfFormat = summary.mpas_netcdf_format || "netcdf4";
       for (const k of Object.keys(layerEdits)) delete layerEdits[k];
@@ -3305,9 +3347,11 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     };
 
     const regionalRefine = sum.domain === "regional";
-    const nMax = (typeof refinementBackend !== "undefined" && refinementBackend === "cvsm") ? 20 : METHOD_C_MAX_REFINEMENT_LEVEL;
+    const nMax = specifiedRefine.algorithm === "cvsm"
+      ? (Number.isFinite(Number(specifiedRefine.cvsmMaximumLevel)) && Number(specifiedRefine.cvsmMaximumLevel) >= 1 ? Math.min(20, Math.trunc(Number(specifiedRefine.cvsmMaximumLevel))) : 1)
+      : METHOD_C_MAX_REFINEMENT_LEVEL;
     const refinementEnabled = (thresholdRefine.enabled && (hasEnabledThresholdLayer(sum) || hasEnabledHydroRefinement(sum))) || !!specifiedRefine.enabled;
-    if (refinementEnabled) {
+    if (refinementEnabled && !specifiedRefine.suspended) {
       if (maxPasses > nMax) maxPasses = nMax;
       if (maxPasses < 1) maxPasses = 1;
     }
@@ -3514,6 +3558,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     </div>`;
     const cvsmHeptagonsEffective = !iconClosedSphere && specifiedRefine.cvsmAllowHeptagons !== "false";
     const cvsmFarSideDisabled = !!specifiedRefine.cvsmUniformOnly || cvsmHeptagonsEffective;
+    if (cvsmFarSideDisabled) specifiedRefine.cvsmAllowFarSideCoarsening = false;
     const cvsmOptions = `<div id="cvsmOptions" style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-top:12px">
       <div style="font-weight:700;margin-bottom:10px">CVSM · ${z?"物理与拓扑选项":"physical & topological controls"}</div>
       <div class="grid2">
@@ -3522,7 +3567,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         ${field(z?"是否允许背面变粗":"Allow far-side coarsening",`<select class="select" id="cvsmAllowFarSideCoarsening"${cvsmFarSideDisabled?" disabled":""}><option value="off" ${!specifiedRefine.cvsmAllowFarSideCoarsening?"selected":""}>${z?"不允许（背面 ≥ 基准分辨率，全覆盖认证）":"Forbid (far side ≥ base, full-coverage certified)"}</option><option value="on" ${specifiedRefine.cvsmAllowFarSideCoarsening?"selected":""}>${z?"允许（固定网格数，认证共形拉伸）":"Allow (fixed cell count, certified conformal stretch)"}</option></select>`,cvsmFarSideDisabled ? (z?"仅在开启加密且禁止七边形时可选":"available only when refining with heptagons forbidden") : "")}
         ${field(z?"交付":"Delivery",`<select class="select" id="cvsmDelivery"><option value="tri" ${specifiedRefine.cvsmDelivery==="tri"?"selected":""}>Tri</option><option value="hex" ${specifiedRefine.cvsmDelivery==="hex"?"selected":""}>Hex / Voronoi</option><option value="coupled" ${specifiedRefine.cvsmDelivery==="coupled"?"selected":""}>Coupled</option></select>`)}
         ${field(z?"角度合同":"Angle contract",`<select class="select" id="cvsmAngleContract"><option value="legacy_strict_40_to_80" ${specifiedRefine.cvsmAngleContract==="legacy_strict_40_to_80"?"selected":""}>${z?"Legacy 严格 40°–80°":"Legacy strict 40°–80°"}</option><option value="domain_quality_38_to_82_v1" ${specifiedRefine.cvsmAngleContract==="domain_quality_38_to_82_v1"?"selected":""}>${z?"DQX 几何 38°–82°（偏好 40°–80°）":"DQX geometry 38°–82° (prefers 40°–80°)"}</option></select>`)}
-        ${expertField(z?"最高母网格级":"Maximum mother level",`<input class="input" type="number" id="cvsmMaximumLevel" min="0" max="20" step="1" value="${specifiedRefine.cvsmMaximumLevel}">`)}
+        ${expertField(z?"最高母网格级":"Maximum mother level",`<input class="input" type="number" id="cvsmMaximumLevel" min="${specifiedRefine.cvsmUniformOnly ? 0 : 1}" max="20" step="1" value="${specifiedRefine.cvsmMaximumLevel}">`)}
         ${expertField(z?"最大单元数":"Maximum cells",`<input class="input" type="number" id="cvsmMaximumCells" min="1" step="1" value="${specifiedRefine.cvsmMaximumCells}">`)}
         ${expertField(z?"每级渐变图环":"Gradation rings per level",`<input class="input" type="number" id="cvsmGradationRingsPerLevel" min="1" step="1" value="${specifiedRefine.cvsmGradationRingsPerLevel}">`)}
         ${field(z?"CVSM 认证":"CVSM certificate",`<input class="input" value="Euler 2 · charge 12 · primal/dual/requirement/remap" disabled>`,z?"区域域（LAM）自动从闭球认证父网裁剪发布":"regional domains (LAM) are automatically cut out from the certified spherical parent")}
@@ -3647,6 +3692,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         : draftError || (z ? "两个策略可独立启用，也可同时启用。" : "The two strategies can be enabled independently or together.");
       const anchor = ch;
       const switches = `<div class="grid2" id="refinementStrategySwitches" style="margin-top:12px">
+        ${specifiedRefine.suspended && (thresholdRefine.enabled || certifiedMergeOn || (algorithm === "cvsm" && specifiedRefine.cvsmUniformOnly))
+          ? `<div style="grid-column:1/-1">${z?"项目已停用细化，保留以下设置。":"Refinement is off. The settings below are saved."} <button type="button" class="btn" id="resumeRefinement">${z?"启用选中的策略":"Enable selected strategies"}</button></div>` : ""}
         ${field(z?"指定细化":"Specified refinement",`<label style="display:flex;gap:8px;align-items:center;height:38px"><input type="checkbox" id="specifiedRefineOn" ${specifiedRefine.enabled && !certifiedMergeOn ? "checked" : ""} ${certifiedMergeOn ? "disabled" : ""}>${z?"启用后显示指定区域设置":"Show specified-region settings"}</label>`)}
         ${field(z?"阈值细化":"Threshold refinement",`<label style="display:flex;gap:8px;align-items:center;height:38px"><input type="checkbox" id="thresholdRefineOn" ${thresholdRefine.enabled && !certifiedMergeOn ? "checked" : ""} ${certifiedMergeOn ? "disabled" : ""}>${z?"启用后显示数据判据设置":"Show data-criterion settings"}</label>`)}
         ${algorithm==="certified" ? field(z?"合并判据（CMRC）":"Merge criteria (CMRC)",`<label style="display:flex;gap:8px;align-items:center;height:38px"><input type="checkbox" id="certifiedMergeOn" ${certifiedMergeOn ? "checked" : ""}>${z?"父单元均匀才合并，取代指定与阈值细化":"a parent merges only where homogeneous; replaces specified and threshold refinement"}</label>`) : ""}
@@ -3682,8 +3729,15 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       const specifiedCloseText = document.getElementById("specifiedClosePathText");
       if (specifiedCloseText) specifiedCloseText.textContent = specifiedRefine.path ? "📄 " + specifiedRefine.path : (z ? "📄 点击选择 SHP/NML/NetCDF/TXT" : "📄 Choose SHP/NML/NetCDF/TXT");
       const thresholdOn = document.getElementById("thresholdRefineOn");
+      const resume = document.getElementById("resumeRefinement");
+      if (resume) resume.onclick = () => {
+        specifiedRefine.suspended = false;
+        clearRunArtifacts();
+        enhanceRefinementStep();
+      };
       if (thresholdOn) thresholdOn.onchange = () => {
         thresholdRefine.enabled = thresholdOn.checked;
+        if (thresholdOn.checked) specifiedRefine.suspended = false;
         // Canonical nesting refuses threshold criteria on the point + radius
         // route (METHOD_C_ADAPTIVE_SUSPENDED) and serves them on the h-field.
         // As for red-green, only the default route moves.
@@ -3832,13 +3886,19 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       const cvsmUniformOnly = document.getElementById("cvsmUniformOnly");
       if (cvsmUniformOnly) cvsmUniformOnly.onchange = () => {
         specifiedRefine.cvsmUniformOnly = cvsmUniformOnly.value === "on";
+        if (specifiedRefine.cvsmUniformOnly) {
+          specifiedRefine.suspended = false;
+          specifiedRefine.cvsmAllowFarSideCoarsening = false;
+        }
         clearRunArtifacts();
         enhanceRefinementStep();
       };
       const cvsmAllowHeptagons = document.getElementById("cvsmAllowHeptagons");
       if (cvsmAllowHeptagons) cvsmAllowHeptagons.onchange = () => {
         specifiedRefine.cvsmAllowHeptagons = cvsmAllowHeptagons.value;
-        if (cvsmAllowHeptagons.value !== "false") specifiedRefine.cvsmAllowFarSideCoarsening = false;
+        if (cvsmAllowHeptagons.value === "true" || (!iconClosedSphere && cvsmAllowHeptagons.value !== "false")) {
+          specifiedRefine.cvsmAllowFarSideCoarsening = false;
+        }
         clearRunArtifacts();
         enhanceRefinementStep();
       };
@@ -3862,10 +3922,22 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         ["cvsmMaximumCells", "cvsmMaximumCells", true],
         ["cvsmGradationRingsPerLevel", "cvsmGradationRingsPerLevel", true],
       ].forEach(([id, key, integer]) => bindAlgorithmNumber(id, key, integer));
+      const cvsmMaxLevelEl = document.getElementById("cvsmMaximumLevel");
+      if (cvsmMaxLevelEl) cvsmMaxLevelEl.onchange = () => {
+        const value = readNum(cvsmMaxLevelEl);
+        specifiedRefine.cvsmMaximumLevel = Number.isInteger(value) ? value : cvsmMaxLevelEl.value;
+        if (Number.isInteger(value) && value >= (specifiedRefine.cvsmUniformOnly ? 0 : 1) && value <= 20) {
+          Object.assign(expertEdit, cappedPassOverrides(value));
+          expertEdit.enabled = expertEnabled();
+        }
+        clearRunArtifacts();
+        enhanceRefinementStep();
+      };
       const certifiedMergeSwitch = document.getElementById("certifiedMergeOn");
       if (certifiedMergeSwitch) certifiedMergeSwitch.onchange = () => {
         specifiedRefine.certifiedRequirement = certifiedMergeSwitch.checked ? "merge" : "discrete";
         if (certifiedMergeSwitch.checked) {
+          specifiedRefine.suspended = false;
           // The merge criteria are reverse coarsening of a regional domain.
           specifiedRefine.certifiedMode = "reverse_coarsening";
           // Two levels below the base to start from, in round metres.
@@ -4082,6 +4154,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
     };
     if (specOn) specOn.onchange = () => {
       specifiedRefine.enabled = specOn.checked;
+      if (specOn.checked) specifiedRefine.suspended = false;
       if (specOn.checked && specKind) syncSpecified();
       else if (specOn.checked) {
         // The detailed controls are not mounted until this switch is enabled.
@@ -4295,7 +4368,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
       expertEdit.enabled = expertEnabled();
       const algorithmDefaults = defaultAlgorithmControls();
       specifiedRefine = {
-        enabled: !!sum.specified_refine_enabled,
+        suspended: !sum.refine_enabled,
+        enabled: !!sum.refine_enabled && !!sum.specified_refine_enabled,
         kind: sum.specified_refine_kind || "radius",
         lon: sum.specified_refine_lon ?? null,
         lat: sum.specified_refine_lat ?? null,
@@ -4908,7 +4982,7 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
           try { renderStep(6); }
           catch (e) { logLine((zh() ? "⚠ 结果面板刷新失败，继续加载网格：" : "⚠ result panel refresh failed; continuing mesh load: ") + e); }
         }
-        if (runInfo && runInfo.ok && runInfo.gridfile) loadQualityAndMesh(runInfo.gridfile);
+        if (runInfo && runInfo.ok && runInfo.gridfile) loadQualityAndMesh(runInfo.gridfile, runInfo.delivery?.quality);
         else if (runInfo && runInfo.ok) {
           logLine(zh() ? "⚠ 引擎未报告 gridfile；跳过质量分析和地图叠加。" : "⚠ engine did not report gridfile; skipping quality and map overlay.");
           renderMissingGridfile();
@@ -4992,6 +5066,8 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
         colm_mesh_input: ["CoLM 网格输入", "CoLM mesh input"],
         fvcom_mesh_input: ["FVCOM 网格", "FVCOM mesh"],
         fvcom_2dm: ["FVCOM .2dm", "FVCOM .2dm"],
+        fvcom_grd: ["FVCOM 网格数据", "FVCOM grid data"],
+        fvcom_obc: ["FVCOM 开边界节点", "FVCOM open boundary nodes"],
       };
       return names[key] ? names[key][zh() ? 0 : 1] : key;
     };
@@ -5268,16 +5344,15 @@ let expertEdit = { enabled: false, nxp: null, openmp: null, niter: null, niterRe
 
   }
   function readMeshQuality(gridfile) {
-    const certificate = runInfo && runInfo.certified && runInfo.certified.certificate;
-    const certifiedMinimum = certificate && certificate.angle_contract === "legacy_strict_40_to_80" ? 40
-      : (certificate && certificate.angle_contract === "domain_quality_38_to_82_v1" ? 38 : NaN);
+    // Legacy engines lack a final report. The certificate's interior window
+    // cannot serve as a global warning threshold for snapped wall cells.
     const summary = runInfo && runInfo.summary;
-    const projectMinimum = summary ? Number(summary.min_angle_deg) : NaN;
     return invoke("mesh_quality", {
       gridfile,
       kind: meshViewKind(),
-      minAngleDeg: Number.isFinite(certifiedMinimum) ? certifiedMinimum : (Number.isFinite(projectMinimum) ? projectMinimum : DEFAULT_MIN_ANGLE_DEG),
-      onViolation: Number.isFinite(certifiedMinimum) ? "block" : ((summary && summary.on_violation) || "warn")
+      minAngleDeg: summary?.min_angle_deg ?? DEFAULT_MIN_ANGLE_DEG,
+      onViolation: summary?.on_violation || "warn",
+      landSurface: String((summary && summary.target_kind) || "").toLowerCase() === "land"
     });
   }
   function loadMeshMeritCells(gridfile, kind, cellStride, previewToken) {

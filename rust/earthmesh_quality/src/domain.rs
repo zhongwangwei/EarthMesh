@@ -245,7 +245,7 @@ pub fn region_spherical_distances(
                         boundary_km = 0.0;
                     }
                 }
-                for &(lon, lat) in polygon {
+                for (k, &(lon, lat)) in polygon.iter().enumerate() {
                     if target.contains(lon, lat) {
                         target_km = 0.0;
                     }
@@ -254,6 +254,38 @@ pub fn region_spherical_distances(
                         boundary_km = boundary_km.min(distance);
                         if !target.contains(lon, lat) {
                             target_km = target_km.min(distance);
+                        }
+                    }
+                    // Also sample interior points along each great-circle edge so
+                    // an edge grazing near the target boundary isn't missed when
+                    // its endpoints lie farther away.
+                    let (lon2, lat2) = polygon[(k + 1) % polygon.len()];
+                    let to_xyz = |lo: f64, la: f64| {
+                        let (sl, cl) = lo.to_radians().sin_cos();
+                        let (sp, cp) = la.to_radians().sin_cos();
+                        [cp * cl, cp * sl, sp]
+                    };
+                    let a = to_xyz(lon, lat);
+                    let b = to_xyz(lon2, lat2);
+                    for t in [0.25_f64, 0.5, 0.75] {
+                        let x = a[0] * (1.0 - t) + b[0] * t;
+                        let y = a[1] * (1.0 - t) + b[1] * t;
+                        let z = a[2] * (1.0 - t) + b[2] * t;
+                        let norm = (x * x + y * y + z * z).sqrt();
+                        if !norm.is_finite() || norm <= 1.0e-12 {
+                            continue;
+                        }
+                        let mlon = y.atan2(x).to_degrees();
+                        let mlat = (z / norm).clamp(-1.0, 1.0).asin().to_degrees();
+                        if target.contains(mlon, mlat) {
+                            target_km = 0.0;
+                        }
+                        if let Some(distance) = target.distance_to_boundary_radians(mlon, mlat) {
+                            let distance = distance * EARTH_RADIUS_KM;
+                            boundary_km = boundary_km.min(distance);
+                            if !target.contains(mlon, mlat) {
+                                target_km = target_km.min(distance);
+                            }
                         }
                     }
                 }

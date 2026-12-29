@@ -249,8 +249,11 @@ automatically.
   repair either an already-refined mesh or a uniform pass-zero baseline; its
   generated quality repair remains local and is accepted only when guarded
   quality metrics strictly improve.
-- The quality dashboard treats polygon side counts as observed cell makeup, not
-  topology failures; failures come from gates and topology issues.
+- The quality dashboard uses the selected mesh's validated final delivery report.
+  For older engines without a delivery record, Studio runs a separate check with
+  the project's quality settings. Interior certificate angles and snapped-wall
+  limits are distinct from the project's minimum-angle warning threshold.
+  Polygon side counts describe the mesh. Gates and topology issues determine failures.
 
 Open/recent/New requests use latest-request ownership, including summary and
 validation callbacks. A slow older request cannot replace the newer project;
@@ -338,11 +341,11 @@ Rust record/capture regressions; controlled IPC promises also test stale quality
 preview and coastal callbacks, selected-run settings, and visible current errors.
 An optional real-CLI smoke test covers Land/CoLM
 TRI and HEX, CoLM without raster opt-in, Atmosphere/MPAS, regional Ocean/FVCOM,
-and legal TRI/MPAS native-only pairings (global and circle domain). The circle
-smoke uses an 8,000 km radius to retain cells on the very coarse NXP3 parent.
-NXP3 uniform grids and synthetic constant
-masks make this a delivery-boundary check, not a realistic coastline,
-refinement-quality, performance, or solver benchmark.
+and legal TRI/MPAS native-only pairings (global and circle domain). The MPAS
+circle uses an 8,000 km radius to retain cells on the coarse NXP3 parent.
+The NXP32 FVCOM circle snaps the outer wall and checks that a minimum angle
+between the 25° project threshold and 38° interior limit keeps the delivered
+PASS on both cards. The fixtures use synthetic constant masks.
 
 With existing Python netCDF4/numpy and Playwright installations, run from the
 repository root (no packages are installed by these checks):

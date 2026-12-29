@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use earthmesh_mesh::{CartesianPoint, MeshState, MESH_STATE_FIRST_ID};
 
+use crate::certificate::AngleContractId;
+
+use super::hybrid_polish::internal_angle_guard;
 use super::scvt_lbfgs::{optimize_scvt_lbfgs_ex, ScvtOptConfig};
 use super::size_field::SmoothSizeField;
 use super::topology_cleanup::cleanup_degrees;
@@ -24,15 +27,20 @@ fn edge_key(a: usize, b: usize) -> (usize, usize) {
 /// progressive per-octave SCVT relaxation and dislocation cleanup.
 /// Preserves placeholder slots `0..MESH_STATE_FIRST_ID` so the 12 original
 /// icosahedral pentagon slot indices stay unchanged.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn refine_mesh_dyadic_crystal(
     mother_mesh: &MeshState,
     field: &SmoothSizeField,
-    ico_pentagons: &[usize; 12],
+    ico_pentagons: &mut [usize; 12],
     chosen_level: usize,
+    angle_contract: AngleContractId,
     sphere_radius: f64,
     max_cells: usize,
     thresh_factor: f64,
 ) -> Result<MeshState, String> {
+    let angle_guard = internal_angle_guard(angle_contract);
+    let soft_lo = (angle_guard.0 + 2.25).min(43.5);
+    let soft_hi = (angle_guard.1 - 5.5).max(75.0);
     let mut verts: Vec<CartesianPoint> = mother_mesh.vertices().to_vec();
     let mut tris: Vec<[usize; 3]> = mother_mesh.triangles().to_vec();
 
@@ -42,11 +50,9 @@ pub(crate) fn refine_mesh_dyadic_crystal(
         let mut split_edges = BTreeSet::new();
 
         for (t, &[a, b, c]) in tris.iter().enumerate().skip(MESH_STATE_FIRST_ID) {
-            let (Some(pa), Some(pb), Some(pc)) = (
-                unit_xyz(verts[a]),
-                unit_xyz(verts[b]),
-                unit_xyz(verts[c]),
-            ) else {
+            let (Some(pa), Some(pb), Some(pc)) =
+                (unit_xyz(verts[a]), unit_xyz(verts[b]), unit_xyz(verts[c]))
+            else {
                 continue;
             };
             let Some(center) = normalize_p(add_p(add_p(pa, pb), pc)) else {
@@ -165,29 +171,52 @@ pub(crate) fn refine_mesh_dyadic_crystal(
                 &octave_field,
                 sphere_radius,
                 6,
-                40,
+                60,
                 ScvtOptConfig {
                     beta: 1.0,
                     quad_depth: 0,
                     max_step_factor: 0.25,
                     degree_bounded: true,
+                    soft_angle_barrier: Some((soft_lo, soft_hi, 80.0)),
                     ..ScvtOptConfig::default()
                 },
             );
-            cleanup_degrees(&mut step_mesh, &octave_field, ico_pentagons, sphere_radius, 8);
+            cleanup_degrees(
+                &mut step_mesh,
+                &octave_field,
+                ico_pentagons,
+                sphere_radius,
+                8,
+                max_cells,
+            );
             let _ = legalize_all_illegal_edges(&mut step_mesh, 8);
 
-            // Rebuild flat (verts, tris) preserving placeholder slots 0..MESH_STATE_FIRST_ID
-            // and original icosahedral pentagon indices.
-            verts = step_mesh.vertices().to_vec();
+            // Compact active vertices and triangles into flat (verts, tris),
+            // preserving placeholder slots 0..MESH_STATE_FIRST_ID and remapping
+            // ico_pentagons so deleted degree-3/4 slots are never resurrected
+            // as degree-0 orphans by MeshState::from_parts on the next octave.
+            let old_verts = step_mesh.vertices();
+            let mut slot_map = vec![usize::MAX; old_verts.len()];
+            let mut new_verts = Vec::with_capacity(step_mesh.vertex_count() + MESH_STATE_FIRST_ID);
+            new_verts.extend_from_slice(&old_verts[..MESH_STATE_FIRST_ID]);
+            for slot in step_mesh.active_vertex_slots() {
+                slot_map[slot] = new_verts.len();
+                new_verts.push(old_verts[slot]);
+            }
+            for p in ico_pentagons.iter_mut() {
+                let mapped = *slot_map.get(*p).unwrap_or(&usize::MAX);
+                *p = if mapped == usize::MAX { 0 } else { mapped };
+            }
             let mut live_tris =
                 Vec::with_capacity(step_mesh.triangle_count() + MESH_STATE_FIRST_ID);
             for _ in 0..MESH_STATE_FIRST_ID {
                 live_tris.push([0, 0, 0]);
             }
             for t in step_mesh.active_triangle_slots() {
-                live_tris.push(step_mesh.triangles()[t]);
+                let [a, b, c] = step_mesh.triangles()[t];
+                live_tris.push([slot_map[a], slot_map[b], slot_map[c]]);
             }
+            verts = new_verts;
             tris = live_tris;
         }
     }
@@ -195,7 +224,14 @@ pub(crate) fn refine_mesh_dyadic_crystal(
     let mut mesh = MeshState::from_parts(verts, tris)
         .map_err(|errs| format!("density_scvt dyadic crystal MeshState invalid: {errs:?}"))?;
     let _ = legalize_all_illegal_edges(&mut mesh, 16);
-    cleanup_degrees(&mut mesh, field, ico_pentagons, sphere_radius, 10);
+    cleanup_degrees(
+        &mut mesh,
+        field,
+        ico_pentagons,
+        sphere_radius,
+        10,
+        max_cells,
+    );
     let _ = legalize_all_illegal_edges(&mut mesh, 8);
     Ok(mesh)
 }

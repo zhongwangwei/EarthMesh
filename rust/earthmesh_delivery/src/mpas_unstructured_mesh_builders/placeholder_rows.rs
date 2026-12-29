@@ -630,11 +630,10 @@ fn drain_prefix<T>(values: &mut Vec<T>, count: usize) {
 fn has_single_placeholder_row(mesh: &UnstructuredMesh) -> bool {
     mesh.m_to_w
         .first()
-        .is_some_and(|row| row.iter().all(|value| *value == 1))
-        && mesh
-            .w_to_m
-            .first()
-            .is_some_and(|row| !row.is_empty() && row.iter().all(|value| *value == 1))
+        .is_some_and(|row| row.iter().all(|value| *value == 0 || *value == 1))
+        && mesh.w_to_m.first().is_some_and(|row| {
+            !row.is_empty() && row.iter().all(|value| *value == 0 || *value == 1)
+        })
         && mesh
             .n_w_to_m
             .first()

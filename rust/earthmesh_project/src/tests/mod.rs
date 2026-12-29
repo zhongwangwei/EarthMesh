@@ -3284,17 +3284,21 @@ fn cvsm_backend_roundtrips_lowers_validates_global_icon_mpas_and_regional() {
     project.refinement.backend = RefinementBackend::Cvsm;
     project.refinement.cvsm.allow_heptagons = None;
     project.refinement.cvsm.delivery = CertifiedDeliveryMode::Coupled;
-    project
-        .validate()
-        .expect("global MPAS CVSM must validate");
+    project.validate().expect("global MPAS CVSM must validate");
     let yaml = project.to_yaml().expect("serialize");
     assert!(yaml.contains("Cvsm"), "{yaml}");
     let parsed = ProjectConfig::from_yaml(&yaml).expect("deserialize");
     assert_eq!(parsed.refinement.backend, RefinementBackend::Cvsm);
     let namelist = parsed.try_lower().expect("lower").to_namelist();
-    assert!(namelist.contains("NL%refine_backend = 'cvsm'"), "{namelist}");
+    assert!(
+        namelist.contains("NL%refine_backend = 'cvsm'"),
+        "{namelist}"
+    );
     assert!(namelist.contains("&cvsm"), "{namelist}");
-    assert!(namelist.contains("NL%allow_heptagons = 'auto'"), "{namelist}");
+    assert!(
+        namelist.contains("NL%allow_heptagons = 'auto'"),
+        "{namelist}"
+    );
 
     // Uniform CVSM needs no refinement source.
     let mut uniform = sample();
@@ -3331,7 +3335,8 @@ fn cvsm_backend_roundtrips_lowers_validates_global_icon_mpas_and_regional() {
     icon.target.cell = MeshCellKind::Tri;
     icon.refinement.cvsm.delivery = CertifiedDeliveryMode::Tri;
     icon.refinement.cvsm.allow_heptagons = None;
-    icon.validate().expect("global ICON CVSM auto must validate");
+    icon.validate()
+        .expect("global ICON CVSM auto must validate");
     icon.refinement.cvsm.allow_heptagons = Some(false);
     icon.refinement.cvsm.allow_far_side_coarsening = true;
     icon.validate()
@@ -3340,7 +3345,7 @@ fn cvsm_backend_roundtrips_lowers_validates_global_icon_mpas_and_regional() {
     icon.refinement.cvsm.allow_far_side_coarsening = false;
     assert!(icon.validate().is_err());
 
-    // Regional cut-out (Route A): allowed for MPAS atmosphere bbox, rejected for coupled/ocean hex.
+    // Regional cut-out (Route A): allowed for MPAS atmosphere/ocean hex bbox, rejected for coupled.
     let mut regional = project.clone();
     regional.domain = DomainConfig::Regional {
         shape: RegionShape::Bbox {
@@ -3355,7 +3360,13 @@ fn cvsm_backend_roundtrips_lowers_validates_global_icon_mpas_and_regional() {
         .validate()
         .expect("regional MPAS CVSM cut-out must validate");
     regional.target.kind = MeshDomainKind::Ocean;
-    regional.target.model_format = ModelFormat::Fvcom;
+    regional.target.model_format = ModelFormat::MpasOcean;
+    regional.target.cell = MeshCellKind::Hex;
+    regional
+        .validate()
+        .expect("regional MPAS-Ocean HEX CVSM cut-out must validate");
+    regional.target.kind = MeshDomainKind::Coupled;
+    regional.target.model_format = ModelFormat::CoLM;
     regional.target.cell = MeshCellKind::Hex;
     assert!(regional.validate().is_err());
 }
@@ -3888,11 +3899,10 @@ fn certified_delivery_must_match_target_cell_when_backend_is_selected() {
     project.refinement.enabled = false;
     project.refinement.certified.delivery = crate::CertifiedDeliveryMode::Hex;
     yaml_round_trip(&project);
-    assert!(!project
-        .try_lower()
-        .expect("inactive CMRC recipe lowers")
-        .to_namelist()
-        .contains("&certified"));
+    let inactive_lowered = project.try_lower().expect("inactive CMRC recipe lowers");
+    assert_eq!(inactive_lowered.mkgrd.refine_backend, "certified");
+    let inactive_nml = inactive_lowered.to_namelist();
+    assert!(!inactive_nml.contains("&certified"), "{inactive_nml}");
 
     project.refinement.backend = crate::RefinementBackend::MethodC;
     project.refinement.enabled = true;
@@ -4261,18 +4271,19 @@ fn cvsm_allows_max_passes_above_five_up_to_maximum_level_while_method_c_stays_ca
         enabled: true,
         value: Some(10.0),
     }];
-    cvsm.refinement.specified_circle = Some(SpecifiedCircleRefinements::One(
-        SpecifiedCircleRefinement {
+    cvsm.refinement.specified_circle =
+        Some(SpecifiedCircleRefinements::One(SpecifiedCircleRefinement {
             lon: 115.0,
             lat: 30.0,
             radius_km: 300.0,
-        },
-    ));
+        }));
     cvsm.refinement.cvsm.maximum_level = 8;
     cvsm.refinement.max_passes = 8;
     cvsm.expert.max_iter_cal = Some(8);
     cvsm.expert.max_iter_spc = Some(8);
-    let lowered = cvsm.try_lower().expect("CVSM level 8 must validate and lower");
+    let lowered = cvsm
+        .try_lower()
+        .expect("CVSM level 8 must validate and lower");
     assert_eq!(lowered.refine.max_iter_cal, 8);
     assert_eq!(lowered.refine.max_iter_spc, 8);
 

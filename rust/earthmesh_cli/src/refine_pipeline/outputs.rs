@@ -231,11 +231,6 @@ pub(super) fn write_refined_outputs(
                 "LOCmesh Method-C specified refine requires a real NL%landtype_file",
             ));
         }
-        let gridnum_perdegree = method_c_source_gridnum_perdegree(
-            source_gridnum_perdegree,
-            config,
-            "Method-C LOC coupling",
-        )?;
         let raw_path = mkgrd_tmpfile_path(
             file_dir,
             nxp,
@@ -252,54 +247,6 @@ pub(super) fn write_refined_outputs(
             hard_center_demand,
         )?;
         let effective_demand = clipped_demand.as_deref().or(hard_center_demand);
-        let land_output_path = file_dir.join("result").join(format!(
-            "gridfile_NXP{nxp:04}_{}{name_suffix}_landmesh.nc4",
-            config.mode_grid.trim(),
-        ));
-        let ocean_output_path = file_dir.join("result").join(format!(
-            "gridfile_NXP{nxp:04}_{}{name_suffix}_oceanmesh.nc4",
-            config.mode_grid.trim(),
-        ));
-        let land_kept = write_landtype_masked_gridfile_with_refine_levels(
-            &output.output,
-            &land_output_path,
-            &config.landtype_file,
-            gridnum_perdegree,
-            config.mode_grid.trim(),
-            "landmesh",
-            None,
-            None,
-            false,
-            effective_demand,
-        )?;
-        let ocean_kept = write_landtype_masked_gridfile_with_refine_levels(
-            &output.output,
-            &ocean_output_path,
-            &config.landtype_file,
-            gridnum_perdegree,
-            config.mode_grid.trim(),
-            "oceanmesh",
-            None,
-            None,
-            config.isolated_ocean,
-            effective_demand,
-        )?;
-        let land_mesh = read_unstructured_mesh_netcdf(&land_output_path)?;
-        let ocean_mesh = read_unstructured_mesh_netcdf(&ocean_output_path)?;
-        crate::validate_published_cell_degrees(&land_mesh, config.mode_grid.trim())?;
-        crate::validate_published_cell_degrees(&ocean_mesh, config.mode_grid.trim())?;
-        let land_output = UnstructuredMeshWriteReport {
-            output: land_output_path,
-            sjx_points: land_mesh.m_points.len(),
-            lbx_points: land_mesh.w_points.len(),
-            dimc: unstructured_dimc(&land_mesh),
-        };
-        let ocean_output = UnstructuredMeshWriteReport {
-            output: ocean_output_path,
-            sjx_points: ocean_mesh.m_points.len(),
-            lbx_points: ocean_mesh.w_points.len(),
-            dimc: unstructured_dimc(&ocean_mesh),
-        };
         let output_stem = output_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -309,62 +256,21 @@ pub(super) fn write_refined_outputs(
                     config.mode_grid.trim()
                 )
             });
-        let standard_dir = file_dir.join("standard");
-        let coupling_csv = standard_dir.join(format!("CoLM_{output_stem}_cells.csv"));
-        let coupling_netcdf_path = standard_dir.join(format!("CoLM_{output_stem}_coupling.nc4"));
-        let manifest_path = standard_dir.join(format!("CoLM_{output_stem}_manifest.json"));
-        let coupling_quality = standard_dir.join(format!("CoLM_{output_stem}_quality.json"));
-        let case_name = config.experiment_name.trim();
-        let counts = write_colm_coupling_csv_from_mesh_with_options(
+        let (kept_total, coupled_outputs) = write_coupled_loc_outputs(
+            config,
+            source_gridnum_perdegree,
+            file_dir,
+            nxp,
+            name_suffix,
             &output.output,
-            &config.landtype_file,
-            gridnum_perdegree,
-            case_name,
-            config.mode_grid.trim(),
-            &coupling_csv,
-            CouplingCsvOptions {
-                fraction_method: config.coupling_fraction_method.trim(),
-                identify_coastline: config.coupling_identify_coastline,
-                identify_river_mouth: config.coupling_identify_river_mouth,
-                cama_root: config
-                    .coupling_identify_river_mouth
-                    .then(|| Path::new(config.coupling_cama_root.trim())),
-                target_dx_km: earthmesh_project::nxp_to_km(nxp as i32),
-            },
+            &output_stem,
+            effective_demand,
+            "Method-C LOC coupling",
+            Path::to_path_buf,
         )?;
-        write_coupling_quality_from_gridfile(
-            &output.output,
-            &config.landtype_file,
-            gridnum_perdegree,
-            &coupling_quality,
-        )?;
-        let coupling_netcdf = write_colm_coupling_netcdf_from_csv(
-            &coupling_csv,
-            &coupling_netcdf_path,
-            case_name,
-            &manifest_path,
-        )?;
-        let manifest = write_colm_package_delivery_manifest_with_quality(
-            &manifest_path,
-            case_name,
-            coupling_netcdf.rows,
-            &coupling_netcdf.output,
-            None,
-            None,
-            Some(&coupling_quality),
-        )?;
-        let coupled_outputs = RefineCoupledOutputReport {
-            land_output,
-            ocean_output,
-            coupling_csv,
-            coupling_netcdf,
-            coupling_quality,
-            manifest,
-            counts,
-        };
         (
             raw_output.or_else(|| Some(output.clone())),
-            Some(land_kept + ocean_kept),
+            Some(kept_total),
             Some(coupled_outputs),
             output,
         )
@@ -392,6 +298,134 @@ pub(super) fn write_refined_outputs(
         coupled_outputs,
         output,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_coupled_loc_outputs(
+    config: &EarthmeshConfig,
+    source_gridnum_perdegree: Option<usize>,
+    file_dir: &Path,
+    nxp: usize,
+    name_suffix: &str,
+    source_gridfile: &Path,
+    output_stem: &str,
+    effective_demand: Option<&[bool]>,
+    purpose: &str,
+    mut write_path: impl FnMut(&Path) -> PathBuf,
+) -> io::Result<(usize, RefineCoupledOutputReport)> {
+    let result_dir = file_dir.join("result");
+    let standard_dir = file_dir.join("standard");
+    std::fs::create_dir_all(&result_dir)?;
+    std::fs::create_dir_all(&standard_dir)?;
+    let gridnum_perdegree =
+        method_c_source_gridnum_perdegree(source_gridnum_perdegree, config, purpose)?;
+    let land_output_path = result_dir.join(format!(
+        "gridfile_NXP{nxp:04}_{}{name_suffix}_landmesh.nc4",
+        config.mode_grid.trim(),
+    ));
+    let ocean_output_path = result_dir.join(format!(
+        "gridfile_NXP{nxp:04}_{}{name_suffix}_oceanmesh.nc4",
+        config.mode_grid.trim(),
+    ));
+    // Only redirect I/O. Reports and the reciprocal manifest/NetCDF links
+    // must refer to the final destinations even during staged publication.
+    let land_file = write_path(&land_output_path);
+    let ocean_file = write_path(&ocean_output_path);
+    let land_kept = write_landtype_masked_gridfile_with_refine_levels(
+        source_gridfile,
+        &land_file,
+        &config.landtype_file,
+        gridnum_perdegree,
+        config.mode_grid.trim(),
+        "landmesh",
+        None,
+        None,
+        false,
+        effective_demand,
+    )?;
+    let ocean_kept = write_landtype_masked_gridfile_with_refine_levels(
+        source_gridfile,
+        &ocean_file,
+        &config.landtype_file,
+        gridnum_perdegree,
+        config.mode_grid.trim(),
+        "oceanmesh",
+        None,
+        None,
+        config.isolated_ocean,
+        effective_demand,
+    )?;
+    let land_mesh = read_unstructured_mesh_netcdf(&land_file)?;
+    let ocean_mesh = read_unstructured_mesh_netcdf(&ocean_file)?;
+    crate::validate_published_cell_degrees(&land_mesh, config.mode_grid.trim())?;
+    crate::validate_published_cell_degrees(&ocean_mesh, config.mode_grid.trim())?;
+    let land_output = UnstructuredMeshWriteReport {
+        output: land_output_path,
+        sjx_points: land_mesh.m_points.len(),
+        lbx_points: land_mesh.w_points.len(),
+        dimc: unstructured_dimc(&land_mesh),
+    };
+    let ocean_output = UnstructuredMeshWriteReport {
+        output: ocean_output_path,
+        sjx_points: ocean_mesh.m_points.len(),
+        lbx_points: ocean_mesh.w_points.len(),
+        dimc: unstructured_dimc(&ocean_mesh),
+    };
+    let coupling_csv = standard_dir.join(format!("CoLM_{output_stem}_cells.csv"));
+    let coupling_netcdf_path = standard_dir.join(format!("CoLM_{output_stem}_coupling.nc4"));
+    let manifest_path = standard_dir.join(format!("CoLM_{output_stem}_manifest.json"));
+    let coupling_quality = standard_dir.join(format!("CoLM_{output_stem}_quality.json"));
+    let csv_file = write_path(&coupling_csv);
+    let case_name = config.experiment_name.trim();
+    let counts = write_colm_coupling_csv_from_mesh_with_options(
+        source_gridfile,
+        &config.landtype_file,
+        gridnum_perdegree,
+        case_name,
+        config.mode_grid.trim(),
+        &csv_file,
+        CouplingCsvOptions {
+            fraction_method: config.coupling_fraction_method.trim(),
+            identify_coastline: config.coupling_identify_coastline,
+            identify_river_mouth: config.coupling_identify_river_mouth,
+            cama_root: config
+                .coupling_identify_river_mouth
+                .then(|| Path::new(config.coupling_cama_root.trim())),
+            target_dx_km: earthmesh_project::nxp_to_km(nxp as i32),
+        },
+    )?;
+    write_coupling_quality_from_gridfile(
+        source_gridfile,
+        &config.landtype_file,
+        gridnum_perdegree,
+        write_path(&coupling_quality),
+    )?;
+    let mut coupling_netcdf = write_colm_coupling_netcdf_from_csv(
+        &csv_file,
+        write_path(&coupling_netcdf_path),
+        case_name,
+        &manifest_path,
+    )?;
+    coupling_netcdf.output = coupling_netcdf_path;
+    write_colm_package_delivery_manifest_with_quality(
+        write_path(&manifest_path),
+        case_name,
+        coupling_netcdf.rows,
+        &coupling_netcdf.output,
+        None,
+        None,
+        Some(&coupling_quality),
+    )?;
+    let coupled_outputs = RefineCoupledOutputReport {
+        land_output,
+        ocean_output,
+        coupling_csv,
+        coupling_netcdf,
+        coupling_quality,
+        manifest: manifest_path,
+        counts,
+    };
+    Ok((land_kept + ocean_kept, coupled_outputs))
 }
 
 fn method_c_source_gridnum_perdegree(

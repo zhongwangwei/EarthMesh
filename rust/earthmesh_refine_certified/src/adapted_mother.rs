@@ -5,7 +5,7 @@
 
 use crate::{
     certificate::AngleContractId,
-    equidistributed_mother::equidistributed_certified_mother,
+    equidistributed_mother::equidistributed_certified_mother_with_config,
     outcome::GeometryCertifiedMotherGrid,
     requirement::{FinalCellRequirementCertificate, RasterLevelField},
     stretched_mother::stretched_certified_mother_with_config,
@@ -68,12 +68,14 @@ pub fn adapted_certified_mother_with_config(
     let below = schmidt
         .as_ref()
         .map_or(safe, |stretched| stretched.subdivision);
-    let equidistributed = equidistributed_certified_mother(
+    let equidistributed = equidistributed_certified_mother_with_config(
         base_subdivision,
         raster,
         angle_contract,
         max_cells,
         below,
+        uniform_objective,
+        orientation,
     );
     match (equidistributed, schmidt) {
         (Ok(e), schmidt) => {

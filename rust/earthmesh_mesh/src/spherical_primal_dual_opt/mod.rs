@@ -104,11 +104,7 @@ pub fn pole_aligned_icosahedron_rotation() -> [[f64; 3]; 3] {
     let proj = dot(p1, e3);
     let e1 = normalize3(sub3(p1, scale3(e3, proj))).expect("non-collinear icosahedron vertices");
     let e2 = normalize3(cross(e3, e1)).expect("orthogonal icosahedron basis");
-    [
-        [e1.x, e1.y, e1.z],
-        [e2.x, e2.y, e2.z],
-        [e3.x, e3.y, e3.z],
-    ]
+    [[e1.x, e1.y, e1.z], [e2.x, e2.y, e2.z], [e3.x, e3.y, e3.z]]
 }
 
 /// Apply a `3x3` orthogonal matrix to a Cartesian point.
@@ -215,11 +211,7 @@ fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 fn mat3_from_cols(c0: CartesianPoint, c1: CartesianPoint, c2: CartesianPoint) -> [[f64; 3]; 3] {
-    [
-        [c0.x, c1.x, c2.x],
-        [c0.y, c1.y, c2.y],
-        [c0.z, c1.z, c2.z],
-    ]
+    [[c0.x, c1.x, c2.x], [c0.y, c1.y, c2.y], [c0.z, c1.z, c2.z]]
 }
 
 fn mat3_inverse(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
@@ -250,10 +242,15 @@ fn mat3_inverse(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 }
 
 #[inline]
-fn spherical_tri_area(a: CartesianPoint, b: CartesianPoint, c: CartesianPoint) -> f64 {
-    let num = dot(a, cross(b, c)).abs();
+fn signed_spherical_tri_area(a: CartesianPoint, b: CartesianPoint, c: CartesianPoint) -> f64 {
+    let num = dot(a, cross(b, c));
     let den = 1.0 + dot(a, b) + dot(b, c) + dot(c, a);
     2.0 * num.atan2(den)
+}
+
+#[inline]
+fn spherical_tri_area(a: CartesianPoint, b: CartesianPoint, c: CartesianPoint) -> f64 {
+    signed_spherical_tri_area(a, b, c).abs()
 }
 
 #[inline]
@@ -632,9 +629,7 @@ fn build_symmetry_patch(nxp: usize) -> io::Result<SymPatchProblem> {
                 scale3(c0, c as f64),
             ))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "zero orbit point"))?;
-            let dof = if (a == nxp && b == 0 && c == 0)
-                || (a == b && c == 0)
-                || (a == b && b == c)
+            let dof = if (a == nxp && b == 0 && c == 0) || (a == b && c == 0) || (a == b && b == c)
             {
                 OrbitDof::Fixed
             } else if c == 0 && a > b {
@@ -803,7 +798,10 @@ fn build_symmetry_patch(nxp: usize) -> io::Result<SymPatchProblem> {
         if inc.len() != 2 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("symmetry patch edge ({u}, {v}) has {} incident triangles", inc.len()),
+                format!(
+                    "symmetry patch edge ({u}, {v}) has {} incident triangles",
+                    inc.len()
+                ),
             ));
         }
         interior_edges.push((u, v, inc[0].0, inc[1].0));
@@ -927,28 +925,43 @@ fn eval_sym_patch(
                 spherical_circumcenter_unit(verts[tri[0]], verts[tri[1]], verts[tri[2]])?;
             tri_cc[ti] = cc;
         }
+        // `sum(cell.weight) == 10 * nxp^2 + 2` over the fundamental face-0 patch,
+        // so `inv_a_avg = N_v / (4*pi)` normalizes the exact spherical SCVT energy
+        // to match the `w_cvt` scale across all resolutions.
+        let n_global_verts: f64 = prob.cells.iter().map(|c| c.weight).sum();
+        let inv_a_avg = n_global_verts / (4.0 * std::f64::consts::PI);
         for cell in &prob.cells {
             let p0 = verts[cell.patch_v];
             let m = cell.ring_tris.len();
-            let mut num = zero;
-            let mut den = 0.0_f64;
+            let mut area = 0.0_f64;
+            let mut moment = zero;
             for k in 0..m {
                 let va = tri_cc[cell.ring_tris[k]];
                 let vb = tri_cc[cell.ring_tris[(k + 1) % m]];
-                let at = spherical_tri_area(p0, va, vb);
-                if !at.is_finite() || at <= 0.0 {
+                let at = signed_spherical_tri_area(p0, va, vb);
+                if !at.is_finite() {
                     return None;
                 }
-                num = add3(num, scale3(add3(add3(p0, va), vb), at / 3.0));
-                den += at;
+                area += at;
+                // Exact spherical first moment via Stokes' theorem on S^2:
+                // internal spokes from p0 cancel identically.
+                let cr = cross(va, vb);
+                let sin_t = magnitude(cr);
+                if sin_t > 1.0e-15 {
+                    let theta = sin_t.atan2(dot(va, vb));
+                    let n_arc = scale3(cr, 1.0 / sin_t);
+                    moment = add3(moment, scale3(n_arc, 0.5 * theta));
+                }
             }
-            if !den.is_finite() || den <= 0.0 {
+            if !area.is_finite() || area <= 0.0 {
                 return None;
             }
-            let cent = normalize3(scale3(num, 1.0 / den))?;
-            let diff = sub3(p0, cent);
-            loss += 0.5 * w_cvt * cell.weight * dot(diff, diff);
-            let gc = project_tangent(scale3(diff, w_cvt * cell.weight), p0);
+            let scale = w_cvt * inv_a_avg * cell.weight;
+            // Exact full-sphere SCVT energy (half chordal distance squared):
+            // 0.5 * \int_V ||x - p0||^2 dS = A - p0 . P.
+            loss += scale * (area - dot(p0, moment));
+            // Boundary variations cancel identically on a closed symmetric sphere.
+            let gc = project_tangent(scale3(moment, -scale), p0);
             g_patch[cell.patch_v] = add3(g_patch[cell.patch_v], gc);
         }
     }
@@ -1031,13 +1044,7 @@ pub fn optimize_icosahedron_fundamental_f64(
 ) -> io::Result<FundamentalIcosahedronTable> {
     let (w_hr, w_cvt) = objective.weights();
     optimize_icosahedron_fundamental_with_spring_f64(
-        nxp,
-        objective,
-        w_hr,
-        w_cvt,
-        0.0,
-        1.0,
-        max_iters,
+        nxp, objective, w_hr, w_cvt, 0.0, 1.0, max_iters,
     )
 }
 
@@ -1148,20 +1155,22 @@ pub fn optimize_icosahedron_fundamental_with_spring_f64(
         };
 
         let mut x = vec![0.0_f64; n_dofs];
-        let (mut cur_f, cur_go) =
-            eval_sym_patch(&prob, &orbits, w_hr, w_cvt, w_sp, spring_d0, true).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("initial icosahedron patch evaluation failed for nxp={nxp}"),
-                )
-            })?;
+        let (mut cur_f, cur_go) = eval_sym_patch(
+            &prob, &orbits, w_hr, w_cvt, w_sp, spring_d0, true,
+        )
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("initial icosahedron patch evaluation failed for nxp={nxp}"),
+            )
+        })?;
         let mut cur_g = project_grad(&cur_go, &x);
 
         let m_hist = 10usize;
         let mut s_hist: Vec<Vec<f64>> = Vec::with_capacity(m_hist);
         let mut y_hist: Vec<Vec<f64>> = Vec::with_capacity(m_hist);
         let mut rho_hist: Vec<f64> = Vec::with_capacity(m_hist);
-        let iters = max_iters.max(200);
+        let iters = max_iters;
         let h_scale = 1.0 / nxp as f64;
 
         for _iter in 0..iters {
@@ -1281,7 +1290,7 @@ pub fn optimize_icosahedron_spring_fundamental_f64(
             "icosahedron subdivision nxp must be positive",
         ));
     }
-    if !beta.is_finite() || beta <= 0.0 || !relax.is_finite() || !(0.0 < relax && relax <= 1.0) {
+    if !beta.is_finite() || beta <= 0.0 || !relax.is_finite() || relax <= 0.0 || relax > 1.0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid spring parameters: beta={beta}, relax={relax}"),
@@ -1299,17 +1308,39 @@ pub fn optimize_icosahedron_spring_fundamental_f64(
 
     let prob = build_symmetry_patch(nxp)?;
     let mut orbits = prob.orbit_init.clone();
-    // Precompute neighbor edges for each face-0 cell vertex from `prob.interior_edges`.
+    // Precompute all 6 (or 5) incident neighbor edges for every face-0 cell vertex,
+    // including the 2 outer halo diagonal edges where neither incident triangle is in face 0.
     let n_patch_v = prob.patch_to_orbit.len();
+    let mut is_f0_vert = vec![false; n_patch_v];
+    for cell in &prob.cells {
+        is_f0_vert[cell.patch_v] = true;
+    }
+    let mut all_edge_tris: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (ti, &tri) in prob.patch_tris.iter().enumerate() {
+        for k in 0..3 {
+            let u = tri[k];
+            let v = tri[(k + 1) % 3];
+            if is_f0_vert[u] || is_f0_vert[v] {
+                let key = (u.min(v), u.max(v));
+                all_edge_tris.entry(key).or_default().push(ti);
+            }
+        }
+    }
     let mut adj: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n_patch_v];
-    // Map each edge (u, v) -> opposite vertices (w1, w2) from its 2 incident triangles.
-    for &(u, v, t1, t2) in &prob.interior_edges {
-        let tri1 = prob.patch_tris[t1];
-        let tri2 = prob.patch_tris[t2];
+    for (&(u, v), inc) in &all_edge_tris {
+        if inc.len() != 2 {
+            continue;
+        }
+        let tri1 = prob.patch_tris[inc[0]];
+        let tri2 = prob.patch_tris[inc[1]];
         let w1 = tri1.into_iter().find(|&x| x != u && x != v).unwrap_or(u);
         let w2 = tri2.into_iter().find(|&x| x != u && x != v).unwrap_or(v);
-        adj[u].push((v, w1, w2));
-        adj[v].push((u, w1, w2));
+        if is_f0_vert[u] {
+            adj[u].push((v, w1, w2));
+        }
+        if is_f0_vert[v] {
+            adj[v].push((u, w1, w2));
+        }
     }
 
     // Standard Tomita (2002) target edge length on the unit sphere (matches
@@ -1370,7 +1401,10 @@ pub fn optimize_icosahedron_spring_fundamental_f64(
             let avg = scale3(orbit_force[oi], 1.0 / orbit_count[oi] as f64);
             let step = match prob.orbit_dofs[oi] {
                 OrbitDof::Fixed => continue,
-                OrbitDof::Line(t) => scale3(t, dot(avg, t) * relax),
+                OrbitDof::Line(t) => {
+                    let t_cur = normalize3(project_tangent(t, *p)).unwrap_or(t);
+                    scale3(t_cur, dot(avg, t_cur) * relax)
+                }
                 OrbitDof::Plane(_) => scale3(project_tangent(avg, *p), relax),
             };
             let mag = magnitude(step);
@@ -1428,9 +1462,9 @@ fn exact_diamond_corners_unit_f64() -> [[CartesianPoint; 4]; 10] {
             let ae = a_s + 0.1 * tau;
             [
                 CartesianPoint::new(2.0 * s * a_s.cos(), 2.0 * s * a_s.sin(), -s), // south
-                CartesianPoint::new(0.0, 0.0, 1.0), // north
-                CartesianPoint::new(2.0 * s * aw.cos(), 2.0 * s * aw.sin(), s), // west
-                CartesianPoint::new(2.0 * s * ae.cos(), 2.0 * s * ae.sin(), s), // east
+                CartesianPoint::new(0.0, 0.0, 1.0),                                // north
+                CartesianPoint::new(2.0 * s * aw.cos(), 2.0 * s * aw.sin(), s),    // west
+                CartesianPoint::new(2.0 * s * ae.cos(), 2.0 * s * ae.sin(), s),    // east
             ]
         }
     })
@@ -1506,15 +1540,13 @@ impl TriangularMesh {
                 "failed to build canonical icosahedron diamond connectivity",
             )
         })?;
-        let m_neighbors =
-            derive_icosahedron_tri_neighbors_canonical(counts.nmd, &mut connectivity).ok_or_else(
-                || {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "failed to derive canonical icosahedron triangle neighbors",
-                    )
-                },
-            )?;
+        let m_neighbors = derive_icosahedron_tri_neighbors_canonical(counts.nmd, &mut connectivity)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to derive canonical icosahedron triangle neighbors",
+                )
+            })?;
 
         let mut impent = [0usize; 12];
         impent[0] = 2;
@@ -1531,10 +1563,7 @@ impl TriangularMesh {
                         impent[d_idx + 1] = im;
                     }
                     let p_unit = if i + j <= nxp0 {
-                        table.position_on_face(
-                            [south, west, east],
-                            [nxp0 + 1 - i - j, j, i - 1],
-                        )
+                        table.position_on_face([south, west, east], [nxp0 + 1 - i - j, j, i - 1])
                     } else {
                         table.position_on_face(
                             [north, west, east],
@@ -1638,31 +1667,113 @@ impl TriangularMesh {
             }
         }
 
+        let w_sum = w_hr + w_cvt;
+        let alpha_hr = w_hr / w_sum;
+        let alpha_cvt = w_cvt / w_sum;
+
+        let eval_total_energy = |verts_cur: &[CartesianPoint]| -> Option<f64> {
+            let mut total = 0.0_f64;
+            if alpha_hr > 0.0 {
+                let (e_hr, _) = compute_hr95_energy_and_gradients(
+                    verts_cur,
+                    &triangles,
+                    &interior_edges,
+                    None,
+                )?;
+                total += alpha_hr * e_hr;
+            }
+            if alpha_cvt > 0.0 {
+                let mut cc_tmp = vec![CartesianPoint::new(0.0, 0.0, 0.0); self.nwd + 1];
+                let mut valid_cc = vec![false; self.nwd + 1];
+                for (ti, &tri) in triangles.iter().enumerate().skip(2) {
+                    if tri.iter().all(|&m| m >= 2) {
+                        if let Some((cc, _, _, _)) = spherical_circumcenter_unit(
+                            verts_cur[tri[0]],
+                            verts_cur[tri[1]],
+                            verts_cur[tri[2]],
+                        ) {
+                            cc_tmp[ti] = cc;
+                            valid_cc[ti] = true;
+                        }
+                    }
+                }
+                let n_cells = (self.nmd.saturating_sub(1)).max(1) as f64;
+                let inv_a_avg = n_cells / (4.0 * std::f64::consts::PI);
+                for im in 2..=self.nmd {
+                    let nb_info = &self.m_neighbors[im];
+                    let npoly = nb_info.npoly;
+                    if npoly >= 3 && nb_info.iw[..npoly].iter().all(|&w| w >= 2 && valid_cc[w]) {
+                        let p0 = verts_cur[im];
+                        let mut area = 0.0_f64;
+                        let mut moment = CartesianPoint::new(0.0, 0.0, 0.0);
+                        for k in 0..npoly {
+                            let va = cc_tmp[nb_info.iw[k]];
+                            let vb = cc_tmp[nb_info.iw[(k + 1) % npoly]];
+                            let at = signed_spherical_tri_area(p0, va, vb);
+                            if !at.is_finite() {
+                                return None;
+                            }
+                            area += at;
+                            let cr = cross(va, vb);
+                            let sin_t = magnitude(cr);
+                            if sin_t > 1.0e-15 {
+                                let theta = sin_t.atan2(dot(va, vb));
+                                moment = add3(moment, scale3(cr, 0.5 * theta / sin_t));
+                            }
+                        }
+                        if area.is_finite() && area.abs() > 1.0e-15 {
+                            let orient = if area < 0.0 { -1.0 } else { 1.0 };
+                            let area_pos = area * orient;
+                            let moment_pos = scale3(moment, orient);
+                            total += alpha_cvt * inv_a_avg * (area_pos - dot(p0, moment_pos));
+                        }
+                    }
+                }
+            }
+            total.is_finite().then_some(total)
+        };
+
+        let mut step_scale = 1.0_f64;
         for _iter in 0..max_iters {
-            let g_hr = if w_hr > 0.0 {
+            let energy_before = eval_total_energy(&verts);
+            let prev_verts = verts.clone();
+
+            let g_hr = if alpha_hr > 0.0 {
                 compute_hr95_energy_and_gradients(&verts, &triangles, &interior_edges, None)
                     .map(|(_, g)| g)
                     .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "HR95 gradient evaluation failed")
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "HR95 gradient evaluation failed",
+                        )
                     })?
             } else {
                 vec![CartesianPoint::new(0.0, 0.0, 0.0); self.nmd + 1]
             };
 
             let mut tri_cc = vec![CartesianPoint::new(0.0, 0.0, 0.0); self.nwd + 1];
-            if w_cvt > 0.0 {
+            let mut tri_cc_valid = vec![false; self.nwd + 1];
+            if alpha_cvt > 0.0 {
                 for (ti, &tri) in triangles.iter().enumerate().skip(2) {
                     if tri.iter().all(|&m| m >= 2) {
                         if let Some((cc, _, _, _)) =
                             spherical_circumcenter_unit(verts[tri[0]], verts[tri[1]], verts[tri[2]])
                         {
                             tri_cc[ti] = cc;
+                            tri_cc_valid[ti] = true;
+                        } else if let Some(cent) =
+                            normalize3(add3(add3(verts[tri[0]], verts[tri[1]]), verts[tri[2]]))
+                        {
+                            tri_cc[ti] = cent;
+                            tri_cc_valid[ti] = true;
                         }
                     }
                 }
             }
 
             let mut any_moved = false;
+            let n_cells = (self.nmd.saturating_sub(1)).max(1) as f64;
+            let inv_a_avg = n_cells / (4.0 * std::f64::consts::PI);
             for im in 2..=self.nmd {
                 let p0 = verts[im];
                 let scale = scales[im];
@@ -1670,42 +1781,54 @@ impl TriangularMesh {
                     continue;
                 }
                 let mut step_dir = CartesianPoint::new(0.0, 0.0, 0.0);
-                if w_hr > 0.0 {
-                    step_dir = add3(step_dir, scale3(g_hr[im], -w_hr));
+                if alpha_hr > 0.0 {
+                    step_dir = add3(step_dir, scale3(g_hr[im], -alpha_hr));
                 }
-                if w_cvt > 0.0 {
+                if alpha_cvt > 0.0 {
                     let nb_info = &self.m_neighbors[im];
                     let npoly = nb_info.npoly;
-                    if npoly >= 3 && nb_info.iw[..npoly].iter().all(|&w| w >= 2) {
-                        let mut num = CartesianPoint::new(0.0, 0.0, 0.0);
-                        let mut den = 0.0_f64;
+                    if npoly >= 3
+                        && nb_info.iw[..npoly]
+                            .iter()
+                            .all(|&w| w >= 2 && tri_cc_valid[w])
+                    {
+                        let mut area = 0.0_f64;
+                        let mut moment = CartesianPoint::new(0.0, 0.0, 0.0);
                         for k in 0..npoly {
                             let va = tri_cc[nb_info.iw[k]];
                             let vb = tri_cc[nb_info.iw[(k + 1) % npoly]];
-                            let at = spherical_tri_area(p0, va, vb);
-                            if at.is_finite() && at > 0.0 {
-                                num = add3(num, scale3(add3(add3(p0, va), vb), at / 3.0));
-                                den += at;
+                            let at = signed_spherical_tri_area(p0, va, vb);
+                            if at.is_finite() {
+                                area += at;
+                                let cr = cross(va, vb);
+                                let sin_t = magnitude(cr);
+                                if sin_t > 1.0e-15 {
+                                    let theta = sin_t.atan2(dot(va, vb));
+                                    moment = add3(moment, scale3(cr, 0.5 * theta / sin_t));
+                                }
                             }
                         }
-                        if den > 0.0 {
-                            if let Some(cent) = normalize3(scale3(num, 1.0 / den)) {
-                                step_dir =
-                                    add3(step_dir, scale3(project_tangent(sub3(cent, p0), p0), w_cvt));
-                            }
+                        if area.is_finite() && area.abs() > 1.0e-15 {
+                            let orient = if area < 0.0 { -1.0 } else { 1.0 };
+                            let moment_pos = scale3(moment, orient);
+                            step_dir = add3(
+                                step_dir,
+                                scale3(project_tangent(moment_pos, p0), alpha_cvt * inv_a_avg),
+                            );
                         }
                     }
                 }
                 let step_dir = project_tangent(step_dir, p0);
-                let dnorm = magnitude(step_dir);
+                let scaled = scale3(step_dir, step_scale);
+                let dnorm = magnitude(scaled);
                 if !dnorm.is_finite() || dnorm <= 1.0e-12 {
                     continue;
                 }
                 let max_step = 0.15 * scale;
                 let base_step = if dnorm > max_step {
-                    scale3(step_dir, max_step / dnorm)
+                    scale3(scaled, max_step / dnorm)
                 } else {
-                    scale3(step_dir, 0.5)
+                    scaled
                 };
                 let mut alpha = 1.0_f64;
                 for _ in 0..5 {
@@ -1716,7 +1839,8 @@ impl TriangularMesh {
                             let b = if i1 == im { cand } else { verts[i1] };
                             let c = if i2 == im { cand } else { verts[i2] };
                             triangle_angles_deg(a, b, c).is_some_and(|angs| {
-                                angs.iter().all(|&ang| ang >= min_angle_deg && ang <= max_angle_deg)
+                                angs.iter()
+                                    .all(|&ang| ang >= min_angle_deg && ang <= max_angle_deg)
                             })
                         });
                         if angles_ok {
@@ -1730,6 +1854,39 @@ impl TriangularMesh {
             }
             if !any_moved {
                 break;
+            }
+            if let Some(e0) = energy_before {
+                let mut accepted = false;
+                let trial_verts = verts.clone();
+                let mut backtrack = 1.0_f64;
+                for _ in 0..10 {
+                    if backtrack < 1.0 {
+                        for im in 2..=self.nmd {
+                            if let Some(np) = normalize3(add3(
+                                prev_verts[im],
+                                scale3(sub3(trial_verts[im], prev_verts[im]), backtrack),
+                            )) {
+                                verts[im] = np;
+                            }
+                        }
+                    }
+                    if let Some(e1) = eval_total_energy(&verts) {
+                        if e1 <= e0 + 1.0e-12 * e0.abs().max(1.0) {
+                            if backtrack == 1.0 {
+                                step_scale = (step_scale * 1.25).min(4.0);
+                            } else {
+                                step_scale = (step_scale * backtrack).max(1.0e-4);
+                            }
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    backtrack *= 0.5;
+                }
+                if !accepted {
+                    verts = prev_verts;
+                    break;
+                }
             }
         }
 
@@ -1832,7 +1989,10 @@ mod tests {
             let ex = -6.0 * f_val(cc[ti]);
             icon_linf = icon_linf.max((lap_t[ti] / area_t[ti] - ex).abs() / 6.0);
         }
-        assert!(e_inter_max < 1.0e-12, "midpoint intersection mismatch {e_inter_max}");
+        assert!(
+            e_inter_max < 1.0e-12,
+            "midpoint intersection mismatch {e_inter_max}"
+        );
         (
             min_ang,
             area_c_max / area_c_min,
@@ -1922,7 +2082,10 @@ mod tests {
                 max_rel = max_rel.max(rel);
             }
         }
-        assert!(max_rel < 1.0e-6, "HR95 gradient FD mismatch max_rel={max_rel}");
+        assert!(
+            max_rel < 1.0e-6,
+            "HR95 gradient FD mismatch max_rel={max_rel}"
+        );
     }
 
     #[test]
@@ -1946,9 +2109,8 @@ mod tests {
         let nxp = 8;
         let table =
             optimize_icosahedron_fundamental_f64(nxp, PrimalDualObjective::Balanced, 250).unwrap();
-        let mesh =
-            TriangularMesh::from_icosahedron_primal_dual(nxp, PrimalDualObjective::Balanced)
-                .unwrap();
+        let mesh = TriangularMesh::from_icosahedron_primal_dual(nxp, PrimalDualObjective::Balanced)
+            .unwrap();
         let diamonds = exact_diamond_corners_unit_f64();
         let radius = METHOD_C_CANONICAL_EARTH_RADIUS_METERS;
         for (d_idx, corners) in diamonds.iter().enumerate() {
@@ -1959,7 +2121,10 @@ mod tests {
                     let p_unit = if i + j <= nxp {
                         table.position_on_face([south, west, east], [nxp + 1 - i - j, j, i - 1])
                     } else {
-                        table.position_on_face([north, west, east], [i + j - nxp - 1, nxp + 1 - i, nxp - j])
+                        table.position_on_face(
+                            [north, west, east],
+                            [i + j - nxp - 1, nxp + 1 - i, nxp - j],
+                        )
                     };
                     let expected = scale3(p_unit, radius);
                     let actual = mesh.m_points[im];
@@ -1985,14 +2150,20 @@ mod tests {
             };
             let t = normalize3(project_tangent(raw, p)).unwrap();
             let sign = if im % 2 == 0 { 1.0 } else { -1.0 };
-            base.m_points[im] = scale3(normalize3(add3(p, scale3(t, sign * 0.035))).unwrap(), radius);
+            base.m_points[im] = scale3(
+                normalize3(add3(p, scale3(t, sign * 0.035))).unwrap(),
+                radius,
+            );
         }
         let (_, _, _, hr0, cvt0, _, _, _) = eval_mesh_operators(&base);
         let opt = base
             .optimize_primal_dual_f64(PrimalDualObjective::Balanced, 60, 35.0, 85.0)
             .unwrap();
         let (_, _, _, hr1, cvt1, _, _, _) = eval_mesh_operators(&opt);
-        assert!(hr1 < hr0 && cvt1 < cvt0, "HR {hr0}->{hr1}, CVT {cvt0}->{cvt1}");
+        assert!(
+            hr1 < hr0 && cvt1 < cvt0,
+            "HR {hr0}->{hr1}, CVT {cvt0}->{cvt1}"
+        );
     }
 
     #[test]
@@ -2007,7 +2178,13 @@ mod tests {
         // Check pentagon latitudes
         let mut lats = verts
             .iter()
-            .map(|&v| rotate_point_so3(r, v).z.clamp(-1.0, 1.0).asin().to_degrees())
+            .map(|&v| {
+                rotate_point_so3(r, v)
+                    .z
+                    .clamp(-1.0, 1.0)
+                    .asin()
+                    .to_degrees()
+            })
             .collect::<Vec<_>>();
         lats.sort_by(f64::total_cmp);
         let expected_mid = (0.5_f64).atan().to_degrees();
@@ -2054,7 +2231,10 @@ mod tests {
             }
         }
         assert!(checked > 0);
-        assert!(max_rel < 1.0e-7, "spring gradient FD mismatch max_rel={max_rel}");
+        assert!(
+            max_rel < 1.0e-7,
+            "spring gradient FD mismatch max_rel={max_rel}"
+        );
     }
 
     #[test]
@@ -2065,12 +2245,9 @@ mod tests {
             10_000,
         )
         .unwrap();
-        let state_dual = crate::gridinit_voronoi_state_uniform(
-            8,
-            UniformMeshObjective::DualOrthogonal,
-            10_000,
-        )
-        .unwrap();
+        let state_dual =
+            crate::gridinit_voronoi_state_uniform(8, UniformMeshObjective::DualOrthogonal, 10_000)
+                .unwrap();
         let expected_mid = (0.5_f64).atan().to_degrees();
         let mut pent_lats = Vec::new();
         for iw in 2..=state_harm.grid.nwa {
@@ -2109,7 +2286,10 @@ mod tests {
             );
             max_diff = max_diff.max(magnitude(sub3(dh, dd)));
         }
-        assert!(max_diff > 1.0, "expected distinct vertex placement, max_diff={max_diff}");
+        assert!(
+            max_diff > 1.0,
+            "expected distinct vertex placement, max_diff={max_diff}"
+        );
         let mut min_ang = f64::INFINITY;
         for im in 2..=state_harm.grid.nma {
             let tab = &state_harm.tabs.m[im];
@@ -2128,5 +2308,124 @@ mod tests {
             }
         }
         assert!(min_ang >= 53.0, "min_ang={min_ang}");
+    }
+
+    #[test]
+    fn cvt_analytical_gradient_matches_finite_difference_nxp4() {
+        for obj in [
+            PrimalDualObjective::Balanced,
+            PrimalDualObjective::Centroidal,
+        ] {
+            let nxp = 4;
+            let prob = build_symmetry_patch(nxp).unwrap();
+            let (w_hr, w_cvt) = obj.weights();
+            let mut orbits = prob.orbit_init.clone();
+            let n_global_verts: f64 = prob.cells.iter().map(|c| c.weight).sum();
+            assert_eq!(n_global_verts as usize, 10 * nxp * nxp + 2);
+            let (_, g_ana) = eval_sym_patch(&prob, &orbits, w_hr, w_cvt, 0.0, 0.0, false).unwrap();
+            let eps = 1.0e-7;
+            let mut max_rel = 0.0_f64;
+            let mut checked = 0usize;
+            for oi in 0..orbits.len() {
+                let dirs: Vec<CartesianPoint> = match prob.orbit_dofs[oi] {
+                    OrbitDof::Fixed => continue,
+                    OrbitDof::Line(t) => vec![t],
+                    OrbitDof::Plane([t1, t2]) => vec![t1, t2],
+                };
+                let orig = orbits[oi];
+                for t in dirs {
+                    orbits[oi] = normalize3(add3(orig, scale3(t, eps))).unwrap();
+                    let (fp, _) =
+                        eval_sym_patch(&prob, &orbits, w_hr, w_cvt, 0.0, 0.0, false).unwrap();
+                    orbits[oi] = normalize3(add3(orig, scale3(t, -eps))).unwrap();
+                    let (fm, _) =
+                        eval_sym_patch(&prob, &orbits, w_hr, w_cvt, 0.0, 0.0, false).unwrap();
+                    orbits[oi] = orig;
+                    let fd = (fp - fm) / (2.0 * eps);
+                    let ana = dot(g_ana[oi], t);
+                    let rel = (fd - ana).abs() / fd.abs().max(ana.abs()).max(1.0e-8);
+                    max_rel = max_rel.max(rel);
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0);
+            assert!(
+                max_rel < 1.0e-6,
+                "{obj:?} gradient FD mismatch max_rel={max_rel}"
+            );
+            // Also verify L-BFGS respects caller max_iters and strictly decreases energy.
+            let (e0, _) =
+                eval_sym_patch(&prob, &prob.orbit_init, w_hr, w_cvt, 0.0, 0.0, true).unwrap();
+            let table = optimize_icosahedron_fundamental_f64(nxp, obj, 40).unwrap();
+            let opt_orbits: Vec<CartesianPoint> = prob
+                .orbit_init
+                .iter()
+                .enumerate()
+                .map(|(oi, _)| {
+                    let mut idx = 0usize;
+                    for a in (0..=nxp).rev() {
+                        for b in (0..=nxp - a).rev() {
+                            let c = nxp - a - b;
+                            if a < b || b < c {
+                                continue;
+                            }
+                            if idx == oi {
+                                return table.orbit_lookup[&(a, b, c)];
+                            }
+                            idx += 1;
+                        }
+                    }
+                    unreachable!()
+                })
+                .collect();
+            let (e1, _) = eval_sym_patch(&prob, &opt_orbits, w_hr, w_cvt, 0.0, 0.0, true).unwrap();
+            assert!(e1 < e0, "{obj:?} energy did not decrease: {e0} -> {e1}");
+        }
+    }
+
+    #[test]
+    fn spring_fundamental_includes_all_halo_neighbors_and_centroidal_mesh_opt_improves() {
+        let table = optimize_icosahedron_spring_fundamental_f64(4, 1.1, 0.5, 25).unwrap();
+        assert_eq!(table.nxp, 4);
+
+        let mut base = TriangularMesh::from_icosahedron(6, 0, 1.0, 0.25).unwrap();
+        let radius = active_mesh_radius(&base).unwrap();
+        for im in 3..15 {
+            let p = normalize3(base.m_points[im]).unwrap();
+            let raw = if p.x.abs() < 0.9 {
+                CartesianPoint::new(1.0, 0.0, 0.0)
+            } else {
+                CartesianPoint::new(0.0, 1.0, 0.0)
+            };
+            let t = normalize3(project_tangent(raw, p)).unwrap();
+            base.m_points[im] = scale3(normalize3(add3(p, scale3(t, 0.03))).unwrap(), radius);
+        }
+        let (_, _, _, _, cvt0, _, _, _) = eval_mesh_operators(&base);
+        let opt = base
+            .optimize_primal_dual_f64(PrimalDualObjective::Centroidal, 40, 35.0, 85.0)
+            .unwrap();
+        let (_, _, _, _, cvt1, _, _, _) = eval_mesh_operators(&opt);
+        assert!(
+            cvt1 < cvt0,
+            "Centroidal CVT did not improve: {cvt0} -> {cvt1}"
+        );
+
+        // Pure-CVT regression test proving CW m_neighbors[im].iw rings execute CVT.
+        let pure_cvt = base
+            .optimize_primal_dual_f64(
+                PrimalDualObjective::Custom {
+                    w_hr: 0.0,
+                    w_cvt: 1.0,
+                },
+                40,
+                35.0,
+                85.0,
+            )
+            .unwrap();
+        let (_, _, _, _, cvt_pure, _, _, _) = eval_mesh_operators(&pure_cvt);
+        assert!(
+            cvt_pure < cvt0,
+            "Pure CVT did not improve on CW m_neighbors rings: {cvt0} -> {cvt_pure}"
+        );
     }
 }

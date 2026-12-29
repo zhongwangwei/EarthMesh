@@ -286,7 +286,9 @@ pub fn mpas_context_from_schmidt_stretch(
     let first =
         crate::unstructured_mesh_support::unstructured_w_row_layout(mesh).first_physical_row;
     if first >= mesh.w_points.len() {
-        return Err(invalid("Schmidt-stretch MPAS demand requires physical W cells"));
+        return Err(invalid(
+            "Schmidt-stretch MPAS demand requires physical W cells",
+        ));
     }
     let base_width_km = 7680.0 / base_nxp as f64;
     let mut cellwidth_km = vec![base_width_km * factor; mesh.w_points.len()];

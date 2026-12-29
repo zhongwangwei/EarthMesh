@@ -303,13 +303,60 @@ pub(crate) fn set_project_target(
 /// Set the target cell shape, returning the updated YAML.
 #[tauri::command]
 pub(crate) fn set_target_cell(yaml: String, cell: String) -> Result<String, String> {
+    use earthmesh_project::{CertifiedDeliveryMode, RefinementBackend};
+
     let mut cfg = ProjectConfig::from_yaml(&yaml)?;
     cfg.target.cell = match cell.trim().to_ascii_lowercase().as_str() {
         "hex" => MeshCellKind::Hex,
         "tri" => MeshCellKind::Tri,
         other => return Err(format!("unknown cell shape '{other}'")),
     };
+    // A single-shape CVSM delivery must change with its target in one validation.
+    if cfg.refinement.backend == RefinementBackend::Cvsm
+        && cfg.refinement.cvsm.delivery != CertifiedDeliveryMode::Coupled
+    {
+        cfg.refinement.cvsm.delivery = match cfg.target.cell {
+            MeshCellKind::Hex => CertifiedDeliveryMode::Hex,
+            MeshCellKind::Tri => CertifiedDeliveryMode::Tri,
+        };
+    }
     validated_yaml(cfg)
+}
+
+#[test]
+fn cvsm_cell_edits_keep_matching_or_coupled_delivery() {
+    use earthmesh_project::{
+        CertifiedDeliveryMode, MeshIntentPreset, RefinementBackend, ResolutionSpec,
+    };
+
+    let mut cfg = ProjectConfig::scaffold(
+        "cvsm_cell",
+        MeshIntentPreset::AtmosphereMpas,
+        DomainConfig::Global,
+        ResolutionSpec::Nxp(16),
+    );
+    cfg.refinement.backend = RefinementBackend::Cvsm;
+    cfg.refinement.cvsm.uniform_only = true;
+    cfg.target.cell = MeshCellKind::Hex;
+    for mode in [CertifiedDeliveryMode::Hex, CertifiedDeliveryMode::Coupled] {
+        cfg.refinement.cvsm.delivery = mode;
+        let tri = set_target_cell(cfg.to_yaml().unwrap(), "tri".into()).unwrap();
+        let parsed = ProjectConfig::from_yaml(&tri).unwrap();
+        assert_eq!(parsed.target.cell, MeshCellKind::Tri);
+        assert_eq!(
+            parsed.refinement.cvsm.delivery,
+            if mode == CertifiedDeliveryMode::Coupled {
+                mode
+            } else {
+                CertifiedDeliveryMode::Tri
+            }
+        );
+        parsed.try_lower().unwrap();
+        let hex = set_target_cell(tri, "hex".into()).unwrap();
+        let parsed = ProjectConfig::from_yaml(&hex).unwrap();
+        assert_eq!(parsed.target.cell, MeshCellKind::Hex);
+        assert_eq!(parsed.refinement.cvsm.delivery, mode);
+    }
 }
 
 /// Set or clear the opt-in CoLM mesh raster delivery.
@@ -338,14 +385,11 @@ pub(crate) fn set_mpas_netcdf_format(
     format: Option<String>,
 ) -> Result<String, String> {
     let mut cfg = ProjectConfig::from_yaml(&yaml)?;
-    cfg.delivery.mpas_netcdf_format = match format
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(earthmesh_project::MpasNetcdfFormat::parse_str(raw)?),
-        None => None,
-    };
+    cfg.delivery.mpas_netcdf_format =
+        match format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(earthmesh_project::MpasNetcdfFormat::parse_str(raw)?),
+            None => None,
+        };
     validated_yaml(cfg)
 }
 
@@ -499,8 +543,12 @@ pub(crate) fn set_specified_refinement(
     s: Option<f64>,
     n: Option<f64>,
     path: Option<String>,
+    preserve_when_disabled: Option<bool>,
 ) -> Result<String, String> {
     let mut cfg = ProjectConfig::from_yaml(&yaml)?;
+    if !enabled && preserve_when_disabled == Some(true) {
+        return validated_yaml(cfg);
+    }
     let existing_circles = cfg.refinement.specified_circle.clone();
     let existing_circle_count = existing_circles
         .as_ref()

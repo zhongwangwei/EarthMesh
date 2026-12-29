@@ -114,6 +114,30 @@ pub fn write_clean_regional_ocean_gridfile_for_region_with_snap_options(
     work_dir: &Path,
     snap_options: Option<super::boundary_snap::BoundarySnapOptions>,
 ) -> io::Result<MaskPostprocDomainIoPlan> {
+    carve_regional_ocean_with_snap_report(
+        global_gridfile,
+        region,
+        landtype_file,
+        nxp,
+        gridnum_perdegree,
+        mask_sea_ratio,
+        work_dir,
+        snap_options,
+    )
+    .map(|(plan, _)| plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn carve_regional_ocean_with_snap_report(
+    global_gridfile: &Path,
+    region: &GridRegion,
+    landtype_file: &Path,
+    nxp: usize,
+    gridnum_perdegree: usize,
+    mask_sea_ratio: f64,
+    work_dir: &Path,
+    snap_options: Option<super::boundary_snap::BoundarySnapOptions>,
+) -> io::Result<(MaskPostprocDomainIoPlan, super::BoundarySnapOutcome)> {
     let nlons_source = gridnum_perdegree.checked_mul(360).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -221,7 +245,7 @@ pub fn write_clean_regional_ocean_gridfile_for_region_with_snap_options(
         },
     )?;
     let source_levels = refine_levels_from_gridfile(&plan.source_gridfile)?;
-    let final_metadata = final_method_c_metadata_for_mask_postproc(
+    let mut final_metadata = final_method_c_metadata_for_mask_postproc(
         "tri",
         &report.finalization,
         &report.renewal.is_in_domain_ustr,
@@ -234,26 +258,54 @@ pub fn write_clean_regional_ocean_gridfile_for_region_with_snap_options(
         Some("1") => Some(snap_options.unwrap_or_default()),
         _ => snap_options,
     };
-    let snapped = if let Some(opts) = effective_snap {
-        let snap_report =
-            super::boundary_snap::snap_regional_tri_boundary_nodes(&mut final_mesh, region, opts);
-        if snap_report.snapped_nodes > 0 {
+    let snap = if let Some(opts) = effective_snap {
+        let snap = super::boundary_snap::snap_with_parent_sites(&mut final_mesh, region, opts);
+        let snap_report = &snap.report;
+        if !snap_report.flipped_m_pairs.is_empty() {
+            // Preserve per-triangle refinement levels on every face; mark only
+            // the two triangles of each flipped diagonal pair as non-parent
+            // (`m_lineage = 0`) and harmonize their refinement level to max.
+            for &(m_tb, m_tnb) in &snap_report.flipped_m_pairs {
+                if let Some(levels) = final_metadata.m.as_mut() {
+                    if m_tb < levels.len() && m_tnb < levels.len() {
+                        let lvl = levels[m_tb].max(levels[m_tnb]);
+                        levels[m_tb] = lvl;
+                        levels[m_tnb] = lvl;
+                    }
+                }
+                if let Some(levels_orig) = final_metadata.m_orig.as_mut() {
+                    if m_tb < levels_orig.len() && m_tnb < levels_orig.len() {
+                        let lvl = levels_orig[m_tb].max(levels_orig[m_tnb]);
+                        levels_orig[m_tb] = lvl;
+                        levels_orig[m_tnb] = lvl;
+                    }
+                }
+                if let Some(lineage) = final_metadata.m_lineage.as_mut() {
+                    if m_tb < lineage.len() {
+                        lineage[m_tb] = 0;
+                    }
+                    if m_tnb < lineage.len() {
+                        lineage[m_tnb] = 0;
+                    }
+                }
+            }
+        }
+        if snap.geometry_changed() {
             eprintln!(
-                "earthmesh_cli: boundary_snap boundary={} snapped={} corners={} rejected={} smoothed_interior={}",
+                "earthmesh_cli: boundary_snap boundary={} snapped={} corners={} flipped={} rejected={} smoothed_interior={}",
                 snap_report.boundary_nodes,
                 snap_report.snapped_nodes,
                 snap_report.snapped_corners,
+                snap_report.flipped_edges,
                 snap_report.rejected_nodes,
                 snap_report.smoothed_interior_nodes
             );
-            true
-        } else {
-            false
         }
+        snap
     } else {
-        false
+        super::BoundarySnapOutcome::default()
     };
-    if snapped
+    if snap.geometry_changed()
         || final_metadata.m.is_some()
         || final_metadata.w.is_some()
         || final_metadata.mpas.is_some()
@@ -275,7 +327,21 @@ pub fn write_clean_regional_ocean_gridfile_for_region_with_snap_options(
         )
     })?;
     crate::obc_boundary_io::write_gridfile_obc_order(&plan.result_gridfile, &orders.obc_order)?;
-    Ok(plan)
+    let snap_report = &snap.report;
+    if !snap_report.snapped_wall_w_rows.is_empty() {
+        crate::obc_boundary_io::write_gridfile_boundary_wall_snapped(&plan.result_gridfile, true)?;
+        crate::obc_boundary_io::write_gridfile_boundary_wall_snapped_w_rows(
+            &plan.result_gridfile,
+            &snap_report.snapped_wall_w_rows,
+        )?;
+    }
+    if snap_report.flipped_edges > 0 {
+        crate::obc_boundary_io::write_gridfile_boundary_wall_flipped_edges(
+            &plan.result_gridfile,
+            snap_report.flipped_edges,
+        )?;
+    }
+    Ok((plan, snap))
 }
 
 fn build_clean_ocean_domain_mask(

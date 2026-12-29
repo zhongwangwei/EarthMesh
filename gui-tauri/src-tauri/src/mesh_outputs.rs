@@ -137,6 +137,7 @@ pub(crate) fn mesh_quality(
     kind: Option<String>,
     min_angle_deg: Option<f64>,
     on_violation: Option<String>,
+    land_surface: Option<bool>,
 ) -> Result<MeshQuality, String> {
     let kind = checked_mesh_kind(kind.as_deref())?;
     let dir = gridfile_dir(&gridfile)?;
@@ -155,11 +156,15 @@ pub(crate) fn mesh_quality(
     fs::write(&quality_path, quality_namelist)
         .map_err(|e| format!("write {}: {e}", quality_path.display()))?;
     let bin = resolve_mkgrd()?;
-    let out = Command::new(&bin)
-        .args(["--mesh-quality", &gridfile])
+    let mut cmd = Command::new(&bin);
+    cmd.args(["--mesh-quality", &gridfile])
         .arg(&quality_dir)
         .arg(&quality_path)
-        .args(["--kind", kind])
+        .args(["--kind", kind]);
+    if land_surface == Some(true) {
+        cmd.arg("--land-surface");
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("run --mesh-quality ({bin}): {e}"))?;
     if !out.status.success() {

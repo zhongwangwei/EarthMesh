@@ -26,7 +26,10 @@ pub(super) fn write_available_models(
     if legacy_unset(config.output_format.trim()) {
         return Ok((
             BTreeMap::new(),
-            Some("No model output_format was requested; native final admission still completed".to_string()),
+            Some(
+                "No model output_format was requested; native final admission still completed"
+                    .to_string(),
+            ),
         ));
     }
     let _ = domain_kind(config.mesh_type.trim())?;

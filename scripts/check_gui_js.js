@@ -1345,6 +1345,8 @@ log("blank MERIT thresholds restore defaults; invalid values block save/run");
     const expertEdit={};
     const thresholdRefine={enabled:source==="threshold"};
     const specifiedRefine={enabled:source==="specified",algorithm};
+    const refine=specifiedRefine;
+    const cvsmUniformOn=false;
     const hasEnabledThresholdLayer=()=>source==="threshold";
     const hasEnabledHydroRefinement=()=>false;
     const refinementEnabled=source!=="off",template=null;
@@ -1611,6 +1613,17 @@ async function checkAnalysisOwnership() {
   const old = {gridfile:"/old.nc",summary:{cell:"tri",min_angle_deg:32,on_violation:"warn"}};
   const current = {gridfile:"/new.nc",summary:{cell:"hex",min_angle_deg:25,on_violation:"warn"}};
   const mesh = JSON.stringify({features:[{id:"current"}]});
+  for (const [angle_contract,min_angle_deg,verdict] of [
+    ["domain_quality_38_to_82_v1",25,"pass"],["legacy_strict_40_to_80",25,"pass"],["domain_quality_38_to_82_v1",59,"warn"]
+  ]) {
+    const h=harness(),info={...old,summary:{...old.summary,min_angle_deg},certified:{certificate:{angle_contract}}};
+    const quality={cell_view:"tri",cell_count:53,min_angle_deg:35.458,verdict};
+    h.set(info);h.load(quality);await flush();
+    check(h.quality()===quality && !h.pending.some(p=>p.command==="mesh_quality"),"delivered metrics and verdict must reach the dashboard without re-analysis");
+    h.set(info);h.load();
+    const legacy=take(h,"mesh_quality");
+    check(legacy.args.minAngleDeg===min_angle_deg && legacy.args.onViolation==="warn","legacy analysis must use project thresholds independently of the certificate");
+  }
   for (const outcome of ["resolve","reject"]) {
     const h=harness();h.set(old,current.summary);h.load();
     const delayed=take(h,"mesh_quality");
@@ -1696,7 +1709,7 @@ async function checkRunSettlement() {
     const logLine=s=>events.push(['log',s]);
     const clearRunArtifacts=()=>{_runArtifactEpoch++;hasRun=false;runInfo=null;};
     const renderAutoRefineDecisions=()=>{},renderCertifiedRun=()=>{},renderProjectDelivery=()=>{},renderQualityCard=()=>{},renderMissingGridfile=()=>{};
-    const loadQualityAndMesh=path=>events.push(['load',path]);
+    const loadQualityAndMesh=(path,quality)=>events.push(['load',path,quality]);
     const renderStep=()=>{events.push(['render',hasRun,runInfo]);elements.runBtn=element();elements.killBtn=element();enhanceRunStep();};
     ${definitions.join("\n")}
     return {pending,events,elements,start:doRun,kill:killRun,switchPage:confirmStopForPageSwitch,
@@ -1706,6 +1719,10 @@ async function checkRunSettlement() {
   const flush = () => new Promise(resolve=>setImmediate(resolve));
   const take = (h,command) => { const i=h.pending.findIndex(p=>p.command===command);check(i>=0, `missing run command ${command}`);return h.pending.splice(i,1)[0]; };
   const done = outdir => ({ok:true,outdir,gridfile:outdir+'/mesh.nc',code:0});
+  const delivered=harness(),result=delivered.start();await flush();
+  const quality={verdict:'pass',cell_count:53,min_angle_deg:35.458};
+  take(delivered,'run_project').resolve({...done('/fvcom'),delivery:{quality}});await result;
+  check(delivered.events.some(e=>e[0]==='load' && e[1]==='/fvcom/mesh.nc' && e[2]===quality),'the dashboard must receive the selected final report');
   for (const outcome of ['resolve','reject']) {
     const h=harness(),first=h.start();await flush();const old=take(h,'run_project');
     check(h.events.some(e=>e[0]==='render' && !e[1] && e[2]===null), 'starting a rerun must repaint without old results');
@@ -1756,6 +1773,7 @@ async function checkProjectEditAdmission() {
   const harness = new Function(`
     let _runArtifactEpoch=0,projectEditQueue=Promise.resolve(),projectLoadEpoch=0,baseProjectYaml=null,lastSummary=null,targetEdit=null,cellEdit=null;
     let colmMeshDelivery={enabled:false,pixelsPerDegree:240},mpasNetcdfFormat='netcdf4',rejectSummary=false,clears=0,holdSummary=false,releaseSummary;
+    const specifiedRefine={algorithm:'method_c'};
     const layerEdits={},logs=[],elements={targetKindOutput:{value:'atmosphere'},targetModelOutput:{value:'MPAS'},targetCellOutput:{value:'hex'}};
     elements.colmMeshEnabled={checked:false};elements.colmMeshPixelsPerDegree={value:'240',setCustomValidity(){}};elements.mpasNetcdfFormat={value:'netcdf4'};
     const document={getElementById:id=>elements[id]},zh=()=>false,logLine=s=>logs.push(s);
@@ -1909,7 +1927,7 @@ async function checkTemplateAdmission() {
     const currentIntent=()=>TPL[tpl].intent,currentResolution=()=>({nxp:resVal,approxKm:null,approxDegree:null}),projectName=()=>'template-test';
     const normalizeCloseBoundary=()=>({mode:'polyline'}),defaultAlgorithmControls=()=>({}),inferCloseFormat=()=>'nml';
     const clearCoastalOverlay=()=>{},clearRunArtifacts=()=>{clears++;},renderSteps=()=>{},renderStep=()=>{paints++;};
-    const springTypesFor=()=>({}),hasEnabledThresholdLayer=()=>false,hasEnabledHydroRefinement=()=>false;
+    const springTypesFor=()=>({}),hasEnabledThresholdLayer=summary=>!!summary.hasThreshold,hasEnabledHydroRefinement=()=>false;
     const applyCloseBoundary=async yaml=>yaml;
     function validate(cfg){if(['land','ocean'].includes(cfg.target_kind)&&!cfg.layers.some(l=>l.enabled&&l.path))throw new Error('landtype required');return JSON.stringify(cfg);}
     async function invoke(command,args){
@@ -1917,18 +1935,27 @@ async function checkTemplateAdmission() {
       if(command==='scaffold_project')return validate({intent:args.intent,target_kind:args.intent==='AtmosphereMpas'?'atmosphere':args.intent==='CoastalOcean'?'ocean':'land',cell:args.intent==='CoastalOcean'?'tri':'hex',model_format:args.intent==='AtmosphereMpas'?'MPAS':args.intent==='CoastalOcean'?'FVCOM':'CoLM',domain:'global',nxp:args.nxp,layers:[{id:'landcover',enabled:true,path:'/preset.nc'}]});
       if(command==='preserve_unexposed_project_fields'){
         const base=JSON.parse(args.baseYaml);cfg.layers=base.layers.length?base.layers:[{id:'landcover',enabled:false,path:''}];cfg.hidden=base.hidden;
+        for(const k of ['specified','hasThreshold','expert_max_iter_spc','expert_max_iter_cal','cvsm_maximum_level','cvsm_delivery','refinement_backend'])cfg[k]=base[k];
         if(base.intent===cfg.intent)for(const k of ['target_kind','cell','model_format'])cfg[k]=base[k];
       }else if(command==='set_project_target'){cfg.target_kind=args.kind;cfg.model_format=args.modelFormat;}
-      else if(command==='set_target_cell')cfg.cell=args.cell;
+      else if(command==='set_target_cell'){
+        cfg.cell=args.cell;
+        if(cfg.refinement_backend==='cvsm' && cfg.cvsm_delivery!=='coupled')cfg.cvsm_delivery=args.cell;
+      }
       else if(command==='set_domain_global')cfg.domain='global';
       else if(command==='set_domain_bbox'){cfg.domain='regional';cfg.bbox=[args.w,args.e,args.s,args.n];}
       else if(command==='set_domain_close'){cfg.domain='regional';cfg.close=args.path;}
       else if(command==='set_layer_path'){const l=cfg.layers.find(l=>l.id===args.id);if(!l)throw new Error('missing source');Object.assign(l,{path:args.path,enabled:args.enabled});}
-      else if(command==='set_specified_refinement')cfg.specified=args.enabled?{kind:args.kind,path:args.path}:null;
-      else if(command==='set_refinement_backend')cfg.backend=args.backend;
-      else if(command==='set_refinement')cfg.max_passes=args.maxPasses;
+      else if(command==='set_specified_refinement')cfg.specified=args.enabled?{kind:args.kind,path:args.path}:args.preserveWhenDisabled?cfg.specified:null;
+      else if(command==='set_expert'){cfg.expert_max_iter_spc=args.maxIterSpc;cfg.expert_max_iter_cal=args.maxIterCal;}
+      else if(command==='set_cvsm_options'){cfg.cvsm_maximum_level=args.maximumLevel;cfg.cvsm_delivery=args.delivery;}
+      else if(command==='set_refinement_backend')cfg.refinement_backend=args.backend;
+      else if(command==='set_refinement'){cfg.max_passes=args.maxPasses;cfg.refine_enabled=args.enabled;cfg.threshold_refine_enabled=args.thresholdEnabled;}
       else if(command==='set_quality')cfg.min_angle_deg=args.minAngleDeg;
       else if(command==='set_project_metadata')cfg.description=args.description;
+      if(cfg.cvsm_maximum_level!=null && [cfg.expert_max_iter_spc,cfg.expert_max_iter_cal].some(v=>v>cfg.cvsm_maximum_level))
+        throw new Error('expert passes exceed current CVSM limit at '+command);
+      if(cfg.refinement_backend==='cvsm' && cfg.cvsm_delivery && cfg.cvsm_delivery!=='coupled' && cfg.cell!==cfg.cvsm_delivery)throw new Error('CVSM delivery mismatch at '+command);
       validate(cfg);return command==='project_summary'?cfg:JSON.stringify(cfg);
     }
     const api={summary:yaml=>invoke('project_summary',{yaml})};
@@ -1937,6 +1964,7 @@ async function checkTemplateAdmission() {
     ${extract('specifiedRefinementError')}
     ${extract('refinementNumberError')}
     ${preset}
+    ${extract('cappedPassOverrides')}
     ${extract('composeYaml')}
     ${commitYaml}
     ${extract('commitProjectEdit')}
@@ -1944,12 +1972,84 @@ async function checkTemplateAdmission() {
     window.resetTemplateDerivedState=function(){${reset}};
     ${bridge}
     ${extract('selectTemplate')}
-    return {choose:selectTemplate,compose:composeYaml,logs,calls,
+    return {choose:selectTemplate,compose:composeYaml,logs,calls,expertEdit,thresholdRefine,specifiedRefine,
+      openRefinement(sum){
+        baseProjectYaml=JSON.stringify({...JSON.parse(baseProjectYaml),...sum});
+        cellEdit=sum.cell;
+        ${section(html,/(const algorithmDefaults = defaultAlgorithmControls\(\);\s*specifiedRefine = \{[\s\S]*?\n      \};)/,'opened refinement controls')}
+        thresholdRefine.enabled=sum.threshold_refine_enabled;
+        maxPasses=sum.max_passes;
+      },
+      resume(){
+        const resume={},enhanceRefinementStep=()=>{};
+        ${section(html,/(if \(resume\) resume\.onclick = [\s\S]*?\n      \};)/,'resume saved refinement')}
+        resume.onclick();
+      },
+      changeCell:cell=>commitProjectEdit(yaml=>invoke('set_target_cell',{yaml,cell}),{cell}),
+      openedCvsm(){
+        baseProjectYaml=JSON.stringify({...JSON.parse(baseProjectYaml),specified:{kind:'radius'},hasThreshold:true,
+          expert_max_iter_spc:6,expert_max_iter_cal:7,cvsm_maximum_level:8});
+        Object.assign(specifiedRefine,{algorithm:'cvsm',cvsmMaximumLevel:8});
+        Object.assign(expertEdit,{maxIterSpc:6,maxIterCal:7});
+        thresholdRefine.enabled=true;
+        maxPasses=7;
+      },
+      changeLevel(value){
+        const element={value:String(value)},document={getElementById:()=>element},readNum=el=>Number(el.value),enhanceRefinementStep=()=>{},expertEnabled=()=>true;
+        ${section(html,/(const cvsmMaxLevelEl = [\s\S]*?\n      \};)/,'CVSM level change')}
+        element.onchange();
+      },
       source(){const cfg=JSON.parse(baseProjectYaml);cfg.layers=[{id:'landcover',enabled:true,path:'/chosen.nc'}];baseProjectYaml=validate(cfg);lastSummary={...cfg,_valid:true,_err:null};},
       customize(){const cfg=JSON.parse(baseProjectYaml);Object.assign(cfg,{target_kind:'atmosphere',model_format:'ICON',cell:'tri'});baseProjectYaml=validate(cfg);targetEdit={kind:'atmosphere',modelFormat:'ICON'};cellEdit='tri';},
       hold(){let release;projectEditQueue=new Promise(resolve=>{release=resolve;});return release;},
       state:()=>JSON.stringify({tpl,domainMode,regional,watershedPath,closePath,closeFormat,hiddenDomainShape,domainEdit,domainCloseBoundary,resUnitIdx,resVal,maxPasses,targetEdit,cellEdit,specifiedRefine,baseProjectYaml,lastSummary,layerEdits,clears,paints,focused})};
   `);
+  const cvsm=harness();cvsm.openedCvsm();
+  for(const [backend,uniform] of [['method_c',false],['cvsm',true]]){
+    const h=harness();
+    h.openRefinement({refine_enabled:false,threshold_refine_enabled:true,max_passes:0,hasThreshold:true,
+      specified_refine_enabled:true,specified_refine_kind:'radius',specified_refine_radius_km:600,specified:{kind:'radius',radius:600},
+      refinement_backend:backend,cvsm_uniform_only:uniform,cvsm_maximum_level:8,cvsm_delivery:'hex',cell:'hex'});
+    const saved=JSON.parse(await h.compose());
+    check(!saved.refine_enabled && saved.max_passes===0 && saved.threshold_refine_enabled && saved.specified?.radius===600,
+      'disabled refinement must preserve saved thresholds and circle even in uniform CVSM',saved);
+    h.resume();
+    const resumed=JSON.parse(await h.compose());
+    check(resumed.refine_enabled && resumed.max_passes===(uniform?0:1),
+      'an explicit opt-in must resume the selected strategy with its own pass count',resumed);
+  }
+  for(const delivery of ['hex','coupled']){
+    const h=harness();
+    h.openRefinement({refine_enabled:true,threshold_refine_enabled:false,max_passes:0,
+      refinement_backend:'cvsm',cvsm_uniform_only:true,cvsm_maximum_level:8,cvsm_delivery:delivery,cell:'hex'});
+    for(const cell of ['tri','hex']){
+      check(await h.changeCell(cell),'CVSM cell and single-shape delivery must change together',h.logs);
+      const saved=JSON.parse(await h.compose());
+      check(saved.cell===cell && saved.cvsm_delivery===(delivery==='coupled'?'coupled':cell),
+        'committed CVSM delivery must survive recomposition and preserve coupled output',saved);
+    }
+  }
+  const thresholdOnly=JSON.parse(await cvsm.compose());
+  check(!thresholdOnly.specified && thresholdOnly.max_passes===7,'turning off specified refinement must clear the loaded circle when threshold refinement remains active');
+  cvsm.thresholdRefine.enabled=false;
+  const dormant=JSON.parse(await cvsm.compose());
+  check(dormant.specified?.kind==='radius' && dormant.max_passes===0,'fully disabled refinement must preserve dormant geometry');
+  cvsm.thresholdRefine.enabled=true;
+  cvsm.changeLevel(4);
+  check(cvsm.expertEdit.maxIterSpc===4 && cvsm.expertEdit.maxIterCal===4,'CVSM cap changes must update both stored overrides before repaint');
+  const lowered=JSON.parse(await cvsm.compose());
+  check(lowered.cvsm_maximum_level===4 && lowered.max_passes===4 && lowered.expert_max_iter_spc===4 && lowered.expert_max_iter_cal===4,
+    'narrowing CVSM must lower existing overrides before the backend validates the new cap and keep them lowered');
+  cvsm.specifiedRefine.cvsmMaximumLevel=3;
+  cvsm.expertEdit.maxIterCal=null;
+  const typed=JSON.parse(await cvsm.compose());
+  check(typed.expert_max_iter_spc===3 && typed.expert_max_iter_cal===null,'compose before blur must cap overrides and leave automatic passes unset');
+  cvsm.specifiedRefine.cvsmUniformOnly=true;
+  cvsm.changeLevel(0);
+  const uniform=JSON.parse(await cvsm.compose());
+  check(uniform.specified?.kind==='radius' && uniform.max_passes===0 && uniform.expert_max_iter_spc===null,
+    'uniform CVSM level 0 must keep dormant geometry without an invalid override');
+  log('opened refinement: disabled settings, explicit resume, CVSM paired cell edits, threshold-only clearing and override ordering passed');
   const empty=harness(),before=empty.state();
   for(const card of [1,2,7,8,9]){
     await empty.choose(card);
@@ -2724,6 +2824,7 @@ async function checkAdaptiveCoastlineToggle() {
     const calls=[],invoke=async(command,args)=>{calls.push({command,args});return command==='project_summary'?{model_format:'MPAS'}:'yaml';};
     ${clear}
     ${wiring}
+    ${section(html, /(function cappedPassOverrides\(cap\) \{[\s\S]*?\n  \})/, 'capped pass overrides')}
     ${compose}
     return {select,listeners,calls,compose:composeYaml,card,
       seed(){hasRun=true;runInfo={};_lastQuality={};_meshPreview={};card.textContent='old delivery';card.style.display='';},
@@ -2787,3 +2888,65 @@ check(
   "CMRC dual repair and topology lookahead controls must be wired to set_certified_options and certificate display",
 );
 log("CMRC dual repair controls and certificate display are wired");
+
+// CVSM max_passes cap (up to cvsmMaximumLevel / 20), uniform_only level 0,
+// undefined refinementBackend guard, and MPAS CDF-5 wiring.
+{
+  check(!html.includes("refinementBackend"), "index.html must not reference undefined refinementBackend");
+  check(
+    html.includes('id="cvsmOptions"') &&
+      html.includes('id="cvsmUniformOnly"') &&
+      html.includes('id="cvsmAllowHeptagons"') &&
+      html.includes('id="cvsmAllowFarSideCoarsening"') &&
+      html.includes('id="mpasNetcdfFormat"') &&
+      html.includes('invoke("set_cvsm_options"') &&
+      html.includes('invoke("set_mpas_netcdf_format"'),
+    "CVSM and MPAS CDF-5 controls must stay wired to set_cvsm_options and set_mpas_netcdf_format",
+  );
+  const composeSnippet = section(
+    html,
+    /(const maxRefinePasses = refine\.algorithm === "cvsm"[\s\S]*?const refinementPasses = [\s\S]*?: 0;)/,
+    "CVSM maxRefinePasses",
+  );
+  const evalPasses = new Function(
+    "refine",
+    "cvsmUniformOn",
+    "refinementEnabled",
+    "maxPasses",
+    "template",
+    "summary",
+    "METHOD_C_MAX_REFINEMENT_LEVEL",
+    `${composeSnippet}; return { maxRefinePasses, refinementPasses };`,
+  );
+  const l6 = evalPasses(
+    { algorithm: "cvsm", cvsmMaximumLevel: 8 },
+    false,
+    true,
+    6,
+    null,
+    { max_passes: 1 },
+    5,
+  );
+  check(l6.maxRefinePasses === 8 && l6.refinementPasses === 6, "CVSM must allow maxPasses=6 when cvsmMaximumLevel=8");
+  const uniform = evalPasses(
+    { algorithm: "cvsm", cvsmMaximumLevel: 8 },
+    true,
+    true,
+    6,
+    null,
+    { max_passes: 1 },
+    5,
+  );
+  check(uniform.refinementPasses === 0, "CVSM uniform_only must emit maxPasses=0");
+  const mc = evalPasses(
+    { algorithm: "method_c", cvsmMaximumLevel: 8 },
+    false,
+    true,
+    6,
+    null,
+    { max_passes: 1 },
+    5,
+  );
+  check(mc.maxRefinePasses === 5 && mc.refinementPasses === 5, "non-CVSM backends must remain capped at METHOD_C_MAX_REFINEMENT_LEVEL");
+  log("CVSM max_passes (up to 20), uniform_only=0, and MPAS CDF-5 wiring verified");
+}

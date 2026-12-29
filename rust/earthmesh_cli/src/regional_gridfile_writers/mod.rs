@@ -5,9 +5,11 @@ mod landtype;
 use earthmesh_delivery::gridfile_levels as levels;
 mod regional;
 
+pub(crate) use boundary_snap::BoundarySnapOutcome;
 pub use boundary_snap::{
     snap_regional_tri_boundary_nodes, BoundarySnapOptions, BoundarySnapReport,
 };
+pub(crate) use clean_ocean::carve_regional_ocean_with_snap_report;
 pub use clean_ocean::{
     write_clean_regional_ocean_fvcom, write_clean_regional_ocean_gridfile,
     write_clean_regional_ocean_gridfile_for_region,

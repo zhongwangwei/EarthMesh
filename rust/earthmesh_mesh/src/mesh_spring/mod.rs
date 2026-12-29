@@ -177,9 +177,7 @@ mod tests {
     fn spring_global_preserves_full_f64_precision() {
         let mesh = TriangularMesh::from_icosahedron(4, 5, 1.0, 0.035).expect("spring mesh");
         let has_sub_f32_precision = mesh.m_points.iter().skip(2).any(|p| {
-            p.x != (p.x as f32 as f64)
-                || p.y != (p.y as f32 as f64)
-                || p.z != (p.z as f32 as f64)
+            p.x != (p.x as f32 as f64) || p.y != (p.y as f32 as f64) || p.z != (p.z as f32 as f64)
         });
         assert!(
             has_sub_f32_precision,

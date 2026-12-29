@@ -510,6 +510,12 @@ fn write_final_mpas(
                 None => crate::read_gridfile_mesh_points(gridfile)?,
             };
             let selected_first = crate::gridfile_w_row_layout(&selected_points).first_physical_row;
+            if selected_points.n_w.len() <= selected_first {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MPAS selected gridfile contains no physical cells",
+                ));
+            }
             if selected_topology_verified {
                 if selected_points.n_w[selected_first..]
                     .par_iter()
@@ -591,10 +597,13 @@ fn write_final_mpas(
     let mesh_output = output_dir.join(container.final_mesh_filename());
     let stale_mesh = output_dir.join(container.alternate_mesh_filename());
     let graph_output = output_dir.join("graph.info");
-    validate_output_path(gridfile, &mesh_output)?;
-    validate_output_path(gridfile, &graph_output)?;
-    validate_output_path(source, &mesh_output)?;
-    validate_output_path(source, &graph_output)?;
+    // Publication also removes the alternate container, which may itself be an input.
+    for path in [&mesh_output, &graph_output, &stale_mesh] {
+        validate_output_path(gridfile, path)?;
+        if let Some(parent) = parent {
+            validate_output_path(parent, path)?;
+        }
+    }
     if mesh_output.exists() {
         validate_output_path(&mesh_output, &graph_output)?;
     }
@@ -626,7 +635,10 @@ fn write_final_mpas(
                 container,
                 Some(&context),
             )?;
-            publish_artifacts(&[(&staged_mesh, &mesh_output)], &[&graph_output, &stale_mesh])?;
+            publish_artifacts(
+                &[(&staged_mesh, &mesh_output)],
+                &[&graph_output, &stale_mesh],
+            )?;
             Ok((mesh_output, None))
         } else {
             let mut full = if first_open_row.is_some() {
@@ -714,7 +726,10 @@ fn write_final_mpas(
                     container,
                     Some(&context),
                 )?;
-                publish_artifacts(&[(&staged_mesh, &mesh_output)], &[&graph_output, &stale_mesh])?;
+                publish_artifacts(
+                    &[(&staged_mesh, &mesh_output)],
+                    &[&graph_output, &stale_mesh],
+                )?;
                 return Ok((mesh_output, None));
             }
 

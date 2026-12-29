@@ -175,6 +175,12 @@ fn merge_criteria_drive_a_regional_reverse_coarsening() {
         assert!(layer["samples_read"].as_u64().unwrap() > 1000, "{layer}");
     }
     assert!(certificate["requirement_grid"].is_null());
+    for key in ["requirement_balance_scope", "physical_balance_scope"] {
+        assert_eq!(
+            certificate[key],
+            "final_voronoi_cells_conservative_lattice_remap"
+        );
+    }
 
     // The rough patch's cells keep level 1; cells far from the patch and
     // from the class boundary merged to the base.

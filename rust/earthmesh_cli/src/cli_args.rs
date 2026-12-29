@@ -101,7 +101,8 @@ pub(crate) fn usage(message: &str) -> String {
         format!("{message}\n")
     };
     format!(
-        "{prefix}usage: earthmesh_cli --cama-reach-jsonl <map_dir> <output.jsonl> --bbox W S E N --target-dx-km KM [--uparea-to-km2 SCALE] [--no-yrev]
+        "{prefix}usage: earthmesh_cli [wizard | init [--from project.yaml] | check [project.yaml] | run [project.yaml] | quality [gridfile.nc4] | models | hydro]
+       earthmesh_cli --cama-reach-jsonl <map_dir> <output.jsonl> --bbox W S E N --target-dx-km KM [--uparea-to-km2 SCALE] [--no-yrev]
        earthmesh_cli --cama-reach-geojson <map_dir> <output.geojson> --bbox W S E N --target-dx-km KM [--uparea-to-km2 SCALE] [--no-yrev]
        earthmesh_cli --merit-hydro-geojson <merit_root> <output_dir> --bbox W S E N [--stride N] [--r2-width-m M] [--r3-width-m M] [--r2-upa-km2 KM2] [--r3-upa-km2 KM2] [--skip-surface-mask]
        earthmesh_cli --landtype-cell-mask <cells.geojson> <landtype.nc> <out.geojson> [--gridnum-perdegree N]

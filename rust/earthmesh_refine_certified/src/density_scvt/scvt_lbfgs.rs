@@ -12,8 +12,8 @@ use rayon::prelude::*;
 use super::size_field::SmoothSizeField;
 use super::{
     add_p, cross_p, dot_p, legalize_all_illegal_edges, mag_p, normalize_p, project_tangent,
-    scale_p, site_seeds, sub_p, triangle_circumcenter_unit, unit_xyz, vdot_p, PAR_HEAVY_THRESHOLD,
-    PAR_VEC_THRESHOLD, P,
+    scale_p, site_seeds, sub_p, triangle_circumcenter_unit, unit_xyz, vdot_p, P,
+    PAR_HEAVY_THRESHOLD, PAR_VEC_THRESHOLD,
 };
 
 const LBFGS_MEMORY_COARSE: usize = 10;
@@ -66,18 +66,14 @@ impl ActiveLayout {
 /// Exact Van Oosterom-Strackee spherical excess for unit-sphere triangle `(a, b, c)`.
 #[inline]
 pub(crate) fn fast_spherical_triangle_area_unit(a: P, b: P, c: P) -> f64 {
-    let num = dot_p(a, cross_p(b, c)).abs();
+    let num = dot_p(a, cross_p(sub_p(b, a), sub_p(c, a))).abs();
     let den = 1.0 + dot_p(a, b) + dot_p(b, c) + dot_p(c, a);
     2.0 * num.atan2(den)
 }
 
 /// Compute `tri_cc[t]` (unit outward circumcenter) for all live triangles from
 /// a dense unit-position slice indexed by `ActiveLayout`.
-fn compute_tri_circumcenters(
-    mesh: &MeshState,
-    layout: &ActiveLayout,
-    x: &[P],
-) -> Option<Vec<P>> {
+fn compute_tri_circumcenters(mesh: &MeshState, layout: &ActiveLayout, x: &[P]) -> Option<Vec<P>> {
     let tris = mesh.triangles();
     let mut cc = vec![[0.0; 3]; tris.len()];
     let compute_one = |&t: &usize| {
@@ -100,12 +96,13 @@ fn compute_tri_circumcenters(
 
 #[inline]
 fn accum_subtri_depth(
+    p0: P,
     tri: [P; 3],
     orient_sign: f64,
     field: &SmoothSizeField,
     beta: f64,
     depth: u8,
-    acc: &mut (f64, P),
+    acc: &mut (f64, P, P, f64),
 ) {
     let [a, b, c] = tri;
     if depth > 0 {
@@ -115,10 +112,10 @@ fn accum_subtri_depth(
             normalize_p(add_p(c, a)),
         ) {
             let next = depth - 1;
-            accum_subtri_depth([a, mab, mca], orient_sign, field, beta, next, acc);
-            accum_subtri_depth([mab, b, mbc], orient_sign, field, beta, next, acc);
-            accum_subtri_depth([mca, mbc, c], orient_sign, field, beta, next, acc);
-            accum_subtri_depth([mab, mbc, mca], orient_sign, field, beta, next, acc);
+            accum_subtri_depth(p0, [a, mab, mca], orient_sign, field, beta, next, acc);
+            accum_subtri_depth(p0, [mab, b, mbc], orient_sign, field, beta, next, acc);
+            accum_subtri_depth(p0, [mca, mbc, c], orient_sign, field, beta, next, acc);
+            accum_subtri_depth(p0, [mab, mbc, mca], orient_sign, field, beta, next, acc);
             return;
         }
     }
@@ -134,10 +131,22 @@ fn accum_subtri_depth(
     let r2 = field.rho_pow_at(q2, beta);
     let r3 = field.rho_pow_at(q3, beta);
     let w = area / 3.0;
-    acc.0 += w * (r1 + r2 + r3);
-    acc.1[0] += w * (r1 * q1[0] + r2 * q2[0] + r3 * q3[0]);
-    acc.1[1] += w * (r1 * q1[1] + r2 * q2[1] + r3 * q3[1]);
-    acc.1[2] += w * (r1 * q1[2] + r2 * q2[2] + r3 * q3[2]);
+    let w1 = w * r1;
+    let w2 = w * r2;
+    let w3 = w * r3;
+    acc.0 += w1 + w2 + w3;
+    acc.1[0] += w1 * q1[0] + w2 * q2[0] + w3 * q3[0];
+    acc.1[1] += w1 * q1[1] + w2 * q2[1] + w3 * q3[1];
+    acc.1[2] += w1 * q1[2] + w2 * q2[2] + w3 * q3[2];
+    // Cancellation-free relative first moment and squared chordal energy:
+    // ||q - p0||^2 = 2 (1 - p0 . q).
+    let d1 = sub_p(q1, p0);
+    let d2 = sub_p(q2, p0);
+    let d3 = sub_p(q3, p0);
+    acc.2[0] += w1 * d1[0] + w2 * d2[0] + w3 * d3[0];
+    acc.2[1] += w1 * d1[1] + w2 * d2[1] + w3 * d3[1];
+    acc.2[2] += w1 * d1[2] + w2 * d2[2] + w3 * d3[2];
+    acc.3 += w1 * dot_p(d1, d1) + w2 * dot_p(d2, d2) + w3 * dot_p(d3, d3);
 }
 
 /// Evaluate density-weighted Voronoi moments `(M_i, P_i)` for every active site
@@ -152,14 +161,14 @@ pub(crate) fn evaluate_scvt_moments_ex(
     beta: f64,
     quad_depth: u8,
 ) -> (Vec<f64>, Vec<P>) {
-    let (masses, ps, _) =
-        evaluate_scvt_moments_with_folds(mesh, layout, x, tri_cc, field, beta, quad_depth);
+    let (masses, ps, _, _, _) =
+        evaluate_scvt_moments_energy_with_folds(mesh, layout, x, tri_cc, field, beta, quad_depth);
     (masses, ps)
 }
 
-/// Evaluate density-weighted Voronoi moments plus the count of folded dual
-/// sub-triangles (`dot(cross(va - p0, vb - p0), p0) < -1e-12`).
-fn evaluate_scvt_moments_with_folds(
+/// Evaluate density-weighted Voronoi moments, cancellation-free relative
+/// moments/energies, and the count of folded dual sub-triangles.
+fn evaluate_scvt_moments_energy_with_folds(
     _mesh: &MeshState,
     layout: &ActiveLayout,
     x: &[P],
@@ -167,15 +176,15 @@ fn evaluate_scvt_moments_with_folds(
     field: &SmoothSizeField,
     beta: f64,
     quad_depth: u8,
-) -> (Vec<f64>, Vec<P>, usize) {
+) -> (Vec<f64>, Vec<P>, Vec<P>, Vec<f64>, usize) {
     let eval_site = |idx: usize| {
         let p0 = x[idx];
         let fan = &layout.fan_tris[layout.fan_offsets[idx]..layout.fan_offsets[idx + 1]];
         let m = fan.len();
         if m < 3 {
-            return (0.0, [0.0; 3], 0usize);
+            return (0.0, [0.0; 3], [0.0; 3], 0.0, 0usize);
         }
-        let mut acc = (0.0_f64, [0.0_f64; 3]);
+        let mut acc = (0.0_f64, [0.0_f64; 3], [0.0_f64; 3], 0.0_f64);
         let mut folds = 0usize;
         if quad_depth == 0 && m <= 16 {
             let mut q_spokes = [[0.0_f64; 3]; 16];
@@ -191,7 +200,8 @@ fn evaluate_scvt_moments_with_folds(
                 let va = tri_cc[fan[k]];
                 let vb = tri_cc[fan[kn]];
                 let orient = dot_p(cross_p(sub_p(va, p0), sub_p(vb, p0)), p0);
-                if orient < -1.0e-12 {
+                let edge_scale = mag_p(sub_p(va, p0)) * mag_p(sub_p(vb, p0));
+                if orient < -1.0e-9 * edge_scale.max(1.0e-24) {
                     folds += 1;
                 }
                 let raw_area = fast_spherical_triangle_area_unit(p0, va, vb);
@@ -206,12 +216,22 @@ fn evaluate_scvt_moments_with_folds(
                 let r2 = field.rho_pow_at(q2, beta);
                 let q3 = q_spokes[kn];
                 let r3 = r_spokes[kn];
-                acc.0 += w * (r1 + r2 + r3);
-                acc.1[0] += w * (r1 * q1[0] + r2 * q2[0] + r3 * q3[0]);
-                acc.1[1] += w * (r1 * q1[1] + r2 * q2[1] + r3 * q3[1]);
-                acc.1[2] += w * (r1 * q1[2] + r2 * q2[2] + r3 * q3[2]);
+                let w1 = w * r1;
+                let w2 = w * r2;
+                let w3 = w * r3;
+                acc.0 += w1 + w2 + w3;
+                acc.1[0] += w1 * q1[0] + w2 * q2[0] + w3 * q3[0];
+                acc.1[1] += w1 * q1[1] + w2 * q2[1] + w3 * q3[1];
+                acc.1[2] += w1 * q1[2] + w2 * q2[2] + w3 * q3[2];
+                let d1 = sub_p(q1, p0);
+                let d2 = sub_p(q2, p0);
+                let d3 = sub_p(q3, p0);
+                acc.2[0] += w1 * d1[0] + w2 * d2[0] + w3 * d3[0];
+                acc.2[1] += w1 * d1[1] + w2 * d2[1] + w3 * d3[1];
+                acc.2[2] += w1 * d1[2] + w2 * d2[2] + w3 * d3[2];
+                acc.3 += w1 * dot_p(d1, d1) + w2 * dot_p(d2, d2) + w3 * dot_p(d3, d3);
             }
-            return (acc.0, acc.1, folds);
+            return (acc.0, acc.1, acc.2, acc.3, folds);
         }
         for k in 0..m {
             let kn = if k + 1 == m { 0 } else { k + 1 };
@@ -220,33 +240,49 @@ fn evaluate_scvt_moments_with_folds(
             // Signed sub-triangle area relative to CCW fan order around p0 keeps
             // energy C^1-continuous if a Voronoi edge temporarily folds during line search.
             let orient = dot_p(cross_p(sub_p(va, p0), sub_p(vb, p0)), p0);
-            if orient < -1.0e-12 {
+            let edge_scale = mag_p(sub_p(va, p0)) * mag_p(sub_p(vb, p0));
+            if orient < -1.0e-9 * edge_scale.max(1.0e-24) {
                 folds += 1;
             }
             let orient_sign = if orient >= 0.0 { 1.0 } else { -1.0 };
-            accum_subtri_depth([p0, va, vb], orient_sign, field, beta, quad_depth, &mut acc);
+            accum_subtri_depth(
+                p0,
+                [p0, va, vb],
+                orient_sign,
+                field,
+                beta,
+                quad_depth,
+                &mut acc,
+            );
         }
-        (acc.0, acc.1, folds)
+        (acc.0, acc.1, acc.2, acc.3, folds)
     };
-    let moments: Vec<(f64, P, usize)> = if x.len() >= PAR_HEAVY_THRESHOLD {
-        (0..layout.slots.len()).into_par_iter().map(eval_site).collect()
+    let moments: Vec<(f64, P, P, f64, usize)> = if x.len() >= PAR_HEAVY_THRESHOLD {
+        (0..layout.slots.len())
+            .into_par_iter()
+            .map(eval_site)
+            .collect()
     } else {
         (0..layout.slots.len()).map(eval_site).collect()
     };
 
     let mut masses = Vec::with_capacity(moments.len());
     let mut ps = Vec::with_capacity(moments.len());
+    let mut p_diffs = Vec::with_capacity(moments.len());
+    let mut energies = Vec::with_capacity(moments.len());
     let mut folded_count = 0usize;
-    for (m, p, f) in moments {
+    for (m, p, pd, e, f) in moments {
         masses.push(m);
         ps.push(p);
+        p_diffs.push(pd);
+        energies.push(e);
         folded_count += f;
     }
-    (masses, ps, folded_count)
+    (masses, ps, p_diffs, energies, folded_count)
 }
 
-/// Evaluate SCVT energy `E = 2 sum_i (M_i - x_i . P_i)` and tangent gradient
-/// `g_i = -2 proj_{T_{x_i}}(P_i)`. Also returns `masses` and `folded_count`.
+/// Evaluate SCVT energy `E = sum_i sum_q w_q r_q ||q - x_i||^2` and tangent gradient
+/// `g_i = -2 proj_{T_{x_i}}(sum_q w_q r_q (q - x_i))` without catastrophic cancellation.
 /// Rejects (`None`) any state with non-positive mass or negative per-cell energy.
 fn evaluate_energy_and_grad_ex(
     mesh: &MeshState,
@@ -257,17 +293,17 @@ fn evaluate_energy_and_grad_ex(
     quad_depth: u8,
 ) -> Option<(f64, Vec<P>, Vec<f64>, usize)> {
     let tri_cc = compute_tri_circumcenters(mesh, layout, x)?;
-    let (masses, ps, folded_count) =
-        evaluate_scvt_moments_with_folds(mesh, layout, x, &tri_cc, field, beta, quad_depth);
+    let (masses, _ps, p_diffs, energies, folded_count) =
+        evaluate_scvt_moments_energy_with_folds(mesh, layout, x, &tri_cc, field, beta, quad_depth);
     let eval_term = |i: usize| {
         let xi = x[i];
-        let pi = ps[i];
+        let p_diff = p_diffs[i];
         let m_i = masses[i];
-        let e_i = 2.0 * (m_i - dot_p(xi, pi));
+        let e_i = energies[i];
         if !m_i.is_finite() || m_i <= 0.0 || !e_i.is_finite() || e_i < -1.0e-15 {
             return None;
         }
-        let g_i = scale_p(project_tangent(pi, xi), -2.0);
+        let g_i = scale_p(project_tangent(p_diff, xi), -2.0);
         Some((e_i, g_i))
     };
     let terms: Option<Vec<(f64, P)>> = if x.len() >= PAR_VEC_THRESHOLD {
@@ -431,11 +467,7 @@ pub(crate) fn scvt_energy_value(
 }
 
 /// Compute minimum incident edge length on unit sphere for each active site.
-pub(crate) fn local_min_edge_lengths(
-    mesh: &MeshState,
-    layout: &ActiveLayout,
-    x: &[P],
-) -> Vec<f64> {
+pub(crate) fn local_min_edge_lengths(mesh: &MeshState, layout: &ActiveLayout, x: &[P]) -> Vec<f64> {
     let tris = mesh.triangles();
     let mut min_len = vec![f64::INFINITY; x.len()];
     for &t in &layout.active_tris {
@@ -458,11 +490,7 @@ pub(crate) fn local_min_edge_lengths(
     min_len
 }
 
-fn all_triangles_positively_oriented(
-    mesh: &MeshState,
-    layout: &ActiveLayout,
-    x: &[P],
-) -> bool {
+fn all_triangles_positively_oriented(mesh: &MeshState, layout: &ActiveLayout, x: &[P]) -> bool {
     let tris = mesh.triangles();
     let cp = |p: P| CartesianPoint::new(p[0], p[1], p[2]);
     let ok = |&t: &usize| {
@@ -498,9 +526,17 @@ fn min_corner_cos_on_sphere(mesh: &MeshState, layout: &ActiveLayout, x: &[P]) ->
         min_c
     };
     if x.len() >= PAR_HEAVY_THRESHOLD {
-        layout.active_tris.par_iter().map(tri_min).reduce(|| 1.0_f64, f64::min)
+        layout
+            .active_tris
+            .par_iter()
+            .map(tri_min)
+            .reduce(|| 1.0_f64, f64::min)
     } else {
-        layout.active_tris.iter().map(tri_min).fold(1.0_f64, f64::min)
+        layout
+            .active_tris
+            .iter()
+            .map(tri_min)
+            .fold(1.0_f64, f64::min)
     }
 }
 
@@ -550,7 +586,11 @@ fn write_positions_to_mesh(
         let p = x[idx];
         mesh.move_vertex(
             site,
-            CartesianPoint::new(p[0] * sphere_radius, p[1] * sphere_radius, p[2] * sphere_radius),
+            CartesianPoint::new(
+                p[0] * sphere_radius,
+                p[1] * sphere_radius,
+                p[2] * sphere_radius,
+            ),
         );
     }
 }
@@ -607,13 +647,7 @@ fn legalize_with_cfg(
         super::legalize_stress_relief(mesh, max_sweeps, cfg.nucleate_angle_sum_deg)
     } else if cfg.degree_bounded && cfg.forbid_flat_nucleation && field.contrast_ratio() > 1.5 {
         let (h_min, h_max) = field.h_min_max();
-        super::legalize_degree_bounded_guarded(
-            mesh,
-            field,
-            1.06 * h_min,
-            0.92 * h_max,
-            max_sweeps,
-        )
+        super::legalize_degree_bounded_guarded(mesh, field, 1.06 * h_min, 0.92 * h_max, max_sweeps)
     } else if cfg.degree_bounded {
         super::legalize_degree_bounded(mesh, max_sweeps)
     } else {
@@ -637,15 +671,8 @@ pub(crate) fn damped_lloyd_sweeps_ex(
         let Some(tri_cc) = compute_tri_circumcenters(mesh, &layout, &x) else {
             break;
         };
-        let (masses, ps) = evaluate_scvt_moments_ex(
-            mesh,
-            &layout,
-            &x,
-            &tri_cc,
-            field,
-            cfg.beta,
-            cfg.quad_depth,
-        );
+        let (masses, ps) =
+            evaluate_scvt_moments_ex(mesh, &layout, &x, &tri_cc, field, cfg.beta, cfg.quad_depth);
         let min_len = local_min_edge_lengths(mesh, &layout, &x);
 
         let mut cand = vec![[0.0; 3]; x.len()];
@@ -676,17 +703,13 @@ pub(crate) fn damped_lloyd_sweeps_ex(
         if !accepted {
             for _ in 0..5 {
                 if x.len() >= PAR_VEC_THRESHOLD {
-                    cur.par_iter_mut()
-                        .zip(x.par_iter())
-                        .for_each(|(c, &xi)| {
-                            *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
-                        });
+                    cur.par_iter_mut().zip(x.par_iter()).for_each(|(c, &xi)| {
+                        *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
+                    });
                 } else {
-                    cur.iter_mut()
-                        .zip(x.iter())
-                        .for_each(|(c, &xi)| {
-                            *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
-                        });
+                    cur.iter_mut().zip(x.iter()).for_each(|(c, &xi)| {
+                        *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
+                    });
                 }
                 if all_triangles_positively_oriented(mesh, &layout, &cur) {
                     accepted = true;
@@ -724,15 +747,8 @@ fn adaptive_lloyd_warmup_ex(
         let Some(tri_cc) = compute_tri_circumcenters(mesh, &layout, &x) else {
             break;
         };
-        let (masses, ps) = evaluate_scvt_moments_ex(
-            mesh,
-            &layout,
-            &x,
-            &tri_cc,
-            field,
-            cfg.beta,
-            cfg.quad_depth,
-        );
+        let (masses, ps) =
+            evaluate_scvt_moments_ex(mesh, &layout, &x, &tri_cc, field, cfg.beta, cfg.quad_depth);
         let min_len = local_min_edge_lengths(mesh, &layout, &x);
 
         let mut cand = vec![[0.0; 3]; x.len()];
@@ -763,17 +779,13 @@ fn adaptive_lloyd_warmup_ex(
         if !accepted {
             for _ in 0..5 {
                 if x.len() >= PAR_VEC_THRESHOLD {
-                    cur.par_iter_mut()
-                        .zip(x.par_iter())
-                        .for_each(|(c, &xi)| {
-                            *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
-                        });
+                    cur.par_iter_mut().zip(x.par_iter()).for_each(|(c, &xi)| {
+                        *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
+                    });
                 } else {
-                    cur.iter_mut()
-                        .zip(x.iter())
-                        .for_each(|(c, &xi)| {
-                            *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
-                        });
+                    cur.iter_mut().zip(x.iter()).for_each(|(c, &xi)| {
+                        *c = normalize_p(add_p(xi, scale_p(sub_p(*c, xi), 0.5))).unwrap_or(xi);
+                    });
                 }
                 if all_triangles_positively_oriented(mesh, &layout, &cur) {
                     accepted = true;
@@ -826,25 +838,6 @@ fn adaptive_lloyd_warmup_ex(
         );
     }
     (done, total_flips)
-}
-
-/// Run warm-start Lloyd followed by diagonally preconditioned two-loop L-BFGS
-/// variable-density SCVT optimization on `S^2`.
-pub(crate) fn optimize_scvt_lbfgs(
-    mesh: &mut MeshState,
-    field: &SmoothSizeField,
-    sphere_radius: f64,
-    lloyd_warmup: usize,
-    lbfgs_iters: usize,
-) {
-    optimize_scvt_lbfgs_ex(
-        mesh,
-        field,
-        sphere_radius,
-        lloyd_warmup,
-        lbfgs_iters,
-        ScvtOptConfig::default(),
-    );
 }
 
 fn collect_active_interior_edges(mesh: &MeshState, layout: &ActiveLayout) -> Vec<[usize; 4]> {
@@ -923,7 +916,7 @@ fn damp_dir_for_delaunay_and_angles(
     };
 
     let mut marked = vec![false; x.len()];
-    for pass in 0..6usize {
+    for pass in 0..8usize {
         if use_par_vec {
             cand.par_iter_mut()
                 .zip(x.par_iter().zip(dir.par_iter()))
@@ -1327,7 +1320,48 @@ fn run_lbfgs_loop(
                     });
             }
             let geom_ok = all_triangles_valid_for_scvt(mesh, &layout, &cand, cos_floor_sq);
-            if geom_ok {
+            let guard_ok = if !geom_ok || !cfg.fixed_delaunay_guard {
+                geom_ok
+            } else {
+                let min_cos_floor = guard_deg.1.to_radians().cos();
+                let max_cos_ceil = guard_deg.0.to_radians().cos();
+                let tris_ok = layout.active_tris.iter().all(|&t| {
+                    let [a, b, c] = mesh.triangles()[t];
+                    let pa = cand[layout.slot_to_idx[a]];
+                    let pb = cand[layout.slot_to_idx[b]];
+                    let pc = cand[layout.slot_to_idx[c]];
+                    let xa = x[layout.slot_to_idx[a]];
+                    let xb = x[layout.slot_to_idx[b]];
+                    let xc = x[layout.slot_to_idx[c]];
+                    let (orig_min, orig_max) = tri_min_max_cos(xa, xb, xc);
+                    let (c_min, c_max) = tri_min_max_cos(pa, pb, pc);
+                    c_min >= min_cos_floor.min(orig_min - 1.0e-6)
+                        && c_max <= max_cos_ceil.max(orig_max + 1.0e-6)
+                });
+                let cp_s = |p: P| {
+                    CartesianPoint::new(
+                        p[0] * sphere_radius,
+                        p[1] * sphere_radius,
+                        p[2] * sphere_radius,
+                    )
+                };
+                tris_ok
+                    && interior_edges.iter().all(|&[a, b, c, d]| {
+                        !matches!(
+                            in_circle_on_sphere(
+                                cp_s(cand[a]),
+                                cp_s(cand[b]),
+                                cp_s(cand[c]),
+                                cp_s(cand[d])
+                            ),
+                            Ok(Sign::Positive)
+                        ) || matches!(
+                            in_circle_on_sphere(cp_s(x[a]), cp_s(x[b]), cp_s(x[c]), cp_s(x[d])),
+                            Ok(Sign::Positive)
+                        )
+                    })
+            };
+            if guard_ok {
                 if let Some((e_new, g_new, m_new, hb_new, folded_new, ebar_new)) =
                     evaluate_objective_and_grad(mesh, &layout, &cand, field, cfg, barrier_weight)
                 {
@@ -1562,8 +1596,16 @@ fn run_lbfgs_loop(
         if (cfg.beta - 1.0).abs() <= 1.0e-12 {
             let e_scvt = e - e_bar;
             let e_gersho = field.gersho_energy_lower_bound(mesh.vertex_count());
-            let ratio = if e_gersho > 1.0e-30 { e_scvt / e_gersho } else { 0.0 };
-            let tag = if allow_topology_flips { "lbfgs" } else { "lbfgs_fix" };
+            let ratio = if e_gersho > 1.0e-30 {
+                e_scvt / e_gersho
+            } else {
+                0.0
+            };
+            let tag = if allow_topology_flips {
+                "lbfgs"
+            } else {
+                "lbfgs_fix"
+            };
             if cfg.soft_angle_barrier.is_some() {
                 eprintln!(
                     "[density_scvt] {tag}: iters={iters_done} e={e0:.6e}->{e_scvt:.6e} (e/G={ratio:.4}) e_bar={e_bar:.2e} flips={total_flips} max_disp={last_disp:.2e} rms_disp={last_rms:.2e}"

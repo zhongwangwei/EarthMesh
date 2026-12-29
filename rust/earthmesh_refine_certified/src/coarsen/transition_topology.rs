@@ -532,8 +532,9 @@ fn solve_transition_topology_from_cursor_with_promotion(
                         .or_else(|| parent_patch(source, parent).ok().map(|p| p.neighbours));
                     patch_neighbours.is_some_and(|neighbours| {
                         neighbours.iter().any(|neighbour| {
-                            !(neighbour.is_outside() || core_set.contains(neighbour))
-                                && !transition_set.contains(neighbour)
+                            !(neighbour.is_outside()
+                                || core_set.contains(neighbour)
+                                || transition_set.contains(neighbour))
                         })
                     })
                 })

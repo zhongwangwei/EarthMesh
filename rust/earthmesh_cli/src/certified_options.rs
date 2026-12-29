@@ -31,6 +31,7 @@ pub fn quality_thresholds_from_namelist(
         min_angle_warn_deg: q.min_angle_warn_deg,
         min_angle_fail_deg: q.min_angle_fail_deg,
         triangle_angle_window_deg: earthmesh_quality::TRIANGLE_ANGLE_WINDOW_DEG,
+        boundary_triangle_angle_window_deg: None,
         angle_deviation_warn_deg: q.angle_deviation_warn_deg,
         aspect_ratio_warn: q.aspect_ratio_warn,
         aspect_ratio_fail: q.aspect_ratio_fail,
@@ -216,6 +217,12 @@ pub fn read_cvsm_options(contents: &str) -> io::Result<CvsmRunOptions> {
         return Err(invalid(
             "cvsm maximum_cells and gradation_rings_per_level must be positive",
         ));
+    }
+    if options.maximum_level > 20 {
+        return Err(invalid(format!(
+            "cvsm maximum_level must be <= 20, got {}",
+            options.maximum_level
+        )));
     }
     Ok(options)
 }
@@ -406,6 +413,28 @@ pub fn read_certified_merge_options(contents: &str) -> io::Result<Option<Certifi
         criteria,
         minimum_samples,
     }))
+}
+
+pub(crate) fn format_cvsm_namelist_section(opts: &CvsmRunOptions) -> String {
+    let allow_heptagons = match opts.allow_heptagons {
+        None => "'auto'",
+        Some(true) => ".true.",
+        Some(false) => ".false.",
+    };
+    let delivery = match opts.delivery {
+        CertifiedDelivery::Tri => "tri",
+        CertifiedDelivery::Hex => "hex",
+        CertifiedDelivery::Coupled => "coupled",
+    };
+    format!(
+        "&cvsm\n  NL%uniform_only = {}\n  NL%allow_heptagons = {allow_heptagons}\n  NL%allow_far_side_coarsening = {}\n  NL%delivery = '{delivery}'\n  NL%angle_contract = '{}'\n  NL%maximum_level = {}\n  NL%maximum_cells = {}\n  NL%gradation_rings_per_level = {}\n/\n",
+        if opts.uniform_only { ".true." } else { ".false." },
+        if opts.allow_far_side_coarsening { ".true." } else { ".false." },
+        opts.angle_contract.as_str(),
+        opts.maximum_level,
+        opts.maximum_cells,
+        opts.gradation_rings_per_level,
+    )
 }
 
 fn partial_entry(indices: &[usize]) -> io::Result<usize> {

@@ -75,9 +75,7 @@ pub fn gridinit_voronoi_state_primal_dual(
     if triangle_count > max_tris {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "gridinit triangle count {triangle_count} exceeds max_tris {max_tris}"
-            ),
+            format!("gridinit triangle count {triangle_count} exceeds max_tris {max_tris}"),
         ));
     }
 

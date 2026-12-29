@@ -14,7 +14,7 @@ pub(crate) struct NamelistGroupSpan<'a> {
 }
 
 /// Locate complete namelist groups without treating `/`, `&`, or `!` inside a
-/// quoted value as syntax. Spans include the opening `&name` and closing `/`.
+/// quoted value as syntax. Spans include the opening `&name` and closing `/`, `&end` or `$end`.
 pub(crate) fn namelist_group_spans(contents: &str) -> Result<Vec<NamelistGroupSpan<'_>>, String> {
     let bytes = contents.as_bytes();
     let mut spans = Vec::new();
@@ -53,41 +53,14 @@ pub(crate) fn namelist_group_spans(contents: &str) -> Result<Vec<NamelistGroupSp
                     index += 1;
                     continue;
                 }
-                let mut cursor = name_end;
-                let mut group_quote = None;
-                let mut group_end = None;
-                while cursor < bytes.len() {
-                    match bytes[cursor] {
-                        b'!' if group_quote.is_none() => {
-                            cursor = contents[cursor..]
-                                .find('\n')
-                                .map_or(bytes.len(), |offset| cursor + offset + 1);
-                        }
-                        current @ (b'\'' | b'"') => {
-                            if group_quote == Some(current) {
-                                if bytes.get(cursor + 1) == Some(&current) {
-                                    cursor += 2;
-                                    continue;
-                                }
-                                group_quote = None;
-                            } else if group_quote.is_none() {
-                                group_quote = Some(current);
-                            }
-                            cursor += 1;
-                        }
-                        b'/' if group_quote.is_none() => {
-                            group_end = Some(cursor + 1);
-                            break;
-                        }
-                        _ => cursor += 1,
-                    }
-                }
-                let end = group_end.ok_or_else(|| {
-                    format!(
-                        "namelist group &{} has no unquoted '/' terminator",
-                        &contents[name_start..name_end]
-                    )
-                })?;
+                let end = namelist_terminator(&contents[name_end..])
+                    .map(|terminator| name_end + terminator.end)
+                    .ok_or_else(|| {
+                        format!(
+                            "namelist group &{} has no unquoted terminator",
+                            &contents[name_start..name_end]
+                        )
+                    })?;
                 spans.push(NamelistGroupSpan {
                     name: &contents[name_start..name_end],
                     text: &contents[start..end],
@@ -160,7 +133,12 @@ pub fn rewrite_namelist_group_fields(
     let mut rewritten = String::with_capacity(contents.len() + rewritten_group.len());
     rewritten.push_str(&contents[..span.start]);
     rewritten.push_str(&rewritten_group);
-    rewritten.push_str(&contents[span.end..]);
+    let suffix = &contents[span.end..];
+    // Section readers recognize a following group only at the beginning of a line.
+    if suffix.trim_start_matches([' ', '\t']).starts_with('&') {
+        rewritten.push('\n');
+    }
+    rewritten.push_str(suffix);
     Ok(rewritten)
 }
 
@@ -206,11 +184,11 @@ pub fn namelist_assignments(
             uncommented = rest;
         }
         let section_end = in_section
-            .then(|| unquoted_char_index(uncommented, '/'))
+            .then(|| namelist_terminator(uncommented))
             .flatten();
         let closes_section = section_end.is_some();
         if let Some(end) = section_end {
-            uncommented = uncommented[..end].trim();
+            uncommented = uncommented[..end.start].trim();
         }
         if in_section && !uncommented.is_empty() {
             for assignment in split_namelist_assignment_items(uncommented) {
@@ -259,13 +237,35 @@ fn namelist_section_rest<'a>(line: &'a str, section: &str) -> Option<&'a str> {
         .then(|| rest.trim_start().trim_start_matches(',').trim_start())
 }
 
-fn unquoted_char_index(line: &str, needle: char) -> Option<usize> {
+fn namelist_terminator(text: &str) -> Option<std::ops::Range<usize>> {
     let mut quote = None;
-    for (index, ch) in line.char_indices() {
+    let mut comment = false;
+    for (index, ch) in text.char_indices() {
+        if comment {
+            comment = ch != '\n';
+            continue;
+        }
         match ch {
             '\'' | '"' if quote == Some(ch) => quote = None,
             '\'' | '"' if quote.is_none() => quote = Some(ch),
-            _ if ch == needle && quote.is_none() => return Some(index),
+            '!' if quote.is_none() => comment = true,
+            '/' if quote.is_none() => return Some(index..index + 1),
+            '&' | '$' if quote.is_none() => {
+                let rest = &text.as_bytes()[index + 1..];
+                if rest
+                    .get(..3)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"end"))
+                    && rest
+                        .get(3)
+                        .is_none_or(|ch| ch.is_ascii_whitespace() || matches!(ch, b'!' | b','))
+                {
+                    return Some(index..index + 4);
+                }
+                // A later group cannot supply the missing terminator for this one.
+                if ch == '&' && rest.first().is_some_and(u8::is_ascii_alphabetic) {
+                    return None;
+                }
+            }
             _ => {}
         }
     }

@@ -78,10 +78,14 @@ pub(crate) fn preserve_unexposed_project_fields(
 
     cfg.expert = base.expert;
     cfg.delivery = base.delivery;
+    if base.refinement.backend == earthmesh_project::RefinementBackend::Cvsm {
+        cfg.refinement.backend = base.refinement.backend;
+    }
     cfg.refinement.threshold_criteria = base.refinement.threshold_criteria.clone();
     cfg.refinement.threshold_region = base.refinement.threshold_region.clone();
     cfg.refinement.method_c = base.refinement.method_c.clone();
     cfg.refinement.certified = base.refinement.certified.clone();
+    cfg.refinement.cvsm = base.refinement.cvsm.clone();
     if cfg.refinement.specified_circle.is_none()
         && cfg.refinement.specified_bbox.is_none()
         && cfg.refinement.specified_close.is_none()
@@ -108,6 +112,12 @@ pub(crate) fn preserve_unexposed_project_fields(
         cfg.target.kind = base.target.kind;
         cfg.target.cell = base.target.cell;
         cfg.target.model_format = base.target.model_format;
+    }
+    if cfg.target.model_format != earthmesh_project::ModelFormat::CoLM {
+        cfg.delivery.colm_mesh = None;
+    }
+    if !cfg.target.model_format.spec().supports_mpas_netcdf_format {
+        cfg.delivery.mpas_netcdf_format = None;
     }
 
     // Opened sources are authoritative; missing preset slots are browse targets,

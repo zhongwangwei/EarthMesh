@@ -390,13 +390,20 @@ fn nominal_min_dc_radians(nxp: usize, step: usize) -> f64 {
 }
 
 fn compute_mesh_density_trimmed(cellwidth: &[f64], trim_cells: usize) -> Vec<f64> {
-    let min_cellwidth = cellwidth
+    let min_cellwidth = cellwidth[trim_cells..]
         .par_iter()
         .copied()
+        .filter(|w| w.is_finite() && *w > 0.0)
         .reduce(|| f64::INFINITY, f64::min);
     cellwidth[trim_cells..]
         .par_iter()
-        .map(|width| (min_cellwidth / width).powi(4))
+        .map(|width| {
+            if min_cellwidth.is_finite() && width.is_finite() && *width > 0.0 {
+                (min_cellwidth / width).powi(4)
+            } else {
+                0.0
+            }
+        })
         .collect()
 }
 

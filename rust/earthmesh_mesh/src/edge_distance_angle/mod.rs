@@ -143,6 +143,17 @@ pub fn edge_distance_angle_from_lonlat_i32_one_based(
                 let v1 = decode_id(v1_i32)?;
                 let c0 = decode_id(c0_i32)?;
                 let c1 = decode_id(c1_i32)?;
+                if v0 == 0 || v1 == 0 {
+                    let dc = if c0 == 0 || c1 == 0 {
+                        0.0
+                    } else {
+                        arc_length_unit_sphere(*cells.get(c0)?, *cells.get(c1)?)
+                    };
+                    *dc_slot = dc;
+                    *dv_slot = 0.0;
+                    *angle_slot = 0.0;
+                    return Some(());
+                }
                 let lat_v0_deg = vertex_lonlat.get(v0)?.lat_degrees;
                 let lat_v1_deg = vertex_lonlat.get(v1)?.lat_degrees;
                 let edge_ll = edge_lonlat.get(edge_id)?;
@@ -198,6 +209,10 @@ pub fn edge_dc_with_prepared_cells_i32_one_based(
                 let [c0_i32, c1_i32] = cells_on_edge[out_idx];
                 let c0 = decode_compact_i32_id(c0_i32)?;
                 let c1 = decode_compact_i32_id(c1_i32)?;
+                if c0 == 0 || c1 == 0 {
+                    *dc_slot = 0.0;
+                    return Some(());
+                }
                 let cell1 = *prepared_cells.get(c0)?;
                 let cell2 = *prepared_cells.get(c1)?;
                 *dc_slot = arc_length_prepared(cell1, cell2);
@@ -241,6 +256,11 @@ pub fn edge_dv_angle_from_lonlat_i32_one_based(
                 let [v0_i32, v1_i32] = vertices_on_edge[out_idx];
                 let v0 = decode_compact_i32_id(v0_i32)?;
                 let v1 = decode_compact_i32_id(v1_i32)?;
+                if v0 == 0 || v1 == 0 {
+                    *dv_slot = 0.0;
+                    *angle_slot = 0.0;
+                    return Some(());
+                }
                 let vertex1 = *vertices.get(v0)?;
                 let vertex2 = *vertices.get(v1)?;
                 let lat_v0_deg = vertex_lonlat.get(v0)?.lat_degrees;
@@ -326,11 +346,7 @@ fn compute_edge_dv_and_angle(
         let lat = deg_to_rad(lat_edge_deg);
         (
             CartesianPoint::new(-lon.sin(), lon.cos(), 0.0),
-            CartesianPoint::new(
-                -lat.sin() * lon.cos(),
-                -lat.sin() * lon.sin(),
-                lat.cos(),
-            ),
+            CartesianPoint::new(-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos()),
         )
     };
 
@@ -357,11 +373,18 @@ fn compute_edge_distance_angle_entry(
     lon_edge_deg: f64,
     lat_edge_deg: f64,
 ) -> Option<(f64, f64, f64)> {
+    let dc = if cell_ids[0] == 0 || cell_ids[1] == 0 {
+        0.0
+    } else {
+        let cell1 = *cells.get(cell_ids[0])?;
+        let cell2 = *cells.get(cell_ids[1])?;
+        arc_length_unit_sphere(cell1, cell2)
+    };
+    if vertex_ids[0] == 0 || vertex_ids[1] == 0 {
+        return Some((dc, 0.0, 0.0));
+    }
     let vertex1 = *vertices.get(vertex_ids[0])?;
     let vertex2 = *vertices.get(vertex_ids[1])?;
-    let cell1 = *cells.get(cell_ids[0])?;
-    let cell2 = *cells.get(cell_ids[1])?;
-    let dc = arc_length_unit_sphere(cell1, cell2);
     let edge_point = *edge_points.get(edge_id)?;
     let (dv, angle) = compute_edge_dv_and_angle(
         vertex1,
@@ -606,14 +629,15 @@ mod tests {
             (bits >> 11) as f64 / ((1u64 << 53) as f64)
         };
         let to_xyz_one = |ll: LonLatDegrees| lonlat_degrees_to_unit_xyz(ll);
-        let mid_on_sphere = |a: CartesianPoint, b: CartesianPoint| -> (CartesianPoint, LonLatDegrees) {
-            let m = CartesianPoint::new(a.x + b.x, a.y + b.y, a.z + b.z);
-            let mag = magnitude(m);
-            let u = CartesianPoint::new(m.x / mag, m.y / mag, m.z / mag);
-            let lat = u.z.clamp(-1.0, 1.0).asin().to_degrees();
-            let lon = u.y.atan2(u.x).to_degrees();
-            (u, LonLatDegrees::new(lon, lat))
-        };
+        let mid_on_sphere =
+            |a: CartesianPoint, b: CartesianPoint| -> (CartesianPoint, LonLatDegrees) {
+                let m = CartesianPoint::new(a.x + b.x, a.y + b.y, a.z + b.z);
+                let mag = magnitude(m);
+                let u = CartesianPoint::new(m.x / mag, m.y / mag, m.z / mag);
+                let lat = u.z.clamp(-1.0, 1.0).asin().to_degrees();
+                let lon = u.y.atan2(u.x).to_degrees();
+                (u, LonLatDegrees::new(lon, lat))
+            };
         for _ in 0..200 {
             let lon0 = -180.0 + 360.0 * next_f64();
             let lat0 = -89.95 + 179.9 * next_f64();
@@ -706,11 +730,8 @@ mod tests {
             let lon = deg_to_rad(edge_ll[eid].lon_degrees);
             let lat = deg_to_rad(edge_ll[eid].lat_degrees);
             let east = CartesianPoint::new(-lon.sin(), lon.cos(), 0.0);
-            let north = CartesianPoint::new(
-                -lat.sin() * lon.cos(),
-                -lat.sin() * lon.sin(),
-                lat.cos(),
-            );
+            let north =
+                CartesianPoint::new(-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos());
             let ref_angle = dot(n_hat, north).atan2(dot(n_hat, east));
             assert_eq!(out.dc_edge[eid].to_bits(), dc.to_bits());
             assert_eq!(out.dv_edge[eid].to_bits(), dv.to_bits());
@@ -771,5 +792,77 @@ mod tests {
                 assert_eq!(ang[i].to_bits(), ref_i32.angle_edge[i].to_bits());
             }
         }
+    }
+
+    #[test]
+    fn compact_i32_edge_metrics_treat_zero_sentinel_as_missing_boundary() {
+        let zero = LonLatDegrees::new(0.0, 0.0);
+        let vertex_ll = vec![
+            zero,
+            zero,
+            LonLatDegrees::new(10.0, 20.0),
+            LonLatDegrees::new(10.0, 21.0),
+        ];
+        let cell_ll = [
+            zero,
+            zero,
+            LonLatDegrees::new(9.5, 20.5),
+            LonLatDegrees::new(10.5, 20.5),
+        ];
+        let edge_ll = vec![zero, zero, LonLatDegrees::new(10.0, 20.5)];
+        let verts: Vec<_> = vertex_ll
+            .iter()
+            .copied()
+            .map(lonlat_degrees_to_unit_xyz)
+            .collect();
+        let cells: Vec<_> = cell_ll
+            .iter()
+            .copied()
+            .map(lonlat_degrees_to_unit_xyz)
+            .collect();
+        let edges: Vec<_> = edge_ll
+            .iter()
+            .copied()
+            .map(lonlat_degrees_to_unit_xyz)
+            .collect();
+        let prep_cells = crate::prepare_arc_points(&cells);
+
+        let voe_i32 = vec![[0, 0], [0, 0], [1, 2]];
+        let coe_i32 = vec![[0, 0], [0, 0], [1, 0]];
+        let out = edge_distance_angle_from_lonlat_i32_one_based(
+            &verts, &cells, &edges, &voe_i32, &coe_i32, &vertex_ll, &edge_ll, 0,
+        )
+        .unwrap();
+        assert_eq!(out.dc_edge[2], 0.0);
+        assert!(out.dv_edge[2] > 0.0);
+        let dc = edge_dc_with_prepared_cells_i32_one_based(&prep_cells, &coe_i32, 0).unwrap();
+        assert_eq!(dc[2], 0.0);
+
+        let voe_missing = vec![[0, 0], [0, 0], [1, 0]];
+        let out_m = edge_distance_angle_from_lonlat_i32_one_based(
+            &verts,
+            &cells,
+            &edges,
+            &voe_missing,
+            &coe_i32,
+            &vertex_ll,
+            &edge_ll,
+            0,
+        )
+        .unwrap();
+        assert_eq!(out_m.dc_edge[2], 0.0);
+        assert_eq!(out_m.dv_edge[2], 0.0);
+        assert_eq!(out_m.angle_edge[2], 0.0);
+        let (dv_m, ang_m) = edge_dv_angle_from_lonlat_i32_one_based(
+            &verts,
+            &edges,
+            &voe_missing,
+            &vertex_ll,
+            &edge_ll,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dv_m[2], 0.0);
+        assert_eq!(ang_m[2], 0.0);
     }
 }

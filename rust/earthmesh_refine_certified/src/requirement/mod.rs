@@ -68,12 +68,232 @@ impl RasterLevelField {
         &self.levels
     }
 
+    #[cfg(test)]
     fn spherical_cells(&self) -> Vec<Vec<(f64, f64)>> {
         let dlon = 360.0 / self.nlon as f64;
         let dlat = 180.0 / self.nlat as f64;
         (0..self.levels.len())
             .map(|cell| self.spherical_cell(cell, dlon, dlat))
             .collect()
+    }
+
+    /// Exact structured-raster max-overlapping level query with 16x16 tile-max
+    /// pruning and zero global raster-polygon allocation.
+    ///
+    /// Preserves the exact tie-breaking semantics of
+    /// `ConservativeRemap::spherical_overlap` + `maximum_overlapping_levels`
+    /// by scanning candidate raster cells in strictly ascending row-major order
+    /// and using the same `overlap_fraction > 1.0e-14` predicate.
+    pub(crate) fn maximum_overlapping_levels_exact(
+        &self,
+        target_rings: &[Vec<(f64, f64)>],
+    ) -> Result<(Vec<usize>, Vec<Option<usize>>), String> {
+        use earthmesh_boundary::SphericalCap;
+        use earthmesh_geometry::{Point, PreparedSphericalPolygon};
+
+        if target_rings.is_empty() {
+            return Err("spherical overlap needs non-empty target cells".into());
+        }
+        const TILE: usize = 16;
+        let nlon = self.nlon;
+        let nlat = self.nlat;
+        let ntx = nlon.div_ceil(TILE);
+        let nty = nlat.div_ceil(TILE);
+        let mut tile_max = vec![0usize; ntx * nty];
+        for j in 0..nlat {
+            let ty_base = (j / TILE) * ntx;
+            let row = j * nlon;
+            for i in 0..nlon {
+                let lvl = self.levels[row + i];
+                if lvl > 0 {
+                    let slot = &mut tile_max[ty_base + i / TILE];
+                    if lvl > *slot {
+                        *slot = lvl;
+                    }
+                }
+            }
+        }
+        let dlon = 360.0 / nlon as f64;
+        let dlat = 180.0 / nlat as f64;
+        let lat_pad = dlat.max(0.5 * dlon);
+
+        let per_target = target_rings
+            .par_iter()
+            .enumerate()
+            .map(
+                |(target, ring)| -> Result<(usize, Option<usize>, f64), String> {
+                    let target_ring: Vec<Point> = ring
+                        .iter()
+                        .map(|&(lon, lat)| Point::new(lon, lat))
+                        .collect();
+                    let polygon = PreparedSphericalPolygon::new(&target_ring)
+                        .map_err(|error| format!("invalid spherical cell {target}: {error}"))?;
+                    let target_area = earthmesh_geometry::try_spherical_polygon_area(&target_ring)
+                        .map_err(|error| format!("invalid spherical cell {target}: {error:?}"))?
+                        .minor_sr;
+                    if !target_area.is_finite() || target_area <= 0.0 {
+                        return Err(format!(
+                            "invalid spherical cell {target}: non-positive area"
+                        ));
+                    }
+                    let target_cap = SphericalCap::for_rings(std::slice::from_ref(&target_ring))
+                        .ok_or_else(|| format!("target cell {target} has no spherical cap"))?;
+                    let (lon, lat) = target_cap.center_lon_lat_degrees();
+                    let radius = target_cap.radius_radians();
+                    let (south, north) = (
+                        lat - radius.to_degrees() - lat_pad,
+                        lat + radius.to_degrees() + lat_pad,
+                    );
+                    let row_of = |lat_deg: f64| {
+                        (((lat_deg + 90.0) / dlat).floor().max(0.0) as usize).min(nlat - 1)
+                    };
+                    let row_lo = row_of(south);
+                    let row_hi = row_of(north);
+                    let half_width =
+                        if south <= -90.0 || north >= 90.0 || radius >= std::f64::consts::FRAC_PI_2
+                        {
+                            None
+                        } else {
+                            let sine = radius.sin() / lat.to_radians().cos();
+                            (sine < 1.0).then(|| sine.asin().to_degrees() + dlon)
+                        };
+                    let wrapped_cols: Vec<usize>;
+                    let (full_cols, cols_slice): (bool, &[usize]) =
+                        match half_width.filter(|&half| 2.0 * half + dlon < 360.0) {
+                            None => {
+                                wrapped_cols = Vec::new();
+                                (true, &wrapped_cols)
+                            }
+                            Some(half) => {
+                                let first = ((lon - half + 180.0) / dlon).floor() as isize;
+                                let last = ((lon + half + 180.0) / dlon).floor() as isize;
+                                let mut set = std::collections::BTreeSet::new();
+                                for column in first..=last {
+                                    set.insert(column.rem_euclid(nlon as isize) as usize);
+                                }
+                                wrapped_cols = set.into_iter().collect();
+                                (false, &wrapped_cols)
+                            }
+                        };
+                    let tx_lo = if full_cols { 0 } else { usize::MAX };
+                    let mut box_max = 0usize;
+                    for ty in (row_lo / TILE)..=(row_hi / TILE) {
+                        let t_row = ty * ntx;
+                        if full_cols {
+                            for tx in tx_lo..ntx {
+                                box_max = box_max.max(tile_max[t_row + tx]);
+                            }
+                        } else {
+                            for &i in cols_slice {
+                                box_max = box_max.max(tile_max[t_row + i / TILE]);
+                            }
+                        }
+                    }
+                    if box_max == 0 {
+                        return Ok((0, None, target_area));
+                    }
+
+                    let mut best_level = 0usize;
+                    let mut best_source = None;
+                    'rows: for j in row_lo..=row_hi {
+                        let ty_base = (j / TILE) * ntx;
+                        let row_base = j * nlon;
+                        if full_cols {
+                            for tx in 0..ntx {
+                                if tile_max[ty_base + tx] <= best_level {
+                                    continue;
+                                }
+                                let i_start = tx * TILE;
+                                let i_end = (i_start + TILE).min(nlon);
+                                for i in i_start..i_end {
+                                    let cell = row_base + i;
+                                    let level = self.levels[cell];
+                                    if level <= best_level {
+                                        continue;
+                                    }
+                                    if Self::cell_overlaps_target(
+                                        self, cell, dlon, dlat, &polygon, target_cap,
+                                    )? {
+                                        best_level = level;
+                                        best_source = Some(cell);
+                                        if best_level == box_max {
+                                            break 'rows;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for &i in cols_slice {
+                                if tile_max[ty_base + i / TILE] <= best_level {
+                                    continue;
+                                }
+                                let cell = row_base + i;
+                                let level = self.levels[cell];
+                                if level <= best_level {
+                                    continue;
+                                }
+                                if Self::cell_overlaps_target(
+                                    self, cell, dlon, dlat, &polygon, target_cap,
+                                )? {
+                                    best_level = level;
+                                    best_source = Some(cell);
+                                    if best_level == box_max {
+                                        break 'rows;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok((best_level, best_source, target_area))
+                },
+            )
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let total_area: f64 = per_target.iter().map(|&(_, _, a)| a).sum();
+        let sphere_area = 4.0 * std::f64::consts::PI;
+        if !total_area.is_finite() || ((total_area - sphere_area).abs() / sphere_area) > 1.0e-5 {
+            return Err(format!(
+                "raster-to-Voronoi overlap closure failed: total Voronoi area {total_area:.12} != 4*pi"
+            ));
+        }
+
+        let mut required_levels = Vec::with_capacity(per_target.len());
+        let mut source_for_target = Vec::with_capacity(per_target.len());
+        for (lvl, src, _) in per_target {
+            required_levels.push(lvl);
+            source_for_target.push(src);
+        }
+        Ok((required_levels, source_for_target))
+    }
+
+    fn cell_overlaps_target(
+        &self,
+        cell: usize,
+        dlon: f64,
+        dlat: f64,
+        polygon: &earthmesh_geometry::PreparedSphericalPolygon,
+        target_cap: earthmesh_boundary::SphericalCap,
+    ) -> Result<bool, String> {
+        use earthmesh_boundary::SphericalCap;
+        use earthmesh_geometry::{Point, PreparedSphericalPolygon};
+
+        let raw = self.spherical_cell(cell, dlon, dlat);
+        let pts: Vec<Point> = raw
+            .into_iter()
+            .map(|(lon, lat)| Point::new(lon, lat))
+            .collect();
+        let Some(src_cap) = SphericalCap::for_rings(std::slice::from_ref(&pts)) else {
+            return Ok(false);
+        };
+        if !target_cap.overlaps(src_cap) {
+            return Ok(false);
+        }
+        let src_poly = PreparedSphericalPolygon::new(&pts)
+            .map_err(|error| format!("invalid source raster cell {cell}: {error}"))?;
+        let fraction = polygon
+            .overlap_fraction(&src_poly)
+            .map_err(|error| format!("source {cell} overlap failed: {error}"))?;
+        Ok(fraction > 1.0e-14)
     }
 
     /// The raster cells that may overlap `rings`, as polygons, with their
@@ -345,29 +565,11 @@ pub fn certify_final_cell_requirements_from_raster(
     target_levels
         .validate_for(target_mesh)
         .map_err(FinalCellRequirementError::InvalidInput)?;
-    let remap = ConservativeRemap::spherical_overlap(
-        &source_levels.spherical_cells(),
-        &voronoi_rings(target_mesh).map_err(FinalCellRequirementError::InvalidInput)?,
-    )
-    .map_err(FinalCellRequirementError::InvalidInput)?;
-    let remap_certificate =
-        remap.certify_spherical_overlap(source_levels.levels().len(), target_levels.levels().len());
-    if !remap_certificate.is_certified() {
-        return Err(FinalCellRequirementError::InvalidInput(
-            format!(
-                "raster-to-Voronoi overlap remap failed certification: negative={}, bad_rows={}, bad_lineage={}, constant_error={}, area_error={}, tolerance={}",
-                remap_certificate.negative_weights(),
-                remap_certificate.bad_row_sums(),
-                remap_certificate.bad_lineage_rows(),
-                remap_certificate.constant_closure_error(),
-                remap_certificate.global_area_closure_error(),
-                remap_certificate.closure_tolerance(),
-            ),
-        ));
-    }
-    let (required_levels, source_for_target) =
-        maximum_overlapping_levels(&remap, source_levels.levels(), target_levels.levels().len())
-            .map_err(FinalCellRequirementError::InvalidInput)?;
+    let target_rings =
+        voronoi_rings(target_mesh).map_err(FinalCellRequirementError::InvalidInput)?;
+    let (required_levels, source_for_target) = source_levels
+        .maximum_overlapping_levels_exact(&target_rings)
+        .map_err(FinalCellRequirementError::InvalidInput)?;
     let report = final_report_from_required_levels(
         target_mesh,
         target_levels,
@@ -1064,5 +1266,27 @@ mod tests {
             max_row - min_row > 10,
             "expected wide lat padding, got {min_row}..={max_row}"
         );
+    }
+
+    #[test]
+    fn maximum_overlapping_levels_exact_matches_full_spherical_overlap_bitwise() {
+        let grid = MotherGrid::generate(4).unwrap();
+        let (nlon, nlat) = (32, 16);
+        let mut levels = vec![0usize; nlon * nlat];
+        // Polar rows, antimeridian wrap, and multi-level hotspots.
+        levels[0] = 2; // south pole
+        levels[15 * nlon + 16] = 3; // north pole
+        levels[8 * nlon] = 4; // antimeridian west edge
+        levels[8 * nlon + 31] = 2; // antimeridian east edge
+        levels[4 * nlon + 10] = 1;
+        levels[10 * nlon + 20] = 3;
+        levels[10 * nlon + 21] = 5;
+        let raster = RasterLevelField::new(nlon, nlat, levels).unwrap();
+        let rings = voronoi_rings(&grid.mesh).unwrap();
+        let remap =
+            ConservativeRemap::spherical_overlap(&raster.spherical_cells(), &rings).unwrap();
+        let expected = maximum_overlapping_levels(&remap, raster.levels(), rings.len()).unwrap();
+        let actual = raster.maximum_overlapping_levels_exact(&rings).unwrap();
+        assert_eq!(actual, expected);
     }
 }

@@ -27,7 +27,10 @@ pub(crate) fn internal_angle_guard(contract: AngleContractId) -> (f64, f64) {
 
 fn tri_angle_bounds(verts: &[CartesianPoint], tri: [usize; 3]) -> Option<(f64, f64)> {
     let pts = [verts[tri[0]], verts[tri[1]], verts[tri[2]]];
-    if !matches!(orientation_on_sphere(pts[0], pts[1], pts[2]), Ok(Sign::Positive)) {
+    if !matches!(
+        orientation_on_sphere(pts[0], pts[1], pts[2]),
+        Ok(Sign::Positive)
+    ) {
         return None;
     }
     let a = spherical_triangle_angles(pts)?;
@@ -139,7 +142,13 @@ pub(crate) fn close_angle_window(
                         {
                             if let Some(mid) = normalize_p(add_p(p1, p2)) {
                                 // Obtuse corner: pull away from opposite edge; sharp corner: pull toward it.
-                                let sign = if a_here > hi_guard { -1.0 } else if a_here < lo_guard { 1.0 } else { 0.0 };
+                                let sign = if a_here > hi_guard {
+                                    -1.0
+                                } else if a_here < lo_guard {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
                                 if sign != 0.0 {
                                     worst_push = project_tangent(scale_p(sub_p(mid, p0), sign), p0);
                                 }
@@ -165,7 +174,11 @@ pub(crate) fn close_angle_window(
             let mut best_u: Option<P> = None;
             let mut best_margin = cur_margin;
 
-            let try_dir = |mesh: &mut MeshState, dir: P, scales: &[f64], best_u: &mut Option<P>, best_margin: &mut f64| {
+            let try_dir = |mesh: &mut MeshState,
+                           dir: P,
+                           scales: &[f64],
+                           best_u: &mut Option<P>,
+                           best_margin: &mut f64| {
                 let dn = mag_p(dir);
                 if !dn.is_finite() || dn <= 1.0e-12 {
                     return;
@@ -188,7 +201,8 @@ pub(crate) fn close_angle_window(
                     for &t in &fan {
                         match tri_angle_bounds(mesh.vertices(), mesh.triangles()[t]) {
                             Some((lo, hi)) => {
-                                next_margin = next_margin.min(angle_margin(lo, hi, lo_guard, hi_guard));
+                                next_margin =
+                                    next_margin.min(angle_margin(lo, hi, lo_guard, hi_guard));
                             }
                             None => {
                                 ok_ori = false;
@@ -208,20 +222,39 @@ pub(crate) fn close_angle_window(
 
             if let Some(target) = normalize_p(scale_p(avg, 1.0 / n_ring)) {
                 let dir = project_tangent(sub_p(target, p0), p0);
-                try_dir(mesh, dir, &[0.6, 0.3, 0.15, 0.075], &mut best_u, &mut best_margin);
+                try_dir(
+                    mesh,
+                    dir,
+                    &[0.6, 0.3, 0.15, 0.075],
+                    &mut best_u,
+                    &mut best_margin,
+                );
             }
             if mag_p(worst_push) > 1.0e-12 {
-                try_dir(mesh, worst_push, &[0.5, 0.25, 0.12, 0.06], &mut best_u, &mut best_margin);
+                try_dir(
+                    mesh,
+                    worst_push,
+                    &[0.5, 0.25, 0.12, 0.06],
+                    &mut best_u,
+                    &mut best_margin,
+                );
             }
             if use_compass && best_u.is_none() {
                 // Build orthonormal tangent basis (e1, e2) at p0 and run 8-way compass search.
-                let ref_v = if p0[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                let ref_v = if p0[2].abs() < 0.9 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
                 if let Some(e1) = normalize_p(super::cross_p(p0, ref_v)) {
                     let e2 = super::cross_p(p0, e1);
                     let step_base = 0.08 * local_min_l;
                     for k in 0..8 {
                         let ang = (k as f64) * std::f64::consts::FRAC_PI_4;
-                        let dir = add_p(scale_p(e1, ang.cos() * step_base), scale_p(e2, ang.sin() * step_base));
+                        let dir = add_p(
+                            scale_p(e1, ang.cos() * step_base),
+                            scale_p(e2, ang.sin() * step_base),
+                        );
                         try_dir(mesh, dir, &[1.0, 0.5, 0.25], &mut best_u, &mut best_margin);
                     }
                 }
@@ -254,8 +287,351 @@ pub(crate) fn close_angle_window(
     if remaining > 0 {
         let _ = legalize_degree_bounded(mesh, 8);
     }
+    if remaining > 0 && remaining <= 64 {
+        close_stubborn_angle_patch(mesh, contract, sphere_radius, 48);
+        remaining = count_triangles_outside(mesh, lo_guard, hi_guard);
+    }
 
     remaining
+}
+
+/// Cooperative multi-ring angle-window fallback invoked ONLY when Phase 1 of
+/// `close_angle_window` finishes with a small stubborn set (<= 64 triangles).
+/// Allows relaxed neighbors to give up slack via a smooth soft-min energy
+/// while strictly keeping every already-valid triangle inside `[lo_safe, hi_safe]`.
+fn close_stubborn_angle_patch(
+    mesh: &mut MeshState,
+    contract: AngleContractId,
+    sphere_radius: f64,
+    max_rounds: usize,
+) {
+    let w = AngleContract::for_id(contract).final_delivery;
+    let lo_safe = w.minimum_degrees + 0.04;
+    let hi_safe = w.maximum_degrees - 0.04;
+    let (lo_target, hi_target) = internal_angle_guard(contract);
+    let debug = std::env::var("EARTHMESH_DENSITY_SCVT_DEBUG").as_deref() == Ok("1");
+
+    let tri_penalty = |lo: f64, hi: f64| -> f64 {
+        let hard_lo = (lo_safe - lo).max(0.0);
+        let hard_hi = (hi - hi_safe).max(0.0);
+        let soft_lo = (lo_target - lo).max(0.0);
+        let soft_hi = (hi - hi_target).max(0.0);
+        let margin_safe = (lo - lo_safe).min(hi_safe - hi).clamp(-10.0, 20.0);
+        1.0e4 * (hard_lo * hard_lo + hard_hi * hard_hi)
+            + 20.0 * (soft_lo * soft_lo + soft_hi * soft_hi)
+            + (-1.5 * margin_safe).exp()
+    };
+
+    let eval_fan = |m: &MeshState, fan: &[usize]| -> Option<(f64, f64, Vec<bool>)> {
+        let verts = m.vertices();
+        let tris = m.triangles();
+        let mut energy = 0.0_f64;
+        let mut worst_safe = f64::INFINITY;
+        let mut safe_flags = Vec::with_capacity(fan.len());
+        for &t in fan {
+            let (lo, hi) = tri_angle_bounds(verts, tris[t])?;
+            let ms = (lo - lo_safe).min(hi_safe - hi);
+            worst_safe = worst_safe.min(ms);
+            safe_flags.push(lo >= lo_safe && hi <= hi_safe);
+            energy += tri_penalty(lo, hi);
+        }
+        Some((energy, worst_safe, safe_flags))
+    };
+
+    for round in 0..max_rounds {
+        let layout = ActiveLayout::build(mesh);
+        let mut offending_tris = Vec::new();
+        let mut patch_verts = vec![false; mesh.vertices().len()];
+        for &t in &layout.active_tris {
+            let tri = mesh.triangles()[t];
+            let ok = tri_angle_bounds(mesh.vertices(), tri)
+                .is_some_and(|(lo, hi)| lo >= lo_safe && hi <= hi_safe);
+            if !ok {
+                offending_tris.push(t);
+                for &v in &tri {
+                    patch_verts[v] = true;
+                }
+            }
+        }
+        if offending_tris.is_empty() {
+            if debug {
+                eprintln!("[density_scvt] stubborn angle patch closed at round {round}");
+            }
+            break;
+        }
+        for _ in 0..3 {
+            let base = patch_verts.clone();
+            for &t in &layout.active_tris {
+                let tri = mesh.triangles()[t];
+                if tri.iter().any(|&v| base[v]) {
+                    for &v in &tri {
+                        patch_verts[v] = true;
+                    }
+                }
+            }
+        }
+
+        let mut moved_any = false;
+        for &site in &layout.slots {
+            if !patch_verts[site] {
+                continue;
+            }
+            let seed = layout.seeds[site];
+            if seed == usize::MAX {
+                continue;
+            }
+            let Ok(fan) = mesh.triangle_fan_from(site, seed) else {
+                continue;
+            };
+            let Some(p0) = unit_xyz(mesh.vertices()[site]) else {
+                continue;
+            };
+            let Some((orig_energy, orig_worst_safe, orig_safe_flags)) = eval_fan(mesh, &fan) else {
+                continue;
+            };
+            let orig_legal = fan_edges_legal(mesh, &fan);
+
+            let mut avg = [0.0_f64; 3];
+            let mut n_ring = 0.0_f64;
+            let mut local_min_l = f64::INFINITY;
+            let mut worst_push = [0.0_f64; 3];
+            let mut worst_ms = f64::INFINITY;
+            for &t in &fan {
+                let tri = mesh.triangles()[t];
+                let pts = [
+                    mesh.vertices()[tri[0]],
+                    mesh.vertices()[tri[1]],
+                    mesh.vertices()[tri[2]],
+                ];
+                if let (Some((lo, hi)), Some(angs), Some(pos)) = (
+                    tri_angle_bounds(mesh.vertices(), tri),
+                    spherical_triangle_angles(pts),
+                    tri.iter().position(|&v| v == site),
+                ) {
+                    let ms = (lo - lo_safe).min(hi_safe - hi);
+                    if ms < worst_ms {
+                        worst_ms = ms;
+                        let a_here = angs[pos];
+                        let o1 = tri[(pos + 1) % 3];
+                        let o2 = tri[(pos + 2) % 3];
+                        if let (Some(p1), Some(p2)) =
+                            (unit_xyz(mesh.vertices()[o1]), unit_xyz(mesh.vertices()[o2]))
+                        {
+                            if let Some(mid) = normalize_p(add_p(p1, p2)) {
+                                let sign = if a_here > hi_target {
+                                    -1.0
+                                } else if a_here < lo_target {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                if sign != 0.0 {
+                                    worst_push = project_tangent(scale_p(sub_p(mid, p0), sign), p0);
+                                }
+                            }
+                        }
+                    }
+                }
+                for &nb in &tri {
+                    if nb != site {
+                        if let Some(pn) = unit_xyz(mesh.vertices()[nb]) {
+                            avg = add_p(avg, pn);
+                            n_ring += 1.0;
+                            local_min_l = local_min_l.min(mag_p(sub_p(pn, p0)));
+                        }
+                    }
+                }
+            }
+            if n_ring <= 0.0 || !local_min_l.is_finite() || local_min_l <= 0.0 {
+                continue;
+            }
+
+            let orig_cart = mesh.vertices()[site];
+            let mut best_u: Option<P> = None;
+            let mut best_energy = orig_energy;
+
+            let try_dir = |m: &mut MeshState,
+                           dir: P,
+                           scales: &[f64],
+                           best_u: &mut Option<P>,
+                           best_energy: &mut f64| {
+                let dn = mag_p(dir);
+                if !dn.is_finite() || dn <= 1.0e-12 {
+                    return;
+                }
+                for &s in scales {
+                    let Some(cand_u) = normalize_p(add_p(p0, scale_p(dir, s))) else {
+                        continue;
+                    };
+                    m.move_vertex(
+                        site,
+                        CartesianPoint::new(
+                            cand_u[0] * sphere_radius,
+                            cand_u[1] * sphere_radius,
+                            cand_u[2] * sphere_radius,
+                        ),
+                    );
+                    if orig_legal && !fan_edges_legal(m, &fan) {
+                        continue;
+                    }
+                    let mut cand_energy = 0.0_f64;
+                    let mut cand_worst_safe = f64::INFINITY;
+                    let mut ok = true;
+                    for (&t, &was_safe) in fan.iter().zip(orig_safe_flags.iter()) {
+                        let Some((lo, hi)) = tri_angle_bounds(m.vertices(), m.triangles()[t])
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        if was_safe && (lo < lo_safe || hi > hi_safe) {
+                            ok = false;
+                            break;
+                        }
+                        let ms = (lo - lo_safe).min(hi_safe - hi);
+                        cand_worst_safe = cand_worst_safe.min(ms);
+                        cand_energy += tri_penalty(lo, hi);
+                    }
+                    if ok
+                        && cand_worst_safe >= orig_worst_safe - 1.0e-9
+                        && cand_energy < *best_energy - 1.0e-7
+                    {
+                        *best_energy = cand_energy;
+                        *best_u = Some(cand_u);
+                    }
+                }
+            };
+
+            if let Some(target) = normalize_p(scale_p(avg, 1.0 / n_ring)) {
+                let dir = project_tangent(sub_p(target, p0), p0);
+                try_dir(
+                    mesh,
+                    dir,
+                    &[0.5, 0.25, 0.12, 0.06],
+                    &mut best_u,
+                    &mut best_energy,
+                );
+            }
+            if mag_p(worst_push) > 1.0e-12 {
+                try_dir(
+                    mesh,
+                    worst_push,
+                    &[0.5, 0.25, 0.12, 0.06],
+                    &mut best_u,
+                    &mut best_energy,
+                );
+            }
+            let ref_v = if p0[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            if let Some(e1) = normalize_p(super::cross_p(p0, ref_v)) {
+                let e2 = super::cross_p(p0, e1);
+                for k in 0..16 {
+                    let ang = (k as f64) * (std::f64::consts::PI / 8.0);
+                    let dir = add_p(
+                        scale_p(e1, ang.cos() * local_min_l),
+                        scale_p(e2, ang.sin() * local_min_l),
+                    );
+                    try_dir(
+                        mesh,
+                        dir,
+                        &[0.16, 0.08, 0.04, 0.02, 0.01, 0.004],
+                        &mut best_u,
+                        &mut best_energy,
+                    );
+                }
+            }
+
+            if let Some(bu) = best_u {
+                mesh.move_vertex(
+                    site,
+                    CartesianPoint::new(
+                        bu[0] * sphere_radius,
+                        bu[1] * sphere_radius,
+                        bu[2] * sphere_radius,
+                    ),
+                );
+                moved_any = true;
+            } else {
+                mesh.move_vertex(site, orig_cart);
+            }
+        }
+
+        let mut flipped_any = false;
+        if round % 4 == 3 || !moved_any {
+            let _ = legalize_degree_bounded(mesh, 4);
+            for &t in &offending_tris {
+                if !mesh.is_triangle_live(t) {
+                    continue;
+                }
+                let tri_a = mesh.triangles()[t];
+                let Some((lo_a, hi_a)) = tri_angle_bounds(mesh.vertices(), tri_a) else {
+                    continue;
+                };
+                if lo_a >= lo_safe && hi_a <= hi_safe {
+                    continue;
+                }
+                for corner in 0..3 {
+                    let nb = mesh.neighbours()[t][corner];
+                    if nb == 0 || !mesh.is_triangle_live(nb) || nb == t {
+                        continue;
+                    }
+                    let tri_b = mesh.triangles()[nb];
+                    let Some((lo_b, hi_b)) = tri_angle_bounds(mesh.vertices(), tri_b) else {
+                        continue;
+                    };
+                    let v_opp_a = tri_a[corner];
+                    let e0 = tri_a[(corner + 1) % 3];
+                    let e1 = tri_a[(corner + 2) % 3];
+                    let Some(v_opp_b) = tri_b.iter().copied().find(|&x| x != e0 && x != e1) else {
+                        continue;
+                    };
+                    let deg_e0 = mesh.triangle_fan_from(e0, t).map(|f| f.len()).unwrap_or(0);
+                    let deg_e1 = mesh.triangle_fan_from(e1, t).map(|f| f.len()).unwrap_or(0);
+                    let deg_opp_a = mesh
+                        .triangle_fan_from(v_opp_a, t)
+                        .map(|f| f.len())
+                        .unwrap_or(0);
+                    let deg_opp_b = mesh
+                        .triangle_fan_from(v_opp_b, nb)
+                        .map(|f| f.len())
+                        .unwrap_or(0);
+                    if !(deg_e0 >= 6 && deg_e1 >= 6 && deg_opp_a <= 6 && deg_opp_b <= 6) {
+                        continue;
+                    }
+                    let old_margin = angle_margin(lo_a, hi_a, lo_safe, hi_safe)
+                        .min(angle_margin(lo_b, hi_b, lo_safe, hi_safe));
+                    let new_a = [v_opp_a, e0, v_opp_b];
+                    let new_b = [v_opp_a, v_opp_b, e1];
+                    let (Some((nlo_a, nhi_a)), Some((nlo_b, nhi_b))) = (
+                        tri_angle_bounds(mesh.vertices(), new_a),
+                        tri_angle_bounds(mesh.vertices(), new_b),
+                    ) else {
+                        continue;
+                    };
+                    let new_margin = angle_margin(nlo_a, nhi_a, lo_safe, hi_safe)
+                        .min(angle_margin(nlo_b, nhi_b, lo_safe, hi_safe));
+                    if new_margin > old_margin + 1.0e-5
+                        && matches!(mesh.edge_is_illegal(t, corner), Ok(true))
+                        && mesh.flip_edge(t, corner).is_ok()
+                    {
+                        flipped_any = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !moved_any && !flipped_any {
+            if debug {
+                let rem = offending_tris.len();
+                eprintln!(
+                    "[density_scvt] stubborn angle patch stalled at round {round} (rem={rem})"
+                );
+            }
+            break;
+        }
+    }
 }
 
 pub(crate) fn count_triangles_outside(mesh: &MeshState, lo_guard: f64, hi_guard: f64) -> usize {
@@ -349,7 +725,11 @@ fn local_dual_ar_cv(mesh: &MeshState, fan: &[usize]) -> Option<(f64, f64)> {
     Some((dv_max / dv_min, cv))
 }
 
-fn local_uniform_centroid_and_off(mesh: &MeshState, site: usize, fan: &[usize]) -> Option<(P, f64)> {
+fn local_uniform_centroid_and_off(
+    mesh: &MeshState,
+    site: usize,
+    fan: &[usize],
+) -> Option<(P, f64)> {
     let m = fan.len();
     if m < 3 {
         return None;
@@ -531,7 +911,7 @@ pub(crate) fn shrink_deficit_cells(
                     continue;
                 };
                 let dir = project_tangent(sub_p(p_site, p_nb), p_nb);
-                if mag_p(dir) <= 1.0e-12 {
+                if mag_p(dir) <= 1.0e-14 {
                     continue;
                 }
                 collect_ring_verts(mesh, &nb_fan, &mut nb_ring);
@@ -575,11 +955,13 @@ pub(crate) fn shrink_deficit_cells(
                     let Some(next_area) = local_dual_area(mesh, site, site_seed) else {
                         continue;
                     };
-                    if next_area >= cur_area - 1.0e-12 {
+                    let min_gain = (cur_area * 1.0e-6).clamp(f64::MIN_POSITIVE, 1.0e-12);
+                    if next_area >= cur_area - min_gain {
                         continue;
                     }
                     let others_ok = other_deficits.iter().all(|&(u, a_u)| {
-                        local_dual_area(mesh, u, seeds[u]).is_some_and(|na| na <= a_u + 1.0e-12)
+                        let tol = (a_u * 1.0e-6).min(1.0e-12);
+                        local_dual_area(mesh, u, seeds[u]).is_some_and(|na| na <= a_u + tol)
                     });
                     if others_ok {
                         cur_area = next_area;
@@ -723,13 +1105,21 @@ pub(crate) fn hybrid_hr95_scvt_polish(
     let mut ring_orig_metrics: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(12);
 
     for sweep in 0..sweeps {
-        let eta_cvt = if strict_ring_guards { 0.50_f64 } else { 0.65_f64 };
+        let eta_cvt = if strict_ring_guards {
+            0.50_f64
+        } else {
+            0.65_f64
+        };
         let hr_hex = if sweep >= 12 || hr_weight <= 0.0 {
             0.0_f64
         } else {
             hr_weight
         };
-        let min_rel_thresh = if strict_ring_guards { 1.0e-6_f64 } else { 1.0e-7_f64 };
+        let min_rel_thresh = if strict_ring_guards {
+            1.0e-6_f64
+        } else {
+            1.0e-7_f64
+        };
         let unit_verts: Vec<CartesianPoint> = mesh
             .vertices()
             .iter()
@@ -803,8 +1193,7 @@ pub(crate) fn hybrid_hr95_scvt_polish(
         for (t, cc) in computed_cc {
             tri_cc[t] = cc;
         }
-        let (masses, ps) =
-            evaluate_scvt_moments_ex(mesh, &layout, &x, &tri_cc, field, 1.0, 0);
+        let (masses, ps) = evaluate_scvt_moments_ex(mesh, &layout, &x, &tri_cc, field, 1.0, 0);
         let scvt_cents: Vec<Option<P>> = if use_par {
             masses
                 .par_iter()
@@ -1079,70 +1468,93 @@ pub(crate) fn polish_dual_cv_ar_and_cvt_outliers(
             }
         };
 
-        let worst_ring_score_with_caps =
-            |m: &MeshState, verts_in_ring: &[usize], caps: &[(f64, f64, f64, f64)]| -> Option<f64> {
-                let mut sum_sq = 0.0_f64;
-                let mut max_ex = 0.0_f64;
-                for (&u, &(ar_cap, cv_cap, cvt_cap, adj_cap)) in
-                    verts_in_ring.iter().zip(caps.iter())
-                {
-                    let seed = layout.seeds[u];
-                    if seed == usize::MAX {
-                        continue;
-                    }
-                    let fan = m.triangle_fan_from(u, seed).ok()?;
-                    let (ar, cv) = local_dual_ar_cv(m, &fan)?;
-                    if ar > ar_cap || cv > cv_cap {
-                        return None;
-                    }
-                    let (_, cvt_off) = local_uniform_centroid_and_off(m, u, &fan)?;
-                    if cvt_off > cvt_cap {
-                        return None;
-                    }
-                    let adj_r = if phase == 2 {
-                        let r = local_max_adj_ratio(m, u, &fan, &layout.seeds)?;
-                        if r > adj_cap {
-                            return None;
-                        }
-                        r
-                    } else {
-                        1.0
-                    };
-                    let ex = cell_excess(ar, cv, cvt_off, adj_r);
-                    sum_sq += ex * ex;
-                    max_ex = max_ex.max(ex);
+        let worst_ring_score_with_caps = |m: &MeshState,
+                                          verts_in_ring: &[usize],
+                                          caps: &[(f64, f64, f64, f64)]|
+         -> Option<f64> {
+            let mut sum_sq = 0.0_f64;
+            let mut max_ex = 0.0_f64;
+            for (&u, &(ar_cap, cv_cap, cvt_cap, adj_cap)) in verts_in_ring.iter().zip(caps.iter()) {
+                let seed = layout.seeds[u];
+                if seed == usize::MAX {
+                    continue;
                 }
-                Some(sum_sq.sqrt() + 0.5 * max_ex)
-            };
+                let fan = m.triangle_fan_from(u, seed).ok()?;
+                let (ar, cv) = local_dual_ar_cv(m, &fan)?;
+                if ar > ar_cap || cv > cv_cap {
+                    return None;
+                }
+                let (_, cvt_off) = local_uniform_centroid_and_off(m, u, &fan)?;
+                if cvt_off > cvt_cap {
+                    return None;
+                }
+                let adj_r = if phase == 2 {
+                    let r = local_max_adj_ratio(m, u, &fan, &layout.seeds)?;
+                    if r > adj_cap {
+                        return None;
+                    }
+                    r
+                } else {
+                    1.0
+                };
+                let ex = cell_excess(ar, cv, cvt_off, adj_r);
+                sum_sq += ex * ex;
+                max_ex = max_ex.max(ex);
+            }
+            Some(sum_sq.sqrt() + 0.5 * max_ex)
+        };
 
         let scan_outliers = |m: &MeshState| -> Vec<usize> {
-            let pred = |&&site: &&usize| {
+            let score_one = |&site: &usize| -> Option<(f64, usize)> {
                 let seed = layout.seeds[site];
                 if seed == usize::MAX {
-                    return false;
+                    return None;
                 }
-                let Ok(fan) = m.triangle_fan_from(site, seed) else {
-                    return false;
-                };
+                let fan = m.triangle_fan_from(site, seed).ok()?;
                 match phase {
                     0 => {
-                        local_dual_ar_cv(m, &fan).is_some_and(|(ar, cv)| ar > 4.80 || cv > 0.344)
+                        let (ar, cv) = local_dual_ar_cv(m, &fan)?;
+                        if ar > 4.80 || cv > 0.344 {
+                            let ex = cell_excess(ar, cv, 0.0, 1.0);
+                            Some((ex, site))
+                        } else {
+                            None
+                        }
                     }
-                    1 => local_uniform_centroid_and_off(m, site, &fan)
-                        .is_some_and(|(_, off)| off > cvt_threshold),
-                    _ => local_max_adj_ratio(m, site, &fan, &layout.seeds)
-                        .is_some_and(|r| r > 1.235),
+                    1 => {
+                        let (_, off) = local_uniform_centroid_and_off(m, site, &fan)?;
+                        if off > cvt_threshold {
+                            Some((off - cvt_threshold, site))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => {
+                        let r = local_max_adj_ratio(m, site, &fan, &layout.seeds)?;
+                        if r > 1.235 {
+                            Some((r - 1.235, site))
+                        } else {
+                            None
+                        }
+                    }
                 }
             };
-            if use_par {
-                layout.slots.par_iter().filter(pred).copied().collect()
+            let mut scored: Vec<(f64, usize)> = if use_par {
+                layout.slots.par_iter().filter_map(score_one).collect()
             } else {
-                layout.slots.iter().filter(pred).copied().collect()
+                layout.slots.iter().filter_map(score_one).collect()
+            };
+            if scored.len() > 512 {
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scored.truncate(512);
             }
+            scored.into_iter().map(|(_, s)| s).collect()
         };
 
         let init_count = scan_outliers(mesh).len();
-        let eff_phase_rounds = if init_count > 256 {
+        let eff_phase_rounds = if init_count > 1024 {
+            phase_rounds.min(4)
+        } else if init_count > 256 {
             phase_rounds.min(10)
         } else {
             phase_rounds
@@ -1276,7 +1688,12 @@ pub(crate) fn polish_dual_cv_ar_and_cvt_outliers(
                 }
                 for (&u, m) in ring_verts.iter().zip(ring_metrics.iter()) {
                     let Some((ar, cv, cvt_off, adj_r)) = *m else {
-                        ring_caps.push((f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
+                        ring_caps.push((
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::INFINITY,
+                        ));
                         continue;
                     };
                     let cv_cap = match phase {
@@ -1398,7 +1815,13 @@ pub(crate) fn polish_dual_cv_ar_and_cvt_outliers(
                 };
 
                 let cent_dir = project_tangent(sub_p(c_unif, p0), p0);
-                try_dir(mesh, cent_dir, &[0.5, 0.25, 0.12], &mut best_u, &mut best_score);
+                try_dir(
+                    mesh,
+                    cent_dir,
+                    &[0.5, 0.25, 0.12],
+                    &mut best_u,
+                    &mut best_score,
+                );
 
                 let ref_v = if p0[2].abs() < 0.9 {
                     [0.0, 0.0, 1.0]
@@ -1410,7 +1833,13 @@ pub(crate) fn polish_dual_cv_ar_and_cvt_outliers(
                     for k in 0..8 {
                         let ang = (k as f64) * std::f64::consts::FRAC_PI_4;
                         let dir = add_p(scale_p(e1, ang.cos() * ml), scale_p(e2, ang.sin() * ml));
-                        try_dir(mesh, dir, &[0.06, 0.03, 0.015, 0.0075], &mut best_u, &mut best_score);
+                        try_dir(
+                            mesh,
+                            dir,
+                            &[0.06, 0.03, 0.015, 0.0075],
+                            &mut best_u,
+                            &mut best_score,
+                        );
                     }
                 }
 
@@ -1433,7 +1862,7 @@ pub(crate) fn polish_dual_cv_ar_and_cvt_outliers(
                 break;
             }
         }
-        let final_count = if debug { scan_outliers(mesh).len() } else { 0 };
+        let final_count = scan_outliers(mesh).len();
         (init_count, final_count)
     };
 
@@ -1570,22 +1999,25 @@ pub(crate) fn polish_voronoi_laplacian_outliers(
     let floor_ex = (lap_threshold - 0.0025).max(0.0);
 
     let scan_outliers = |m: &MeshState| -> Vec<usize> {
-        let pred = |&&site: &&usize| {
+        let score_one = |&site: &usize| -> Option<(f64, usize)> {
             let seed = layout.seeds[site];
             if seed == usize::MAX {
-                return false;
+                return None;
             }
-            let Ok(fan) = m.triangle_fan_from(site, seed) else {
-                return false;
-            };
-            local_voronoi_lap_sup_err(m, site, &fan, &layout.seeds)
-                .is_some_and(|e| e > lap_threshold)
+            let fan = m.triangle_fan_from(site, seed).ok()?;
+            let err = local_voronoi_lap_sup_err(m, site, &fan, &layout.seeds)?;
+            (err > lap_threshold).then_some((err - lap_threshold, site))
         };
-        if use_par {
-            layout.slots.par_iter().filter(pred).copied().collect()
+        let mut scored: Vec<(f64, usize)> = if use_par {
+            layout.slots.par_iter().filter_map(score_one).collect()
         } else {
-            layout.slots.iter().filter(pred).copied().collect()
+            layout.slots.iter().filter_map(score_one).collect()
+        };
+        if scored.len() > 512 {
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            scored.truncate(512);
         }
+        scored.into_iter().map(|(_, s)| s).collect()
     };
 
     type LapMetrics = (f64, f64, f64, f64, f64);
@@ -1629,7 +2061,9 @@ pub(crate) fn polish_voronoi_laplacian_outliers(
         };
 
     let init_count = scan_outliers(mesh).len();
-    let eff_rounds = if init_count > 512 {
+    let eff_rounds = if init_count > 1024 {
+        max_rounds.min(3)
+    } else if init_count > 512 {
         max_rounds.min(4)
     } else {
         max_rounds
@@ -1778,7 +2212,8 @@ pub(crate) fn polish_voronoi_laplacian_outliers(
                     if !ang_ok || !fan_edges_legal(m, &fan) {
                         continue;
                     }
-                    if any_constrained && !ring_area_bounds_ok(m, &ring_verts, &layout.seeds, bounds)
+                    if any_constrained
+                        && !ring_area_bounds_ok(m, &ring_verts, &layout.seeds, bounds)
                     {
                         continue;
                     }
@@ -1792,7 +2227,13 @@ pub(crate) fn polish_voronoi_laplacian_outliers(
             };
 
             let cent_dir = project_tangent(sub_p(c_unif, p0), p0);
-            try_dir(mesh, cent_dir, &[0.25, 0.12, 0.06], &mut best_u, &mut best_score);
+            try_dir(
+                mesh,
+                cent_dir,
+                &[0.25, 0.12, 0.06],
+                &mut best_u,
+                &mut best_score,
+            );
 
             let ref_v = if p0[2].abs() < 0.9 {
                 [0.0, 0.0, 1.0]
@@ -1835,5 +2276,679 @@ pub(crate) fn polish_voronoi_laplacian_outliers(
     if debug {
         let final_count = scan_outliers(mesh).len();
         eprintln!("[density_scvt] laplacian polish: outliers={init_count}->{final_count}");
+    }
+}
+
+/// Shortest-dual-edge direction on `site`'s Voronoi cell: returns a unit
+/// tangent direction perpendicular to the shared primal edge corresponding
+/// to the shortest dual edge, nudging the two nearly-coincident circumcenters
+/// apart.
+fn shortest_dual_edge_push_dir(mesh: &MeshState, site: usize, fan: &[usize]) -> Option<P> {
+    let m = fan.len();
+    if m < 3 {
+        return None;
+    }
+    let verts = mesh.vertices();
+    let tris = mesh.triangles();
+    let p0 = unit_xyz(verts[site])?;
+    let mut ccs = Vec::with_capacity(m);
+    for &t in fan {
+        let [a, b, c] = tris[t];
+        ccs.push(triangle_circumcenter_unit(
+            unit_xyz(verts[a])?,
+            unit_xyz(verts[b])?,
+            unit_xyz(verts[c])?,
+        )?);
+    }
+    let mut best_len = f64::INFINITY;
+    let mut best_k = 0usize;
+    for k in 0..m {
+        let d = arc_unit(ccs[k], ccs[(k + 1) % m]);
+        if d < best_len {
+            best_len = d;
+            best_k = k;
+        }
+    }
+    let tri_a = tris[fan[best_k]];
+    let tri_b = tris[fan[(best_k + 1) % m]];
+    let nb = tri_a
+        .iter()
+        .copied()
+        .find(|&v| v != site && tri_b.contains(&v))?;
+    let pn = unit_xyz(verts[nb])?;
+    let edge_vec = sub_p(pn, p0);
+    normalize_p(project_tangent(super::cross_p(p0, edge_vec), p0))
+}
+
+/// Targeted localized micro-polish clearing rare severe dual edge-length CV
+/// outliers (`cv > 0.346`, soft warning threshold `0.35`) at multi-threshold
+/// fronts while strictly preserving angles, Delaunay legality, and area bounds.
+pub(crate) fn polish_severe_dual_cv_outliers(
+    mesh: &mut MeshState,
+    contract: AngleContractId,
+    sphere_radius: f64,
+    bounds: &AreaBounds,
+) {
+    let (lo_guard, hi_guard) = internal_angle_guard(contract);
+    let layout = ActiveLayout::build(mesh);
+    let use_par = layout.slots.len() >= super::PAR_HEAVY_THRESHOLD;
+
+    let scan_severe = |m: &MeshState| -> Vec<usize> {
+        let pred = |&&site: &&usize| {
+            let seed = layout.seeds[site];
+            if seed == usize::MAX {
+                return false;
+            }
+            let Ok(fan) = m.triangle_fan_from(site, seed) else {
+                return false;
+            };
+            local_dual_ar_cv(m, &fan).is_some_and(|(_, cv)| cv > 0.346)
+        };
+        if use_par {
+            layout.slots.par_iter().filter(pred).copied().collect()
+        } else {
+            layout.slots.iter().filter(pred).copied().collect()
+        }
+    };
+
+    let init = scan_severe(mesh);
+    if init.is_empty() {
+        return;
+    }
+    if init.len() > 128 {
+        polish_severe_dual_cv_tail_batched(mesh, &layout, contract, sphere_radius, bounds);
+        let after_tail = scan_severe(mesh);
+        if after_tail.is_empty() || after_tail.len() > 128 {
+            return;
+        }
+    }
+
+    let mut orig_cvt = vec![0.0_f64; mesh.vertices().len()];
+    for &site in &layout.slots {
+        let seed = layout.seeds[site];
+        if seed == usize::MAX {
+            continue;
+        }
+        if let Ok(fan) = mesh.triangle_fan_from(site, seed) {
+            if let Some((_, off)) = local_uniform_centroid_and_off(mesh, site, &fan) {
+                orig_cvt[site] = off;
+            }
+        }
+    }
+
+    let debug = std::env::var("EARTHMESH_DENSITY_SCVT_DEBUG").as_deref() == Ok("1");
+    let mut ring_verts = Vec::with_capacity(12);
+    let mut ring_caps: Vec<(f64, f64, f64)> = Vec::with_capacity(12);
+    let mut ring_metrics: Vec<Option<(f64, f64, f64)>> = Vec::with_capacity(12);
+    let floor_cv = 0.335_f64;
+
+    let eval_ring =
+        |m: &MeshState, verts_in_ring: &[usize], caps: &[(f64, f64, f64)]| -> Option<f64> {
+            let mut sum_sq = 0.0_f64;
+            let mut max_ex = 0.0_f64;
+            for (&u, &(ar_cap, cv_cap, cvt_cap)) in verts_in_ring.iter().zip(caps.iter()) {
+                let seed = layout.seeds[u];
+                if seed == usize::MAX {
+                    continue;
+                }
+                let fan = m.triangle_fan_from(u, seed).ok()?;
+                let (ar, cv) = local_dual_ar_cv(m, &fan)?;
+                if ar > ar_cap || cv > cv_cap {
+                    return None;
+                }
+                let (_, cvt_off) = local_uniform_centroid_and_off(m, u, &fan)?;
+                if cvt_off > cvt_cap {
+                    return None;
+                }
+                let ex = (cv - floor_cv).max(0.0);
+                sum_sq += ex * ex;
+                max_ex = max_ex.max(ex);
+            }
+            Some(sum_sq.sqrt() + 0.5 * max_ex)
+        };
+
+    for _round in 0..24 {
+        let severe = scan_severe(mesh);
+        if severe.is_empty() || severe.len() > 128 {
+            break;
+        }
+        let mut active = vec![false; mesh.vertices().len()];
+        for site in severe {
+            active[site] = true;
+        }
+        // Expand 2 rings so both primal and circumcenter-controlling neighbors can adjust.
+        for _ in 0..2 {
+            let base = active.clone();
+            for &t in &layout.active_tris {
+                let tri = mesh.triangles()[t];
+                if tri.iter().any(|&v| base[v]) {
+                    for &v in &tri {
+                        active[v] = true;
+                    }
+                }
+            }
+        }
+
+        let mut improved_any = false;
+        for &site in &layout.slots {
+            if !active[site] {
+                continue;
+            }
+            let seed = layout.seeds[site];
+            if seed == usize::MAX {
+                continue;
+            }
+            let Ok(fan) = mesh.triangle_fan_from(site, seed) else {
+                continue;
+            };
+            let Some(p0) = unit_xyz(mesh.vertices()[site]) else {
+                continue;
+            };
+            collect_ring_verts(mesh, &fan, &mut ring_verts);
+            ring_caps.clear();
+            ring_metrics.clear();
+            let mut sum_sq = 0.0_f64;
+            let mut max_ex = 0.0_f64;
+            let mut ring_max_cv = 0.0_f64;
+            let mut ring_ok = true;
+            for &u in &ring_verts {
+                let u_seed = layout.seeds[u];
+                if u_seed == usize::MAX {
+                    ring_metrics.push(None);
+                    continue;
+                }
+                let Ok(u_fan) = mesh.triangle_fan_from(u, u_seed) else {
+                    ring_ok = false;
+                    break;
+                };
+                let (Some((ar, cv)), Some((_, cvt_off))) = (
+                    local_dual_ar_cv(mesh, &u_fan),
+                    local_uniform_centroid_and_off(mesh, u, &u_fan),
+                ) else {
+                    ring_ok = false;
+                    break;
+                };
+                ring_max_cv = ring_max_cv.max(cv);
+                ring_metrics.push(Some((ar, cv, cvt_off)));
+                let ex = (cv - floor_cv).max(0.0);
+                sum_sq += ex * ex;
+                max_ex = max_ex.max(ex);
+            }
+            if !ring_ok {
+                continue;
+            }
+            for (&u, m) in ring_verts.iter().zip(ring_metrics.iter()) {
+                let Some((ar, cv, cvt_off)) = *m else {
+                    ring_caps.push((f64::INFINITY, f64::INFINITY, f64::INFINITY));
+                    continue;
+                };
+                let cv_cap = if cv > 0.346 {
+                    (cv + 0.008).min(ring_max_cv).max(0.346)
+                } else {
+                    0.346
+                };
+                let cvt_cap = orig_cvt[u].max(0.014).max(cvt_off);
+                ring_caps.push((ar.max(4.88), cv_cap, cvt_cap));
+            }
+            let orig_score = sum_sq.sqrt() + 0.5 * max_ex;
+            let any_constrained = ring_verts.iter().any(|&u| bounds.is_constrained(u));
+
+            let mut ml = f64::INFINITY;
+            for &t in &fan {
+                for &nb in &mesh.triangles()[t] {
+                    if nb != site {
+                        if let Some(pn) = unit_xyz(mesh.vertices()[nb]) {
+                            ml = ml.min(mag_p(sub_p(pn, p0)));
+                        }
+                    }
+                }
+            }
+            if !ml.is_finite() || ml <= 0.0 {
+                continue;
+            }
+
+            let orig_cart = mesh.vertices()[site];
+            let mut best_u: Option<P> = None;
+            let mut best_score = orig_score;
+
+            let try_dir = |m: &mut MeshState,
+                           dir: P,
+                           scales: &[f64],
+                           best_u: &mut Option<P>,
+                           best_score: &mut f64| {
+                let dn = mag_p(dir);
+                if !dn.is_finite() || dn <= 1.0e-12 {
+                    return;
+                }
+                for &s in scales {
+                    let Some(cand_u) = normalize_p(add_p(p0, scale_p(dir, s))) else {
+                        continue;
+                    };
+                    m.move_vertex(
+                        site,
+                        CartesianPoint::new(
+                            cand_u[0] * sphere_radius,
+                            cand_u[1] * sphere_radius,
+                            cand_u[2] * sphere_radius,
+                        ),
+                    );
+                    let ang_ok = fan.iter().all(|&t| {
+                        tri_angle_bounds(m.vertices(), m.triangles()[t])
+                            .is_some_and(|(lo, hi)| lo >= lo_guard && hi <= hi_guard)
+                    });
+                    if !ang_ok || !fan_edges_legal(m, &fan) {
+                        continue;
+                    }
+                    if any_constrained
+                        && !ring_area_bounds_ok(m, &ring_verts, &layout.seeds, bounds)
+                    {
+                        continue;
+                    }
+                    if let Some(new_score) = eval_ring(m, &ring_verts, &ring_caps) {
+                        if new_score < *best_score - 1.0e-6 {
+                            *best_score = new_score;
+                            *best_u = Some(cand_u);
+                        }
+                    }
+                }
+                m.move_vertex(site, orig_cart);
+            };
+
+            if let Some((c_unif, _)) = local_uniform_centroid_and_off(mesh, site, &fan) {
+                let cent_dir = project_tangent(sub_p(c_unif, p0), p0);
+                try_dir(
+                    mesh,
+                    cent_dir,
+                    &[0.5, 0.25, 0.12],
+                    &mut best_u,
+                    &mut best_score,
+                );
+            }
+
+            if let Some(perp) = shortest_dual_edge_push_dir(mesh, site, &fan) {
+                let s_dir = scale_p(perp, ml);
+                try_dir(
+                    mesh,
+                    s_dir,
+                    &[0.10, 0.05, 0.025, 0.012, -0.10, -0.05, -0.025, -0.012],
+                    &mut best_u,
+                    &mut best_score,
+                );
+            }
+
+            let ref_v = if p0[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            if let Some(e1) = normalize_p(super::cross_p(p0, ref_v)) {
+                let e2 = super::cross_p(p0, e1);
+                for k in 0..16 {
+                    let ang = (k as f64) * (std::f64::consts::PI / 8.0);
+                    let dir = add_p(scale_p(e1, ang.cos() * ml), scale_p(e2, ang.sin() * ml));
+                    try_dir(
+                        mesh,
+                        dir,
+                        &[0.10, 0.05, 0.025, 0.012, 0.005],
+                        &mut best_u,
+                        &mut best_score,
+                    );
+                }
+            }
+
+            if let Some(bu) = best_u {
+                mesh.move_vertex(
+                    site,
+                    CartesianPoint::new(
+                        bu[0] * sphere_radius,
+                        bu[1] * sphere_radius,
+                        bu[2] * sphere_radius,
+                    ),
+                );
+                improved_any = true;
+            } else {
+                mesh.move_vertex(site, orig_cart);
+            }
+        }
+        if !improved_any {
+            break;
+        }
+    }
+    if debug {
+        let final_severe = scan_severe(mesh).len();
+        eprintln!(
+            "[density_scvt] severe CV polish: {}->{final_severe}",
+            init.len()
+        );
+    }
+}
+
+/// Rolling worst-tail batch polish for large/deep meshes (`init.len() > 128`)
+/// that previously bypassed `polish_severe_dual_cv_outliers`.
+///
+/// Uses lazy O(active_halo) `orig_cvt` caching and a tight CVT drift cap
+/// (`<= orig_cvt + 0.002`, capped at `0.012`) so operator accuracy is never
+/// traded away just to lower the worst-cell edge-length CV.
+fn polish_severe_dual_cv_tail_batched(
+    mesh: &mut MeshState,
+    layout: &ActiveLayout,
+    contract: AngleContractId,
+    sphere_radius: f64,
+    bounds: &AreaBounds,
+) {
+    let (lo_guard, hi_guard) = internal_angle_guard(contract);
+    let use_par = layout.slots.len() >= super::PAR_HEAVY_THRESHOLD;
+    let debug = std::env::var("EARTHMESH_DENSITY_SCVT_DEBUG").as_deref() == Ok("1");
+    let floor_cv = 0.335_f64;
+
+    let scan_scored = |m: &MeshState| -> Vec<(f64, usize)> {
+        let score_one = |&site: &usize| -> Option<(f64, usize)> {
+            let seed = layout.seeds[site];
+            if seed == usize::MAX {
+                return None;
+            }
+            let fan = m.triangle_fan_from(site, seed).ok()?;
+            let (_, cv) = local_dual_ar_cv(m, &fan)?;
+            if cv > 0.346 {
+                Some((cv, site))
+            } else {
+                None
+            }
+        };
+        let mut out: Vec<(f64, usize)> = if use_par {
+            layout.slots.par_iter().filter_map(score_one).collect()
+        } else {
+            layout.slots.iter().filter_map(score_one).collect()
+        };
+        out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    };
+
+    let init_scored = scan_scored(mesh);
+    if init_scored.is_empty() {
+        return;
+    }
+    let init_count = init_scored.len();
+    let init_max_cv = init_scored[0].0;
+
+    let mut orig_cvt = vec![f64::NAN; mesh.vertices().len()];
+    let mut ring_verts = Vec::with_capacity(12);
+    let mut ring_caps: Vec<(f64, f64, f64)> = Vec::with_capacity(12);
+    let mut ring_metrics: Vec<Option<(f64, f64, f64)>> = Vec::with_capacity(12);
+    let mut max_cv_history: Vec<f64> = Vec::with_capacity(20);
+
+    let eval_ring =
+        |m: &MeshState, verts_in_ring: &[usize], caps: &[(f64, f64, f64)]| -> Option<f64> {
+            let mut sum_sq = 0.0_f64;
+            let mut max_ex = 0.0_f64;
+            for (&u, &(ar_cap, cv_cap, cvt_cap)) in verts_in_ring.iter().zip(caps.iter()) {
+                let seed = layout.seeds[u];
+                if seed == usize::MAX {
+                    continue;
+                }
+                let fan = m.triangle_fan_from(u, seed).ok()?;
+                let (ar, cv) = local_dual_ar_cv(m, &fan)?;
+                if ar > ar_cap || cv > cv_cap {
+                    return None;
+                }
+                let (_, cvt_off) = local_uniform_centroid_and_off(m, u, &fan)?;
+                if cvt_off > cvt_cap {
+                    return None;
+                }
+                let ex = (cv - floor_cv).max(0.0);
+                sum_sq += ex * ex;
+                max_ex = max_ex.max(ex);
+            }
+            Some(sum_sq.sqrt() + 0.5 * max_ex)
+        };
+
+    for round in 0..20 {
+        let severe = if round == 0 {
+            init_scored.clone()
+        } else {
+            scan_scored(mesh)
+        };
+        if severe.is_empty() {
+            break;
+        }
+        let round_max_cv = severe[0].0;
+        max_cv_history.push(round_max_cv);
+        if round >= 4 {
+            let prev = max_cv_history[round - 3];
+            if prev - round_max_cv < 5.0e-4 {
+                break;
+            }
+        }
+
+        let mut two_ring = vec![false; mesh.vertices().len()];
+        let mut one_ring = vec![false; mesh.vertices().len()];
+        for &(_, site) in severe.iter().take(64) {
+            two_ring[site] = true;
+        }
+        for &(_, site) in severe.iter().skip(64).take(128) {
+            one_ring[site] = true;
+        }
+        for _ in 0..2 {
+            let base = two_ring.clone();
+            for &t in &layout.active_tris {
+                let tri = mesh.triangles()[t];
+                if tri.iter().any(|&v| base[v]) {
+                    for &v in &tri {
+                        two_ring[v] = true;
+                    }
+                }
+            }
+        }
+        let base_one = one_ring.clone();
+        for &t in &layout.active_tris {
+            let tri = mesh.triangles()[t];
+            if tri.iter().any(|&v| base_one[v]) {
+                for &v in &tri {
+                    one_ring[v] = true;
+                }
+            }
+        }
+
+        let mut active_sites = Vec::with_capacity(1024);
+        for &site in &layout.slots {
+            if two_ring[site] || one_ring[site] {
+                active_sites.push(site);
+            }
+        }
+
+        let mut improved_any = false;
+        for site in active_sites {
+            let seed = layout.seeds[site];
+            if seed == usize::MAX {
+                continue;
+            }
+            let Ok(fan) = mesh.triangle_fan_from(site, seed) else {
+                continue;
+            };
+            let Some(p0) = unit_xyz(mesh.vertices()[site]) else {
+                continue;
+            };
+            collect_ring_verts(mesh, &fan, &mut ring_verts);
+            ring_caps.clear();
+            ring_metrics.clear();
+            let mut sum_sq = 0.0_f64;
+            let mut max_ex = 0.0_f64;
+            let mut ring_max_cv = 0.0_f64;
+            let mut ring_ok = true;
+            for &u in &ring_verts {
+                let u_seed = layout.seeds[u];
+                if u_seed == usize::MAX {
+                    ring_metrics.push(None);
+                    continue;
+                }
+                let Ok(u_fan) = mesh.triangle_fan_from(u, u_seed) else {
+                    ring_ok = false;
+                    break;
+                };
+                let (Some((ar, cv)), Some((_, cvt_off))) = (
+                    local_dual_ar_cv(mesh, &u_fan),
+                    local_uniform_centroid_and_off(mesh, u, &u_fan),
+                ) else {
+                    ring_ok = false;
+                    break;
+                };
+                if orig_cvt[u].is_nan() {
+                    orig_cvt[u] = cvt_off;
+                }
+                ring_max_cv = ring_max_cv.max(cv);
+                ring_metrics.push(Some((ar, cv, cvt_off)));
+                let ex = (cv - floor_cv).max(0.0);
+                sum_sq += ex * ex;
+                max_ex = max_ex.max(ex);
+            }
+            if !ring_ok {
+                continue;
+            }
+            for (&u, m) in ring_verts.iter().zip(ring_metrics.iter()) {
+                let Some((ar, cv, cvt_off)) = *m else {
+                    ring_caps.push((f64::INFINITY, f64::INFINITY, f64::INFINITY));
+                    continue;
+                };
+                let cv_cap = if cv > 0.346 {
+                    (cv + 0.010).min(ring_max_cv).max(0.346)
+                } else {
+                    0.346
+                };
+                // Tight CVT drift guard: never let local CVT slip past +0.002 (or 0.012 ceiling).
+                let cvt_cap = (orig_cvt[u] + 0.002).min(0.012).max(cvt_off);
+                ring_caps.push((ar.max(4.85), cv_cap, cvt_cap));
+            }
+            let orig_score = sum_sq.sqrt() + 0.5 * max_ex;
+            let any_constrained = ring_verts.iter().any(|&u| bounds.is_constrained(u));
+
+            let mut ml = f64::INFINITY;
+            for &t in &fan {
+                for &nb in &mesh.triangles()[t] {
+                    if nb != site {
+                        if let Some(pn) = unit_xyz(mesh.vertices()[nb]) {
+                            ml = ml.min(mag_p(sub_p(pn, p0)));
+                        }
+                    }
+                }
+            }
+            if !ml.is_finite() || ml <= 0.0 {
+                continue;
+            }
+
+            let orig_cart = mesh.vertices()[site];
+            let mut best_u: Option<P> = None;
+            let mut best_score = orig_score;
+
+            let try_dir = |m: &mut MeshState,
+                           dir: P,
+                           scales: &[f64],
+                           best_u: &mut Option<P>,
+                           best_score: &mut f64| {
+                let dn = mag_p(dir);
+                if !dn.is_finite() || dn <= 1.0e-12 {
+                    return;
+                }
+                for &s in scales {
+                    let Some(cand_u) = normalize_p(add_p(p0, scale_p(dir, s))) else {
+                        continue;
+                    };
+                    m.move_vertex(
+                        site,
+                        CartesianPoint::new(
+                            cand_u[0] * sphere_radius,
+                            cand_u[1] * sphere_radius,
+                            cand_u[2] * sphere_radius,
+                        ),
+                    );
+                    let ang_ok = fan.iter().all(|&t| {
+                        tri_angle_bounds(m.vertices(), m.triangles()[t])
+                            .is_some_and(|(lo, hi)| lo >= lo_guard && hi <= hi_guard)
+                    });
+                    if !ang_ok || !fan_edges_legal(m, &fan) {
+                        continue;
+                    }
+                    if any_constrained
+                        && !ring_area_bounds_ok(m, &ring_verts, &layout.seeds, bounds)
+                    {
+                        continue;
+                    }
+                    if let Some(new_score) = eval_ring(m, &ring_verts, &ring_caps) {
+                        if new_score < *best_score - 1.0e-6 {
+                            *best_score = new_score;
+                            *best_u = Some(cand_u);
+                        }
+                    }
+                }
+                m.move_vertex(site, orig_cart);
+            };
+
+            if let Some((c_unif, _)) = local_uniform_centroid_and_off(mesh, site, &fan) {
+                let cent_dir = project_tangent(sub_p(c_unif, p0), p0);
+                try_dir(
+                    mesh,
+                    cent_dir,
+                    &[0.5, 0.25, 0.12],
+                    &mut best_u,
+                    &mut best_score,
+                );
+            }
+
+            if let Some(perp) = shortest_dual_edge_push_dir(mesh, site, &fan) {
+                let s_dir = scale_p(perp, ml);
+                try_dir(
+                    mesh,
+                    s_dir,
+                    &[0.10, 0.05, 0.025, 0.012, -0.10, -0.05, -0.025, -0.012],
+                    &mut best_u,
+                    &mut best_score,
+                );
+            }
+
+            let ref_v = if p0[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            if let Some(e1) = normalize_p(super::cross_p(p0, ref_v)) {
+                let e2 = super::cross_p(p0, e1);
+                for k in 0..16 {
+                    let ang = (k as f64) * (std::f64::consts::PI / 8.0);
+                    let dir = add_p(scale_p(e1, ang.cos() * ml), scale_p(e2, ang.sin() * ml));
+                    try_dir(
+                        mesh,
+                        dir,
+                        &[0.10, 0.05, 0.025, 0.012, 0.005],
+                        &mut best_u,
+                        &mut best_score,
+                    );
+                }
+            }
+
+            if let Some(bu) = best_u {
+                mesh.move_vertex(
+                    site,
+                    CartesianPoint::new(
+                        bu[0] * sphere_radius,
+                        bu[1] * sphere_radius,
+                        bu[2] * sphere_radius,
+                    ),
+                );
+                improved_any = true;
+            } else {
+                mesh.move_vertex(site, orig_cart);
+            }
+        }
+        if !improved_any {
+            break;
+        }
+    }
+    if debug {
+        let final_scored = scan_scored(mesh);
+        let final_max = final_scored.first().map(|&(cv, _)| cv).unwrap_or(0.0);
+        eprintln!(
+            "[density_scvt] severe CV tail polish (tight CVT): {} ({init_max_cv:.4})->{} ({final_max:.4})",
+            init_count,
+            final_scored.len()
+        );
     }
 }

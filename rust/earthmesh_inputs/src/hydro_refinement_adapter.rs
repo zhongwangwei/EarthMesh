@@ -54,7 +54,7 @@ fn hydro_target_cache_key(
     let nlon = (nlon as u64).to_le_bytes();
     let nlat = (nlat as u64).to_le_bytes();
     content_addressed_stage_key(
-        "target-cell-hfield-v1",
+        "target-cell-hfield-v2",
         &[
             ("tool_version", env!("CARGO_PKG_VERSION").as_bytes()),
             ("cells", cells),
@@ -87,7 +87,12 @@ fn encode_cached_target(target: &HydroTargetField) -> Vec<u8> {
     bytes
 }
 
-fn decode_cached_target(bytes: &[u8], nlon: usize, nlat: usize) -> io::Result<HydroTargetField> {
+fn decode_cached_target(
+    bytes: &[u8],
+    nlon: usize,
+    nlat: usize,
+    max_level_cap: u8,
+) -> io::Result<HydroTargetField> {
     if !bytes.starts_with(HFIELD_CACHE_MAGIC) {
         return Err(invalid("cached HField has an unknown format"));
     }
@@ -121,7 +126,7 @@ fn decode_cached_target(bytes: &[u8], nlon: usize, nlat: usize) -> io::Result<Hy
     if (cached_nlon, cached_nlat) != (nlon, nlat) {
         return Err(invalid("cached HField dimensions do not match the request"));
     }
-    if refined_rows > total_rows || max_level > 5 {
+    if refined_rows > total_rows || max_level > max_level_cap {
         return Err(invalid("cached HField summary is invalid"));
     }
     let value_count = nlon
@@ -154,7 +159,7 @@ struct HydroPlanRow {
     target_level: u8,
 }
 
-fn plan_rows(root: &JsonNode) -> io::Result<Vec<HydroPlanRow>> {
+fn plan_rows(root: &JsonNode, max_level_cap: u8) -> io::Result<Vec<HydroPlanRow>> {
     let object = root
         .as_object()
         .ok_or_else(|| invalid("hydro refinement plan root must be an object"))?;
@@ -180,10 +185,16 @@ fn plan_rows(root: &JsonNode) -> io::Result<Vec<HydroPlanRow>> {
                 "hydro refinement cells[{row_index}] is missing target_level"
             ))
         })?)?;
-        if target > 5 {
-            return Err(invalid(format!(
-                "hydro refinement cells[{row_index}] target_level {target} exceeds Method-C cap 5"
-            )));
+        if target > usize::from(max_level_cap) {
+            return Err(invalid(if max_level_cap == 5 {
+                format!(
+                    "hydro refinement cells[{row_index}] target_level {target} exceeds Method-C cap 5"
+                )
+            } else {
+                format!(
+                    "hydro refinement cells[{row_index}] target_level {target} exceeds backend cap {max_level_cap}"
+                )
+            }));
         }
         let cell_id = row
             .get("cell_id")
@@ -302,7 +313,20 @@ pub fn load_hydro_target_field(
     nlon: usize,
     nlat: usize,
 ) -> io::Result<HydroTargetField> {
-    load_hydro_target_field_in_domain(
+    load_hydro_target_field_with_cap(cells_geojson, target_levels_json, base_m, g, nlon, nlat, 5)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_hydro_target_field_with_cap(
+    cells_geojson: impl AsRef<Path>,
+    target_levels_json: impl AsRef<Path>,
+    base_m: f64,
+    g: f64,
+    nlon: usize,
+    nlat: usize,
+    max_level_cap: u8,
+) -> io::Result<HydroTargetField> {
+    load_hydro_target_field_in_domain_with_cap(
         cells_geojson,
         target_levels_json,
         base_m,
@@ -310,6 +334,7 @@ pub fn load_hydro_target_field(
         nlon,
         nlat,
         None,
+        max_level_cap,
     )
 }
 
@@ -323,12 +348,34 @@ pub fn load_hydro_target_field_in_domain(
     nlat: usize,
     domain: Option<&GridRegion>,
 ) -> io::Result<HydroTargetField> {
+    load_hydro_target_field_in_domain_with_cap(
+        cells_geojson,
+        target_levels_json,
+        base_m,
+        g,
+        nlon,
+        nlat,
+        domain,
+        5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_hydro_target_field_in_domain_with_cap(
+    cells_geojson: impl AsRef<Path>,
+    target_levels_json: impl AsRef<Path>,
+    base_m: f64,
+    g: f64,
+    nlon: usize,
+    nlat: usize,
+    domain: Option<&GridRegion>,
+    max_level_cap: u8,
+) -> io::Result<HydroTargetField> {
     if !base_m.is_finite() || base_m <= 0.0 {
         return Err(invalid(
             "hydro h-field base size must be positive and finite",
         ));
     }
-    let domain = domain.map(|domain| HfieldDomainMask::new(nlon, nlat, domain));
     let cells_geojson = cells_geojson.as_ref();
     let target_levels_json = target_levels_json.as_ref();
     let cells_text = read_text_maybe_gzip(cells_geojson)?;
@@ -349,7 +396,7 @@ pub fn load_hydro_target_field_in_domain(
     );
     if domain.is_none() {
         if let Ok(Some(bytes)) = cache.load(&cache_key) {
-            if let Ok(target) = decode_cached_target(&bytes, nlon, nlat) {
+            if let Ok(target) = decode_cached_target(&bytes, nlon, nlat, max_level_cap) {
                 return Ok(target);
             }
         }
@@ -361,7 +408,7 @@ pub fn load_hydro_target_field_in_domain(
         return Err(invalid("hydro target cell GeoJSON contains no features"));
     }
     let levels_root = JsonParser::new(&levels_text).parse()?;
-    let rows = plan_rows(&levels_root)?;
+    let rows = plan_rows(&levels_root, max_level_cap)?;
     let group_ids = groups
         .iter()
         .map(|group| group.cell_id.clone())
@@ -369,7 +416,12 @@ pub fn load_hydro_target_field_in_domain(
     let target_levels = levels_by_group_id(&rows, &group_ids)?;
 
     let mut field = HField::uniform(nlon, nlat, base_m)?;
-    let max_level = target_levels.iter().copied().max().unwrap_or(0);
+    if target_levels.iter().all(|&level| level == 0) {
+        return Err(invalid("hydro refinement plan requests no refined cells"));
+    }
+    let mask = domain.map(|region| HfieldDomainMask::new(nlon, nlat, region));
+    let in_domain = |lon, lat| domain.is_none_or(|region| region.contains(lon, lat));
+    let mut max_level = 0;
     let dlat_m = EARTH_RADIUS_METERS * (180.0 / nlat as f64).to_radians();
     let mut refined_rows = 0usize;
     let mut polygon_count = 0usize;
@@ -377,7 +429,6 @@ pub fn load_hydro_target_field_in_domain(
         if level == 0 {
             continue;
         }
-        refined_rows += 1;
         let feature = group.features[0];
         let geometry = feature
             .as_object()
@@ -396,6 +447,23 @@ pub fn load_hydro_target_field_in_domain(
             )));
         }
         let h_inside = base_m / 2f64.powi(i32::from(level));
+        // A finer overlapping target already satisfies this cell. Count coverage,
+        // not changes to field values.
+        let mut stamp = |region: &HRegion| {
+            let mut hit = false;
+            field.min_with_fn(|lon, lat| {
+                if mask.as_ref().is_none_or(|mask| mask.contains(lon, lat))
+                    && region.contains(lon, lat)
+                {
+                    hit = true;
+                    h_inside
+                } else {
+                    f64::INFINITY
+                }
+            });
+            hit
+        };
+        let mut sampled = false;
         for ring in &rings {
             let points = ring
                 .iter()
@@ -408,48 +476,55 @@ pub fn load_hydro_target_field_in_domain(
                     group.cell_id
                 ))
             })?;
-            field.min_with_fn(|lon, lat| {
-                if domain
-                    .as_ref()
-                    .is_none_or(|domain| domain.contains(lon, lat))
-                    && region.contains(lon, lat)
-                {
-                    h_inside
-                } else {
-                    f64::INFINITY
-                }
-            });
-            polygon_count += 1;
+            sampled |= stamp(&region);
         }
-        if let Some((lon, lat)) = feature_center(feature, &rings) {
+        let seed = |lon, lat, scale: f64| {
             let dlon_m = great_circle_distance_m(lon, lat, lon + 360.0 / nlon as f64, lat);
-            let seed_radius_m = 0.55 * dlon_m.hypot(dlat_m);
-            let seed = HRegion::Circle {
+            HRegion::Circle {
                 lon,
                 lat,
-                radius_m: seed_radius_m,
-            };
-            seed.validate().map_err(|error| {
+                radius_m: scale * dlon_m.hypot(dlat_m),
+            }
+        };
+        let center = feature_center(feature, &rings);
+        if let Some((lon, lat)) = center {
+            let circle = seed(lon, lat, 0.55);
+            circle.validate().map_err(|error| {
                 invalid(format!(
                     "hydro target cell {} has invalid centroid seed: {error}",
                     group.cell_id
                 ))
             })?;
-            field.min_with_fn(|sample_lon, sample_lat| {
-                if domain
-                    .as_ref()
-                    .is_none_or(|domain| domain.contains(sample_lon, sample_lat))
-                    && seed.contains(sample_lon, sample_lat)
-                {
-                    h_inside
-                } else {
-                    f64::INFINITY
-                }
-            });
+            if in_domain(lon, lat) {
+                sampled |= stamp(&circle);
+            }
         }
-    }
-    if refined_rows == 0 {
-        return Err(invalid("hydro refinement plan requests no refined cells"));
+        if !sampled {
+            // At a clipped edge the closest raster center may be outside the
+            // domain. Use the actual geometry to distinguish a missed target
+            // from an excluded one, then try at most one raster diagonal.
+            let anchor = center
+                .filter(|&(lon, lat)| in_domain(lon, lat))
+                .or_else(|| {
+                    rings
+                        .iter()
+                        .flatten()
+                        .map(|p| (p.x, p.y))
+                        .find(|&(lon, lat)| in_domain(lon, lat))
+                });
+            let Some((lon, lat)) = anchor else {
+                continue;
+            };
+            if !stamp(&seed(lon, lat, 1.0)) {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
+                    "CriterionNotCertifiable: hydro target cell {} at level {level} has no nearby in-domain sample on the {nlon}x{nlat} requirement raster",
+                    group.cell_id
+                )));
+            }
+        }
+        refined_rows += 1;
+        polygon_count += rings.len();
+        max_level = max_level.max(level);
     }
     field.limit_gradient(g)?;
     let target = HydroTargetField {
@@ -469,11 +544,18 @@ pub fn load_hydro_target_field_in_domain(
 }
 
 pub fn hydro_target_max_level(options: &HfieldRefineOptions) -> io::Result<usize> {
+    hydro_target_max_level_with_cap(options, 5)
+}
+
+pub fn hydro_target_max_level_with_cap(
+    options: &HfieldRefineOptions,
+    max_level_cap: u8,
+) -> io::Result<usize> {
     let Some((_, levels)) = options.hydro_target_paths() else {
         return Ok(0);
     };
     let root = JsonParser::new(&read_text_maybe_gzip(levels)?).parse()?;
-    Ok(plan_rows(&root)?
+    Ok(plan_rows(&root, max_level_cap)?
         .into_iter()
         .map(|row| usize::from(row.target_level))
         .max()
@@ -486,10 +568,20 @@ pub fn apply_hydro_target_to_field(
     base_m: f64,
     domain: Option<&GridRegion>,
 ) -> io::Result<Option<HydroTargetFieldSummary>> {
+    apply_hydro_target_to_field_with_cap(field, options, base_m, domain, 5)
+}
+
+pub fn apply_hydro_target_to_field_with_cap(
+    field: &mut HField,
+    options: &HfieldRefineOptions,
+    base_m: f64,
+    domain: Option<&GridRegion>,
+    max_level_cap: u8,
+) -> io::Result<Option<HydroTargetFieldSummary>> {
     let Some((cells, levels)) = options.hydro_target_paths() else {
         return Ok(None);
     };
-    let hydro = load_hydro_target_field_in_domain(
+    let hydro = load_hydro_target_field_in_domain_with_cap(
         cells,
         levels,
         base_m,
@@ -497,6 +589,7 @@ pub fn apply_hydro_target_to_field(
         options.nlon,
         options.nlat,
         domain,
+        max_level_cap,
     )?;
     field.min_with_field(&hydro.field)?;
     field.limit_gradient(options.g)?;
@@ -518,11 +611,12 @@ fn prefixed_target_source(
     cells_geojson: &Path,
     target_levels_json: &Path,
     prefix: &str,
+    max_level_cap: u8,
 ) -> io::Result<(Vec<JsonNode>, Vec<(String, u8)>)> {
     let cells_root = JsonParser::new(&read_text_maybe_gzip(cells_geojson)?).parse()?;
     let groups = hydro_cell_feature_groups(&cells_root)?;
     let levels_root = JsonParser::new(&read_text_maybe_gzip(target_levels_json)?).parse()?;
-    let rows = plan_rows(&levels_root)?;
+    let rows = plan_rows(&levels_root, max_level_cap)?;
     let group_ids = groups
         .iter()
         .map(|group| group.cell_id.clone())
@@ -555,9 +649,28 @@ pub fn combine_target_sources(
     second_levels: &Path,
     out_dir: &Path,
 ) -> io::Result<(PathBuf, PathBuf)> {
-    let (mut features, mut plan) = prefixed_target_source(first_cells, first_levels, "base")?;
+    combine_target_sources_with_cap(
+        first_cells,
+        first_levels,
+        second_cells,
+        second_levels,
+        out_dir,
+        5,
+    )
+}
+
+pub fn combine_target_sources_with_cap(
+    first_cells: &Path,
+    first_levels: &Path,
+    second_cells: &Path,
+    second_levels: &Path,
+    out_dir: &Path,
+    max_level_cap: u8,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let (mut features, mut plan) =
+        prefixed_target_source(first_cells, first_levels, "base", max_level_cap)?;
     let (second_features, second_plan) =
-        prefixed_target_source(second_cells, second_levels, "overlay")?;
+        prefixed_target_source(second_cells, second_levels, "overlay", max_level_cap)?;
     features.extend(second_features);
     plan.extend(second_plan);
     fs::create_dir_all(out_dir)?;
@@ -668,7 +781,80 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(target.summary.refined_rows, 0);
+        assert_eq!(target.summary.max_level, 0);
         assert_eq!(target.field.level_at(108.5, 22.5, 100_000.0, 2), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn regional_hydro_keeps_subcell_targets_at_the_domain_edge_or_fails_explicitly() {
+        let root = temp_path("regional_edge");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cells = root.join("cells.geojson");
+        let levels = root.join("levels.json");
+        fs::write(
+            &cells,
+            r#"{"type":"FeatureCollection","features":[
+              {"type":"Feature","properties":{"cell_id":"edge","center_lon":-83.23,"center_lat":32},"geometry":{"type":"Polygon","coordinates":[[[-83.235,31.995],[-83.225,31.995],[-83.225,32.005],[-83.235,32.005],[-83.235,31.995]]]}},
+              {"type":"Feature","properties":{"cell_id":"interior","center_lon":-50,"center_lat":20},"geometry":{"type":"Polygon","coordinates":[[[-51,19],[-49,19],[-49,21],[-51,21],[-51,19]]]}},
+              {"type":"Feature","properties":{"cell_id":"overlap","center_lon":-50,"center_lat":20},"geometry":{"type":"Polygon","coordinates":[[[-51,19],[-49,19],[-49,21],[-51,21],[-51,19]]]}}
+            ]}"#,
+        ).unwrap();
+        fs::write(
+            &levels,
+            r#"{"kind":"earthmesh_refinement_plan","cells":[{"cell_id":"edge","target_level":3},{"cell_id":"interior","target_level":2},{"cell_id":"overlap","target_level":1}]}"#,
+        ).unwrap();
+        let load = |west, east, nlon, nlat| {
+            let domain = GridRegion::Bbox {
+                west,
+                east,
+                south: 10.0,
+                north: 38.0,
+            };
+            load_hydro_target_field_in_domain(
+                &cells,
+                &levels,
+                1_000_000.0,
+                0.2,
+                nlon,
+                nlat,
+                Some(&domain),
+            )
+        };
+        for (west, nlon, nlat) in [(-83.24, 720, 360), (-83.26, 720, 360), (-85.0, 18, 9)] {
+            let target = load(west, -20.0, nlon, nlat).unwrap();
+            assert_eq!(target.summary.refined_rows, 3);
+            assert_eq!(
+                target
+                    .field
+                    .level_map(1_000_000.0, 5)
+                    .unwrap()
+                    .into_iter()
+                    .max(),
+                Some(3)
+            );
+        }
+        // The nearby seed of a truly excluded cell must not cross the boundary.
+        let outside = load(-83.22, -20.0, 720, 360).unwrap();
+        assert_eq!(outside.summary.refined_rows, 2);
+        assert_eq!(outside.summary.max_level, 2);
+        assert_eq!(
+            outside
+                .field
+                .level_map(1_000_000.0, 5)
+                .unwrap()
+                .into_iter()
+                .max(),
+            Some(2)
+        );
+        // The domain still contains the target, but has no raster centers.
+        let err = load(-83.24, -83.20, 720, 360).unwrap_err();
+        assert!(
+            err.to_string().contains("CriterionNotCertifiable") && err.to_string().contains("edge"),
+            "{err}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -939,6 +1125,43 @@ mod tests {
         assert_eq!(target.summary.refined_rows, 2);
         assert_eq!(target.field.level_at(0.0, 0.0, 1_000_000.0, 5), 2);
         assert_eq!(target.field.level_at(100.0, 0.0, 1_000_000.0, 5), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn level_six_hydro_target_passes_under_cvsm_cap_and_cache_hit() {
+        let root = std::env::temp_dir().join(format!(
+            "earthmesh_hydro_adapter_l6_cap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cells = root.join("cells.geojson");
+        let levels = root.join("levels.json");
+        fs::write(
+            &cells,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"cell_id":"1"},"geometry":{"type":"Polygon","coordinates":[[[-2,-2],[2,-2],[2,2],[-2,2],[-2,-2]]]}}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            &levels,
+            r#"{"kind":"earthmesh_refinement_plan","total_cells":1,"cells":[{"cell_id":"1","target_level":6}]}"#,
+        )
+        .unwrap();
+
+        let err = load_hydro_target_field(&cells, &levels, 1_000_000.0, 0.2, 36, 18).unwrap_err();
+        assert!(err.to_string().contains("Method-C cap 5"), "{err}");
+
+        let first =
+            load_hydro_target_field_with_cap(&cells, &levels, 1_000_000.0, 0.2, 36, 18, 8).unwrap();
+        assert_eq!(first.summary.max_level, 6);
+        assert!(!first.summary.cache_hit);
+
+        let second =
+            load_hydro_target_field_with_cap(&cells, &levels, 1_000_000.0, 0.2, 36, 18, 8).unwrap();
+        assert_eq!(second.summary.max_level, 6);
+        assert!(second.summary.cache_hit);
+
         let _ = fs::remove_dir_all(root);
     }
 }

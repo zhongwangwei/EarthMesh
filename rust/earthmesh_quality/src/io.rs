@@ -536,6 +536,16 @@ pub fn to_summary_csv(r: &MeshQualityReport) -> String {
         ),
         (
             "geometry",
+            "negative_area_cell_count",
+            g.negative_area_cell_count as f64,
+        ),
+        (
+            "geometry",
+            "non_finite_cell_count",
+            g.non_finite_cell_count as f64,
+        ),
+        (
+            "geometry",
             "self_intersection_count",
             g.self_intersection_count as f64,
         ),
@@ -665,6 +675,41 @@ pub fn to_summary_csv(r: &MeshQualityReport) -> String {
             "transition_continuity_warning_count",
             t.transition_continuity_warning_count as f64,
         ),
+        (
+            "operators",
+            "interior_cell_count",
+            r.operators.interior_cell_count as f64,
+        ),
+        (
+            "operators",
+            "interior_edge_count",
+            r.operators.interior_edge_count as f64,
+        ),
+        (
+            "operators",
+            "edge_midpoint_skewness_max",
+            r.operators.edge_midpoint_skewness.max,
+        ),
+        (
+            "operators",
+            "circumcenter_barycenter_offset_max",
+            r.operators.circumcenter_barycenter_offset.max,
+        ),
+        (
+            "operators",
+            "centroid_offset_max",
+            r.operators.centroid_offset.max,
+        ),
+        (
+            "operators",
+            "harmonic_laplacian_y22_l2",
+            r.operators.harmonic_laplacian_y22_l2,
+        ),
+        (
+            "operators",
+            "harmonic_laplacian_y22_linf",
+            r.operators.harmonic_laplacian_y22_linf,
+        ),
     ];
     for (cat, metric, value) in rows {
         s.push_str(&format!("{cat},{metric},{},\n", num(value)));
@@ -762,6 +807,33 @@ pub fn to_summary_csv(r: &MeshQualityReport) -> String {
         ] {
             s.push_str(&format!("hfield,{metric},{value},\n"));
         }
+    }
+    if let Some(adaptive) = &r.adaptive {
+        s.push_str(&format!(
+            "adaptive,enabled,{},\n",
+            if adaptive.enabled { 1 } else { 0 }
+        ));
+        s.push_str(&format!(
+            "adaptive,max_level,{},\n",
+            opt_u32_json(adaptive.max_level)
+        ));
+        s.push_str(&format!("adaptive,pass_count,{},\n", adaptive.pass_count));
+        s.push_str(&format!(
+            "adaptive,deepest_level,{},\n",
+            opt_u32_json(adaptive.deepest_level)
+        ));
+        s.push_str(&format!(
+            "adaptive,target_actual_mismatch_count,{},\n",
+            adaptive.target_actual_mismatch_count
+        ));
+        s.push_str(&format!(
+            "adaptive,max_adjacent_target_level_jump,{},\n",
+            adaptive.max_adjacent_target_level_jump
+        ));
+        s.push_str(&format!(
+            "adaptive,max_adjacent_actual_level_jump,{},\n",
+            adaptive.max_adjacent_actual_level_jump
+        ));
     }
     s.push_str(&format!("summary,cell_view,,{}\n", r.cell_view));
     s.push_str(&format!("summary,verdict,,{}\n", r.verdict.as_str()));
@@ -949,6 +1021,10 @@ pub fn to_report_md(r: &MeshQualityReport) -> String {
         "- zero-area: {} · self-intersect: {} · invalid: {}\n\n",
         g.zero_area_cell_count, g.self_intersection_count, g.invalid_polygon_count
     ));
+    s.push_str(&format!(
+        "- negative area cells: {} · non-finite cells: {}\n",
+        g.negative_area_cell_count, g.non_finite_cell_count
+    ));
     s.push_str("## Topology\n\n");
     s.push_str(&format!(
         "- invalid vertex idx: {} · invalid cell idx: {} · duplicate edges: {} · dangling edges: {} · boundary edges: {}\n",
@@ -974,6 +1050,10 @@ pub fn to_report_md(r: &MeshQualityReport) -> String {
             .unwrap_or_else(|| "n/a".into()),
         t.connected_component_count,
         t.non_manifold_vertex_fan_count
+    ));
+    s.push_str(&format!(
+        "- boundary loops: {} · boundary vertex degree violations: {}\n",
+        t.boundary_loop_count, t.boundary_vertex_degree_violation_count
     ));
     s.push_str(&format!(
         "- cell sides: triangles {} · quads {} · pentagons {} · hexagons {} · heptagons {} · other {}\n",
@@ -1080,6 +1160,29 @@ pub fn to_report_md(r: &MeshQualityReport) -> String {
         s.push_str(&format!(
             "- adjacent actual level jump max: {} · >1 count: {}\n",
             hfield.max_adjacent_actual_level_jump, hfield.actual_level_jump_gt_one_count
+        ));
+    }
+    if let Some(adaptive) = &r.adaptive {
+        s.push_str("\n## Adaptive Diagnostics\n\n");
+        s.push_str(&format!(
+            "- enabled: {} · passes: {} · deepest level: {}\n",
+            adaptive.enabled,
+            adaptive.pass_count,
+            adaptive
+                .deepest_level
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".into())
+        ));
+        s.push_str(&format!(
+            "- target/actual mismatch: {} (target>actual {}, actual>target {}, max delta {})\n",
+            adaptive.target_actual_mismatch_count,
+            adaptive.target_above_actual_count,
+            adaptive.actual_above_target_count,
+            adaptive.max_target_actual_delta
+        ));
+        s.push_str(&format!(
+            "- adjacent level jumps (target / actual max): {} / {}\n",
+            adaptive.max_adjacent_target_level_jump, adaptive.max_adjacent_actual_level_jump
         ));
     }
     if !r.topology_issues.is_empty() {

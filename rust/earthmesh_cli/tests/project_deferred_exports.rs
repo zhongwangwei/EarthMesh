@@ -287,7 +287,10 @@ fn project_hfield_block_keeps_diagnostics_without_model_artifacts() {
     assert!(!manifest["warnings"].as_array().unwrap().is_empty());
     assert!(!paths.iter().any(|p| {
         let name = p.file_name().unwrap().to_string_lossy();
-        name.starts_with("MPASOUT_") || name == "mesh.nc4" || name == "mesh.nc" || name == "graph.info"
+        name.starts_with("MPASOUT_")
+            || name == "mesh.nc4"
+            || name == "mesh.nc"
+            || name == "graph.info"
     }));
     fs::remove_dir_all(root).unwrap();
 }

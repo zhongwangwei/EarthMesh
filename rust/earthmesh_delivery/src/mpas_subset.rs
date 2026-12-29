@@ -140,33 +140,45 @@ fn remap_i32_pairs_par(src: &[[i32; 2]], kept: &[usize], map: &[usize]) -> Vec<[
 fn remap_edges_and_weights_par(
     src_edges: &[Vec<i32>],
     src_weights: &[Vec<f64>],
+    remapped_cells_on_edge: &[[i32; 2]],
     kept: &[usize],
     new_edge: &[usize],
-) -> (Vec<Vec<i32>>, Vec<Vec<f64>>) {
+) -> (Vec<i32>, Vec<Vec<i32>>, Vec<Vec<f64>>) {
+    let mut n_edges_on_edge = Vec::with_capacity(kept.len() + 1);
     let mut edges_on_edge = Vec::with_capacity(kept.len() + 1);
     let mut weights_on_edge = Vec::with_capacity(kept.len() + 1);
+    n_edges_on_edge.push(0);
     edges_on_edge.push(src_edges[0].clone());
     weights_on_edge.push(src_weights[0].clone());
-    let pairs: Vec<(Vec<i32>, Vec<f64>)> = kept
+    let triples: Vec<(i32, Vec<i32>, Vec<f64>)> = kept
         .par_iter()
-        .map(|&e| {
-            let eoe: Vec<i32> = src_edges[e]
-                .iter()
-                .map(|&x| remap_id(x, new_edge))
-                .collect();
-            let woe: Vec<f64> = src_weights[e]
-                .iter()
-                .zip(eoe.iter())
-                .map(|(&w, &edge)| if edge == 0 { 0.0 } else { w })
-                .collect();
-            (eoe, woe)
+        .enumerate()
+        .map(|(idx, &e)| {
+            let width = src_edges[e].len();
+            let coe = remapped_cells_on_edge[idx + 1];
+            if coe[0] == 0 || coe[1] == 0 {
+                return (0, vec![0; width], vec![0.0; width]);
+            }
+            let mut eoe = vec![0i32; width];
+            let mut woe = vec![0.0f64; width];
+            let mut count = 0usize;
+            for (&raw_edge, &w) in src_edges[e].iter().zip(src_weights[e].iter()) {
+                let mapped = remap_id(raw_edge, new_edge);
+                if mapped != 0 {
+                    eoe[count] = mapped;
+                    woe[count] = w;
+                    count += 1;
+                }
+            }
+            (count as i32, eoe, woe)
         })
         .collect();
-    for (eoe, woe) in pairs {
+    for (ne, eoe, woe) in triples {
+        n_edges_on_edge.push(ne);
         edges_on_edge.push(eoe);
         weights_on_edge.push(woe);
     }
-    (edges_on_edge, weights_on_edge)
+    (n_edges_on_edge, edges_on_edge, weights_on_edge)
 }
 
 /// Preserve the supplied physical cell order while reindexing regional connectivity.
@@ -181,9 +193,12 @@ pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io:
         cells,
     )?;
 
-    let (edges_on_edge, weights_on_edge) = remap_edges_and_weights_par(
+    let cells_on_edge =
+        remap_i32_pairs_par(&global.cells_on_edge, &maps.kept_edges, &maps.new_cell);
+    let (n_edges_on_edge, edges_on_edge, weights_on_edge) = remap_edges_and_weights_par(
         &global.edges_on_edge,
         &global.weights_on_edge,
+        &cells_on_edge,
         &maps.kept_edges,
         &maps.new_edge,
     );
@@ -222,13 +237,13 @@ pub fn subset_mpas_mesh_in_cell_order(global: &MpasMesh, cells: &[usize]) -> io:
             &maps.kept_vertices,
             &maps.new_edge,
         ),
-        cells_on_edge: remap_i32_pairs_par(&global.cells_on_edge, &maps.kept_edges, &maps.new_cell),
+        cells_on_edge,
         vertices_on_edge: remap_i32_pairs_par(
             &global.vertices_on_edge,
             &maps.kept_edges,
             &maps.new_vertex,
         ),
-        n_edges_on_edge: gather_i32_par(&global.n_edges_on_edge, &maps.kept_edges),
+        n_edges_on_edge,
         edges_on_edge,
         area_cell: gather_f64_par(&global.area_cell, &maps.kept_cells),
         area_triangle: gather_f64_par(&global.area_triangle, &maps.kept_vertices),
@@ -299,14 +314,18 @@ pub(crate) fn subset_mpas_mesh_in_cell_order_owned(
         error_segment: g_error_segment,
     } = global;
 
-    let (edges_on_edge, weights_on_edge) = remap_edges_and_weights_par(
+    let cells_on_edge = remap_i32_pairs_par(&g_cells_on_edge, &maps.kept_edges, &maps.new_cell);
+    drop(g_cells_on_edge);
+    let (n_edges_on_edge, edges_on_edge, weights_on_edge) = remap_edges_and_weights_par(
         &g_edges_on_edge,
         &g_weights_on_edge,
+        &cells_on_edge,
         &maps.kept_edges,
         &maps.new_edge,
     );
     drop(g_edges_on_edge);
     drop(g_weights_on_edge);
+    drop(g_n_edges_on_edge);
 
     let cells_on_cell = remap_i32_rows_par(&g_cells_on_cell, &maps.kept_cells, &maps.new_cell);
     drop(g_cells_on_cell);
@@ -321,8 +340,6 @@ pub(crate) fn subset_mpas_mesh_in_cell_order_owned(
     let edges_on_vertex =
         remap_i32_rows_par(&g_edges_on_vertex, &maps.kept_vertices, &maps.new_edge);
     drop(g_edges_on_vertex);
-    let cells_on_edge = remap_i32_pairs_par(&g_cells_on_edge, &maps.kept_edges, &maps.new_cell);
-    drop(g_cells_on_edge);
     let vertices_on_edge =
         remap_i32_pairs_par(&g_vertices_on_edge, &maps.kept_edges, &maps.new_vertex);
     drop(g_vertices_on_edge);
@@ -365,8 +382,7 @@ pub(crate) fn subset_mpas_mesh_in_cell_order_owned(
 
     let n_edges_on_cell = gather_i32_par(&g_n_edges_on_cell, &maps.kept_cells);
     drop(g_n_edges_on_cell);
-    let n_edges_on_edge = gather_i32_par(&g_n_edges_on_edge, &maps.kept_edges);
-    drop(g_n_edges_on_edge);
+
     let area_cell = gather_f64_par(&g_area_cell, &maps.kept_cells);
     drop(g_area_cell);
     let area_triangle = gather_f64_par(&g_area_triangle, &maps.kept_vertices);

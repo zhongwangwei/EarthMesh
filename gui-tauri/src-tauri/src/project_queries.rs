@@ -7,7 +7,7 @@ use crate::dto::{
 use earthmesh_project::{
     criterion_catalog, default_mask_sea_ratio, threshold_criterion_catalog, CloseMaskFormat,
     DomainConfig, HfieldRefinementRecipe, HydroCoastConfig, MeshDomainKind, MeshIntentPreset,
-    ProjectConfig, ProjectLayerRole, RegionShape, ResolutionSpec,
+    ProjectConfig, ProjectLayerRole, QualityPolicy, RegionShape, ResolutionSpec,
     DEFAULT_ATMOSPHERE_REFINE_SPRING_ITERATIONS, DEFAULT_LANDCOVER_CLASS_THRESHOLD,
     DEFAULT_MIN_ANGLE_DEG, DEFAULT_SEA_RATIO_THRESHOLD, DEFAULT_SURFACE_REFINE_SPRING_ITERATIONS,
     INTENT_PRESETS, KM_PER_DEGREE_EQUATOR, LANDCOVER_CRITERION_ID, METHOD_C_MAX_AUTO_REFINE_LEVEL,
@@ -335,7 +335,16 @@ pub(crate) fn project_summary(yaml: String) -> Result<ProjectSummary, String> {
         nxp,
         approx_km,
         approx_degree,
-        effective_nxp: cfg.try_lower()?.mkgrd.nxp,
+        effective_nxp: match cfg.try_lower() {
+            Ok(lowered) => lowered.mkgrd.nxp,
+            Err(_) if cfg.quality.quality_policy == QualityPolicy::DomainExport => {
+                let mut fallback = cfg.clone();
+                fallback.quality.quality_policy = QualityPolicy::Legacy;
+                fallback.quality.spatial_quality_domain = None;
+                fallback.try_lower()?.mkgrd.nxp
+            }
+            Err(err) => return Err(err),
+        },
         bbox,
         circle,
         watershed_path,

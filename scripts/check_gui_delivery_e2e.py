@@ -60,6 +60,7 @@ def main():
                 card = page.locator("#deliveryCard")
                 assert report["target"]["model_format"] in card.inner_text()
                 assert report["final_quality"]["verdict"].upper() in card.inner_text()
+                assert page.locator("#qualityVerdictBadge").inner_text() == report["final_quality"]["verdict"].upper()
                 expected = ("仅生成通用网格" if language else "Native mesh only") if report["model_delivery_status"] == "native_only" else ("模型文件已交付" if language else "Model files delivered")
                 assert expected in card.inner_text()
                 card.locator("summary").click()
@@ -74,15 +75,16 @@ def main():
                 card.locator("summary").click()
                 card.scroll_into_view_if_needed()
                 page.screenshot(path=str(source.parent / f"{case['name']}-{language}.png"))
-            assert page.evaluate("window.__calls.some(c=>c.command==='mesh_quality' && c.args.gridfile===window.__case.result.gridfile)")
+            assert not page.evaluate("window.__calls.some(c=>c.command==='mesh_quality')")
             page.locator('#liveTabs button[data-pane="map"]').click()
             page.wait_for_function("document.getElementById('mapsvg')._olmap?._meshSource.getFeatures().length>0")
             cell_ids = page.evaluate("() => {const map=document.getElementById('mapsvg')._olmap;setOlBasemap(map,'none');map.renderSync();return [...new Set(map._meshSource.getFeatures().map(f=>f.get('cell_id')))];}")
             assert set(cell_ids) == {feature["properties"]["cell_id"] for feature in case["preview"]["features"]}
             page.locator("#mapsvg").screenshot(path=str(source.parent / f"{case['name']}-map.png"))
-        # A previous TRI run must never replace the newer HEX run's analysis.
+        # A legacy TRI recheck must never replace a newer HEX delivery.
         for outcome in ("resolve", "reject"):
-            old = next(c for c in records["cases"] if c["name"] == "land_tri")
+            old = json.loads(json.dumps(next(c for c in records["cases"] if c["name"] == "land_tri")))
+            old["result"]["delivery"] = None
             current = next(c for c in records["cases"] if c["name"] == "atmosphere")
             page.evaluate("c=>{window.__case=c;window.__delayQuality=true;window.__pendingQuality=null;}", old)
             page.locator("#runBtn").click()
@@ -124,6 +126,7 @@ def main():
             text = page.locator("#deliveryCard").inner_text()
             if state == "legacy":
                 assert "unconfirmed" in text and page.locator("#deliveryCard button").count() == 0
+                assert page.evaluate("window.__calls.some(c=>c.command==='mesh_quality' && c.args.gridfile===window.__case.result.gridfile)")
             elif state == "failed":
                 assert "Run failed" in text and "Model files delivered" not in text
                 assert not page.evaluate("window.__calls.some(c=>c.command==='mesh_quality')")

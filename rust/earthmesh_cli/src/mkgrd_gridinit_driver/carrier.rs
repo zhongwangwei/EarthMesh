@@ -86,25 +86,26 @@ pub(crate) fn generate_gridinit_carrier(
         let runtime_state = Some(earthmesh_runtime_state_from_compact_mesh(config, &mesh)?);
         (gridfile, runtime_state)
     } else {
-        let model_default_obj = earthmesh_project::ModelFormat::parse_str(config.output_format.trim())
-            .map(|fmt| match fmt.spec().uniform_objective {
-                earthmesh_project::UniformMeshObjective::Balanced => {
-                    earthmesh_mesh::UniformMeshObjective::Balanced
-                }
-                earthmesh_project::UniformMeshObjective::Centroidal => {
-                    earthmesh_mesh::UniformMeshObjective::Centroidal
-                }
-                earthmesh_project::UniformMeshObjective::DualOrthogonal => {
-                    earthmesh_mesh::UniformMeshObjective::DualOrthogonal
-                }
-                earthmesh_project::UniformMeshObjective::HarmonicDualOrthogonal => {
-                    earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal
-                }
-                earthmesh_project::UniformMeshObjective::SpringDynamics => {
-                    earthmesh_mesh::UniformMeshObjective::SpringDynamics
-                }
-            })
-            .unwrap_or(earthmesh_mesh::UniformMeshObjective::Balanced);
+        let model_default_obj =
+            earthmesh_project::ModelFormat::parse_str(config.output_format.trim())
+                .map(|fmt| match fmt.spec().uniform_objective {
+                    earthmesh_project::UniformMeshObjective::Balanced => {
+                        earthmesh_mesh::UniformMeshObjective::Balanced
+                    }
+                    earthmesh_project::UniformMeshObjective::Centroidal => {
+                        earthmesh_mesh::UniformMeshObjective::Centroidal
+                    }
+                    earthmesh_project::UniformMeshObjective::DualOrthogonal => {
+                        earthmesh_mesh::UniformMeshObjective::DualOrthogonal
+                    }
+                    earthmesh_project::UniformMeshObjective::HarmonicDualOrthogonal => {
+                        earthmesh_mesh::UniformMeshObjective::HarmonicDualOrthogonal
+                    }
+                    earthmesh_project::UniformMeshObjective::SpringDynamics => {
+                        earthmesh_mesh::UniformMeshObjective::SpringDynamics
+                    }
+                })
+                .unwrap_or(earthmesh_mesh::UniformMeshObjective::Balanced);
         let objective = std::env::var("EARTHMESH_UNIFORM_OPTIMIZER")
             .ok()
             .and_then(|raw| earthmesh_mesh::UniformMeshObjective::from_env_str(&raw))

@@ -1,4 +1,6 @@
 mod support;
+#[path = "support/triangles.rs"]
+mod triangles;
 
 use earthmesh_project::{
     CertifiedDeliveryMode, CertifiedMode, DomainConfig, MeshCellKind, MeshDomainKind,
@@ -792,36 +794,42 @@ fn project_icon_regional_tri_delivers_selected_native_triangles_with_parent_geom
 #[test]
 fn project_icon_split_regional_land_keeps_native_grid_only() {
     let root = root("split_regional_land");
-    let mut global = icon_project(MeshCellKind::Tri, DomainConfig::Global, 6);
-    global.refinement.enabled = true;
-    global.refinement.backend = RefinementBackend::Certified;
-    global.refinement.certified.mode = CertifiedMode::SafeMotherOnly;
-    global.refinement.certified.delivery = CertifiedDeliveryMode::Tri;
-    global.refinement.max_passes = 1;
-    global.refinement.specified_bbox = Some(SpecifiedBboxRefinement {
+    let mut regional = icon_project(
+        MeshCellKind::Tri,
+        DomainConfig::Regional {
+            shape: RegionShape::Bbox {
+                w: 60.0,
+                e: 140.0,
+                s: -40.0,
+                n: 40.0,
+            },
+            sea_ratio: None,
+        },
+        6,
+    );
+    regional.refinement.enabled = true;
+    regional.refinement.backend = RefinementBackend::Certified;
+    regional.refinement.certified.mode = CertifiedMode::SafeMotherOnly;
+    regional.refinement.certified.delivery = CertifiedDeliveryMode::Tri;
+    regional.refinement.max_passes = 1;
+    regional.refinement.specified_bbox = Some(SpecifiedBboxRefinement {
         w: 110.0,
         e: 150.0,
         s: 10.0,
         n: 40.0,
     });
-    let global_run = run_project(&root, &global, "global");
-    let global_stdout = String::from_utf8_lossy(&global_run.stdout);
-    let global_stderr = String::from_utf8_lossy(&global_run.stderr);
+    let unmasked = run_project(&root, &regional, "unmasked");
+    let stdout = String::from_utf8_lossy(&unmasked.stdout);
     assert!(
-        global_run.status.success(),
-        "{global_stdout}\n{global_stderr}"
+        unmasked.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&unmasked.stderr)
     );
-    let global_mesh = earthmesh_cli::unstructured_mesh_io::read_unstructured_mesh_netcdf(
-        Path::new(field(&global_stdout, "project_final_gridfile=")),
-    )
+    let reference = earthmesh_cli::unstructured_mesh_io::read_unstructured_mesh_netcdf(Path::new(
+        field(&stdout, "project_final_gridfile="),
+    ))
     .unwrap();
-    assert_eq!(
-        global_mesh.m_to_w[2]
-            .iter()
-            .filter(|corner| global_mesh.m_to_w[4].contains(corner))
-            .count(),
-        1
-    );
+    let rows = triangles::vertex_touching_pair(&reference.m_to_w);
 
     let landtype = root.join("landtype.nc");
     let mut file = earthmesh_cli::create_netcdf_quiet(&landtype).unwrap();
@@ -834,8 +842,8 @@ fn project_icon_split_regional_land_keeps_native_grid_only() {
     file.close().unwrap();
     let mut file = netcdf::append(&landtype).unwrap();
     let mut variable = file.variable_mut("landtype").unwrap();
-    for &row in &[2, 4] {
-        let center = global_mesh.m_points[row];
+    for row in rows {
+        let center = reference.m_points[row];
         let lon = ((center.lon + 180.0) * 120.0)
             .floor()
             .rem_euclid(360.0 * 120.0) as usize;
@@ -846,17 +854,7 @@ fn project_icon_split_regional_land_keeps_native_grid_only() {
     }
     file.close().unwrap();
 
-    let mut regional = global;
     regional.target.kind = MeshDomainKind::Land;
-    regional.domain = DomainConfig::Regional {
-        shape: RegionShape::Bbox {
-            w: 60.0,
-            e: 140.0,
-            s: -40.0,
-            n: 40.0,
-        },
-        sea_ratio: None,
-    };
     regional.data_layers = vec![ProjectDataLayer {
         id: "landtype".into(),
         role: ProjectLayerRole::LandType,

@@ -166,21 +166,41 @@ fn run_refinement_adapter_with_controls(
     config.mode_file = initial_gridfile.display().to_string();
     config.mode_file_description = "EarthMesh".to_string();
     let configured_backend = config.refine_backend.trim().to_ascii_lowercase();
+    let is_cvsm = configured_backend == "cvsm";
     let backend_conflict = !configured_backend.is_empty()
         && configured_backend != "method_c"
         && (require_configured_method_c
-            || config.refine
-            || matches!(
-                configured_backend.as_str(),
-                "stretch" | "icon_nest" | "certified"
-            ));
+            || (!is_cvsm
+                && (config.refine
+                    || matches!(
+                        configured_backend.as_str(),
+                        "stretch" | "icon_nest" | "certified"
+                    ))));
     if backend_conflict {
         return Err(invalid(format!(
             "local quality/hydro refinement adapter requires method_c backend; refusing to switch configured backend '{configured_backend}'"
         )));
     }
-    config.refine_backend = "method_c".to_string();
-    config.refine = true;
+    let cvsm_block = if is_cvsm {
+        let cvsm_opts = crate::certified_options::read_cvsm_options(&source)?;
+        if cvsm_opts.uniform_only {
+            return Err(invalid(
+                "hydro refinement adapter cannot refine a uniform_only CVSM project",
+            ));
+        }
+        config.refine_backend = "cvsm".to_string();
+        config.refine = true;
+        config.mode_file = "none".to_string();
+        config.mode_file_description = "none".to_string();
+        Some((
+            cvsm_opts.maximum_level.clamp(1, 20),
+            crate::certified_options::format_cvsm_namelist_section(&cvsm_opts),
+        ))
+    } else {
+        config.refine_backend = "method_c".to_string();
+        config.refine = true;
+        None
+    };
     if config.mode_grid.trim() != "tri" {
         refine.is_transition = true;
     }
@@ -196,8 +216,14 @@ fn run_refinement_adapter_with_controls(
     let source_g = old_hfield.as_ref().map_or(0.2, |options| options.g);
     let g = hfield_g_cap.map_or(source_g, |cap| source_g.min(cap));
     let base_m = old_hfield.as_ref().and_then(|options| options.base_m);
-    let nlon = old_hfield.as_ref().map_or(720, |options| options.nlon);
-    let nlat = old_hfield.as_ref().map_or(360, |options| options.nlat);
+    let effective_base_m = base_m.unwrap_or_else(|| {
+        2.0 * std::f64::consts::PI * EARTH_RADIUS_METERS / (5.0 * f64::from(config.nxp))
+    });
+    let explicit_raster_shape = old_hfield
+        .as_ref()
+        .is_some_and(|options| options.explicit_raster_shape);
+    let mut nlon = old_hfield.as_ref().map_or(720, |options| options.nlon);
+    let mut nlat = old_hfield.as_ref().map_or(360, |options| options.nlat);
     let origin_lines = old_hfield
         .as_ref()
         .and_then(|options| options.geographic_origin)
@@ -205,6 +231,8 @@ fn run_refinement_adapter_with_controls(
             format!("  NL%hfield_origin_lon = {lon}\n  NL%hfield_origin_lat = {lat}\n")
         })
         .unwrap_or_default();
+    let max_cap = cvsm_block.as_ref().map_or(5usize, |(ml, _)| *ml);
+    let max_cap_u8 = max_cap.clamp(1, 20) as u8;
     let mut cells_geojson = fs::canonicalize(cells_geojson.as_ref())?;
     let mut target_levels_json = fs::canonicalize(target_levels_json.as_ref())?;
     if let Some((old_cells, old_levels)) = old_hfield
@@ -216,7 +244,7 @@ fn run_refinement_adapter_with_controls(
         if (old_cells.as_path(), old_levels.as_path())
             != (cells_geojson.as_path(), target_levels_json.as_path())
         {
-            (cells_geojson, target_levels_json) = combine_target_sources(
+            (cells_geojson, target_levels_json) = combine_target_sources_with_cap(
                 &old_cells,
                 &old_levels,
                 &cells_geojson,
@@ -225,48 +253,74 @@ fn run_refinement_adapter_with_controls(
                     .parent()
                     .unwrap_or_else(|| Path::new("."))
                     .join("composed_hfield_inputs"),
+                max_cap_u8,
             )?;
             cells_geojson = fs::canonicalize(cells_geojson)?;
             target_levels_json = fs::canonicalize(target_levels_json)?;
         }
     }
-    let target = load_hydro_target_field(
+    let engine_max_level = |level: usize| {
+        level
+            .max(
+                old_hfield
+                    .as_ref()
+                    .and_then(|options| options.max_level)
+                    .unwrap_or(0),
+            )
+            .max(refine.max_iter_spc.max(0) as usize)
+            .max(refine.max_iter_cal.max(0) as usize)
+            .clamp(1, max_cap)
+    };
+    if is_cvsm && !explicit_raster_shape {
+        // Pick the final shape from the composed plan before rasterizing any cells.
+        let inputs = HfieldRefineOptions {
+            target_cells_geojson: Some(cells_geojson.display().to_string()),
+            target_levels_json: Some(target_levels_json.display().to_string()),
+            ..Default::default()
+        };
+        let level = hydro_target_max_level_with_cap(&inputs, max_cap_u8)?;
+        (nlon, nlat) = crate::hfield_refine::default_cvsm_hfield_shape(
+            effective_base_m,
+            engine_max_level(level),
+        );
+    }
+    let target = load_hydro_target_field_with_cap(
         &cells_geojson,
         &target_levels_json,
-        base_m.unwrap_or_else(|| {
-            2.0 * std::f64::consts::PI * EARTH_RADIUS_METERS / (5.0 * f64::from(config.nxp))
-        }),
+        effective_base_m,
         g,
         nlon,
         nlat,
-    )?;
-    let engine_max_level = usize::from(target.summary.max_level)
-        .max(
-            old_hfield
-                .as_ref()
-                .and_then(|options| options.max_level)
-                .unwrap_or(0),
-        )
-        .max(refine.max_iter_spc.max(0) as usize)
-        .max(refine.max_iter_cal.max(0) as usize)
-        .clamp(1, 5);
+        max_cap_u8,
+    )?
+    .summary;
+    let engine_max_level = engine_max_level(usize::from(target.max_level));
     let base_line = base_m
         .map(|value| format!("  NL%hfield_base_m = {value}\n"))
         .unwrap_or_default();
+    let shape_lines = if explicit_raster_shape || !is_cvsm {
+        format!("  NL%hfield_nlon = {nlon}\n  NL%hfield_nlat = {nlat}\n")
+    } else {
+        String::new()
+    };
     let hfield = format!(
-        "&hfield\n  NL%hfield_on = .true.\n  NL%hfield_g = {g}\n  NL%hfield_max_level = {}\n{base_line}{origin_lines}  NL%hfield_nlon = {nlon}\n  NL%hfield_nlat = {nlat}\n  NL%hfield_target_cells_geojson = {}\n  NL%hfield_target_levels_json = {}\n/\n",
+        "&hfield\n  NL%hfield_on = .true.\n  NL%hfield_g = {g}\n  NL%hfield_max_level = {}\n{base_line}{origin_lines}{shape_lines}  NL%hfield_target_cells_geojson = {}\n  NL%hfield_target_levels_json = {}\n/\n",
         engine_max_level,
         quote_path(&cells_geojson)?,
         quote_path(&target_levels_json)?,
     );
+    let cvsm_section = cvsm_block
+        .map(|(_, s)| format!("\n{s}\n"))
+        .unwrap_or_default();
     // Target levels are absolute, so replaying realized sources is idempotent.
     // Keeping them enabled also covers cells moved across an original target
     // boundary by the repair pass's spring relaxation.
     let text = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}{}",
         config.to_mkgrd_namelist(),
         refine.to_mkrefine_namelist(),
-        hfield
+        hfield,
+        cvsm_section,
     );
     crate::ensure_parent_dir(adapter_namelist)?;
     fs::write(adapter_namelist, text)?;
@@ -278,7 +332,7 @@ fn run_refinement_adapter_with_controls(
     )?;
     Ok(HydroRefinementAdapterReport {
         adapter_namelist: adapter_namelist.to_path_buf(),
-        target: target.summary,
+        target,
         pipeline,
     })
 }
@@ -340,7 +394,7 @@ mod tests {
         let levels = root.join("levels.json");
         std::fs::write(&levels, b"{}").unwrap();
 
-        for backend in ["stretch", "icon_nest"] {
+        for backend in ["stretch", "icon_nest", "cvsm"] {
             let nml = root.join(format!("{backend}.nml"));
             let cfg = EarthmeshConfig {
                 experiment_name: format!("test_{backend}"),
@@ -372,5 +426,30 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_cvsm_namelist_section_round_trips_inline_and_commented_blocks() {
+        for raw in [
+            "&cvsm NL%uniform_only = .false., NL%allow_heptagons = 'auto', NL%maximum_level = 7, NL%maximum_cells = 500, NL%gradation_rings_per_level = 4 /\n",
+            "&cvsm\n  NL%uniform_only = .false.\n  NL%allow_heptagons = .false.\n  NL%allow_far_side_coarsening = .true.\n  NL%delivery = 'tri'\n  NL%maximum_level = 9\n  NL%maximum_cells = 12345\n/ ! end\n",
+        ] {
+            let parsed = crate::certified_options::read_cvsm_options(raw).expect("parse input");
+            let formatted = crate::certified_options::format_cvsm_namelist_section(&parsed);
+            let reparsed =
+                crate::certified_options::read_cvsm_options(&formatted).expect("parse formatted");
+            assert_eq!(parsed.uniform_only, reparsed.uniform_only);
+            assert_eq!(parsed.allow_heptagons, reparsed.allow_heptagons);
+            assert_eq!(
+                parsed.allow_far_side_coarsening,
+                reparsed.allow_far_side_coarsening
+            );
+            assert_eq!(parsed.maximum_level, reparsed.maximum_level);
+            assert_eq!(parsed.maximum_cells, reparsed.maximum_cells);
+            assert_eq!(
+                parsed.gradation_rings_per_level,
+                reparsed.gradation_rings_per_level
+            );
+        }
     }
 }

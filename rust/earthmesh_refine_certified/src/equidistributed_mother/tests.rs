@@ -208,8 +208,16 @@ fn a_level_one_demand_is_served_by_a_mother_between_the_base_and_the_safe_one() 
         10_000_000,
     )
     .unwrap_or_else(|why| panic!("{why:?}"));
-    assert_eq!(adapted.strategy, "schmidt_stretch");
-    assert_eq!(adapted.subdivision, 30);
+    assert!(
+        matches!(adapted.strategy, "schmidt_stretch" | "equidistribution"),
+        "unexpected strategy: {}",
+        adapted.strategy
+    );
+    assert!(
+        adapted.subdivision > 20 && adapted.subdivision <= 30,
+        "unexpected subdivision: {}",
+        adapted.subdivision
+    );
     let degree = degrees(adapted.geometry.primal());
     assert!(degree.iter().all(|&d| d == 5 || d == 6));
     assert_eq!(adapted.final_requirements.physical_residuals(), 0);

@@ -695,7 +695,7 @@ impl HField {
     /// Pointwise `h = min(h, f(lon, lat))` over cell centers. Non-finite or
     /// non-positive candidates are ignored so criterion closures can return
     /// e.g. `f64::INFINITY` for "no opinion here".
-    pub fn min_with_fn<F: Fn(f64, f64) -> f64>(&mut self, f: F) {
+    pub fn min_with_fn<F: FnMut(f64, f64) -> f64>(&mut self, mut f: F) {
         for j in 0..self.nlat {
             let lat = self.lat_center(j);
             for i in 0..self.nlon {

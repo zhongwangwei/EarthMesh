@@ -61,7 +61,8 @@ pub(crate) fn write_mpas_simple_mesh_netcdf_with_format_and_provenance(
     let has_vertices = n_vertices > 0;
 
     let options = crate::mpas_full_writer::mpas_netcdf_create_options(container);
-    let mut file = crate::create_netcdf_with_options(output, options).map_err(netcdf_to_io_error)?;
+    let mut file =
+        crate::create_netcdf_with_options(output, options).map_err(netcdf_to_io_error)?;
     file.add_dimension("nCells", n_cells)
         .map_err(netcdf_to_io_error)?;
     file.add_dimension("nVertices", n_vertices)

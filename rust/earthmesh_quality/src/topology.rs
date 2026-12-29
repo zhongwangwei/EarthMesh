@@ -1028,14 +1028,28 @@ fn audit_topology_summary_inner(
     boundary_and_euler_only: bool,
 ) -> TopologyAuditSummary {
     let edges = CompactEdgeTable::build(mesh);
-    let pre = PrecomputedTopology::compute(mesh, &edges);
+    audit_topology_summary_with_edges(
+        mesh,
+        &edges,
+        derived_neighbors_only,
+        boundary_and_euler_only,
+    )
+}
+
+pub(super) fn audit_topology_summary_with_edges(
+    mesh: &QualityMeshInput,
+    edges: &CompactEdgeTable,
+    derived_neighbors_only: bool,
+    boundary_and_euler_only: bool,
+) -> TopologyAuditSummary {
+    let pre = PrecomputedTopology::compute(mesh, edges);
     let validator = MeshTopologyValidator::new(mesh);
     let issues = if boundary_and_euler_only {
-        validator.validate_boundary_contract_from_precomputed(&edges, &pre)
+        validator.validate_boundary_contract_from_precomputed(edges, &pre)
     } else if derived_neighbors_only {
-        validator.validate_derived_topology_from_precomputed(&edges, &pre)
+        validator.validate_derived_topology_from_precomputed(edges, &pre)
     } else {
-        validator.validate_all_from_precomputed(&edges, &pre)
+        validator.validate_all_from_precomputed(edges, &pre)
     };
     let nv = mesh.vertices.len();
     let genus_zero_euler_expectation = if !mesh.cells.is_empty()
@@ -2224,13 +2238,18 @@ impl<'a> MeshTopologyValidator<'a> {
                 }
             }
             for &n in &cell.neighbors {
-                if n >= nc {
+                if (n >= nc || n == ci) && issues.len() < MAX_ISSUES_PER_TYPE {
+                    let msg = if n == ci {
+                        format!("cell {ci} lists itself as a neighbor")
+                    } else {
+                        format!("cell {ci} lists neighbor {n} (>= {nc})")
+                    };
                     issues.push(TopologyIssue::new(
                         TopologyIssueType::InvalidCellIndex,
                         Some(ci),
                         None,
                         None,
-                        format!("cell {ci} lists neighbor {n} (>= {nc})"),
+                        msg,
                         "drop the stale neighbor id",
                     ));
                 }
@@ -2721,13 +2740,18 @@ impl<'a> MeshTopologyValidator<'a> {
             }
             if check_neighbors {
                 for &n in &cell.neighbors {
-                    if n >= nc {
+                    if (n >= nc || n == ci) && idx_issues.len() < MAX_ISSUES_PER_TYPE {
+                        let msg = if n == ci {
+                            format!("cell {ci} lists itself as a neighbor")
+                        } else {
+                            format!("cell {ci} lists neighbor {n} (>= {nc})")
+                        };
                         idx_issues.push(TopologyIssue::new(
                             TopologyIssueType::InvalidCellIndex,
                             Some(ci),
                             None,
                             None,
-                            format!("cell {ci} lists neighbor {n} (>= {nc})"),
+                            msg,
                             "drop the stale neighbor id",
                         ));
                     }
@@ -3397,6 +3421,8 @@ pub fn mark_unrepairable(issues: &[TopologyIssue]) -> Vec<TopologyIssue> {
                     | NonManifoldVertexFan
                     | BoundaryVertexDegree
                     | EulerCharacteristicMismatch
+                    | MisorientedSharedEdge
+                    | NeighborDegreeMismatch
             )
         })
         .cloned()

@@ -726,8 +726,9 @@ fn project_cli_mpas_delivery_uses_the_admitted_global_hex_and_native_scales() {
         let gridfile = Path::new(quality["mesh_name"].as_str().unwrap());
         if kind == MeshCellKind::Tri {
             assert!(!stdout.contains("mpas_mesh_input="));
-            assert!(stderr
-                .contains("MPAS specialized export requires hexagonal cells; native gridfile retained"));
+            assert!(stderr.contains(
+                "MPAS specialized export requires hexagonal cells; native gridfile retained"
+            ));
             fs::remove_dir_all(root).unwrap();
             continue;
         }

@@ -360,6 +360,93 @@ pub fn verify_whole_triangle_lineage(
         .collect())
 }
 
+/// Verify triangle lineage when boundary snapping performed `expected_flips`
+/// 2-2 edge flips: every unflipped triangle (`m_lineage > 1`) must match its
+/// exact parent face's 3 `w_lineage` vertices, and flipped triangles
+/// (`m_lineage == 0`) must be non-empty and at most `2 * expected_flips`.
+pub fn verify_partial_triangle_lineage_with_flips(
+    source: &Path,
+    output: &Path,
+    grid: &GridfileMeshPoints,
+    expected_flips: usize,
+) -> io::Result<usize> {
+    use std::collections::HashMap;
+    let original = crate::read_gridfile_mesh_points(source)?;
+    crate::gridfile_quality_input::quality_input_from_gridfile(&original)?;
+    crate::gridfile_quality_input::quality_input_from_gridfile(grid)?;
+    let out_lin = read_gridfile_cell_lineages(output)?;
+    let src_lin = read_gridfile_cell_lineages(source)?;
+    let m_layout = gridfile_m_row_layout(grid);
+    let w_layout = gridfile_w_row_layout(grid);
+    let src_m_layout = gridfile_m_row_layout(&original);
+    let src_w_layout = gridfile_w_row_layout(&original);
+
+    let mut parent_faces: HashMap<i64, [i64; 3]> = HashMap::new();
+    for src_row in src_m_layout.first_physical_row..original.m_lon.len() {
+        let Some(&mid) = src_lin.m.get(src_row) else {
+            return Err(invalid("parent gridfile is missing m_lineage"));
+        };
+        if mid <= 1 {
+            continue;
+        }
+        let mut corners = [0i64; 3];
+        for (k, &wid) in original.m_to_w[src_row * 3..src_row * 3 + 3]
+            .iter()
+            .enumerate()
+        {
+            let w_row = src_w_layout
+                .physical_row_for_canonical_id(wid, original.w_lon.len())
+                .ok_or_else(|| invalid("parent triangle corner is invalid"))?;
+            let w_anc = *src_lin
+                .w
+                .get(w_row)
+                .ok_or_else(|| invalid("parent gridfile is missing w_lineage"))?;
+            corners[k] = w_anc;
+        }
+        corners.sort_unstable();
+        parent_faces.insert(mid, corners);
+    }
+
+    let mut flipped_rows = 0usize;
+    for out_row in m_layout.first_physical_row..grid.m_lon.len() {
+        let mid = *out_lin
+            .m
+            .get(out_row)
+            .ok_or_else(|| invalid("published gridfile is missing m_lineage"))?;
+        if mid == 0 {
+            flipped_rows += 1;
+            continue;
+        }
+        let Some(parent_corners) = parent_faces.get(&mid) else {
+            return Err(invalid(&format!(
+                "published triangle lineage {mid} does not exist in parent"
+            )));
+        };
+        let mut corners = [0i64; 3];
+        for (k, &wid) in grid.m_to_w[out_row * 3..out_row * 3 + 3].iter().enumerate() {
+            let w_row = w_layout
+                .physical_row_for_canonical_id(wid, grid.w_lon.len())
+                .ok_or_else(|| invalid("selected triangle corner is invalid"))?;
+            corners[k] = *out_lin
+                .w
+                .get(w_row)
+                .ok_or_else(|| invalid("published gridfile is missing w_lineage"))?;
+        }
+        corners.sort_unstable();
+        if corners != *parent_corners {
+            return Err(invalid(&format!(
+                "unflipped triangle lineage {mid} changed parent vertices: parent={parent_corners:?} final={corners:?}"
+            )));
+        }
+    }
+    if flipped_rows == 0 || flipped_rows > expected_flips.saturating_mul(2) {
+        return Err(invalid(&format!(
+            "flipped triangle count {flipped_rows} is inconsistent with {expected_flips} recorded edge flips"
+        )));
+    }
+    Ok(flipped_rows)
+}
+
 pub fn same_cycle(a: &[i64], b: &[i64]) -> bool {
     if a.is_empty() || a.len() != b.len() {
         return false;

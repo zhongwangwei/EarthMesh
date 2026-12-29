@@ -101,7 +101,10 @@ pub fn run_project_hydro_closed_loop(
         return Ok(None);
     };
 
-    let (mut refinement, mut final_gridfile) = if coarse.hydro.refinement_max_level > 0 {
+    let (mut refinement, mut final_gridfile) = if coarse.hydro.refinement_max_level > 0
+        && !(project.refinement.backend == earthmesh_project::RefinementBackend::Cvsm
+            && project.refinement.cvsm.uniform_only)
+    {
         let adapter_namelist = out_dir.join("hydro_refinement_adapter.nml");
         let adapter = run_hydro_refinement_adapter(
             source_namelist,
@@ -226,7 +229,29 @@ pub fn run_project_hydro_closed_loop(
         }
     }
 
-    if project.quality.on_violation == earthmesh_project::ViolationPolicy::AutoRefine {
+    if project.quality.on_violation == earthmesh_project::ViolationPolicy::AutoRefine
+        && project.refinement.backend.owns_quality_repair()
+    {
+        let owner = match project.refinement.backend {
+            earthmesh_project::RefinementBackend::Certified => "CMRC",
+            earthmesh_project::RefinementBackend::Cvsm => "CVSM",
+            _ => unreachable!("only repair-owning backends enter this branch"),
+        };
+        match final_quality.verdict {
+            earthmesh_quality::QualityLevel::Pass => {}
+            earthmesh_quality::QualityLevel::Warn => {
+                eprintln!(
+                    "earthmesh_cli: warning: {owner} transactional backend kept its certified mesh; Method-C local repair is not applicable"
+                );
+            }
+            earthmesh_quality::QualityLevel::Fail => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{owner} internal quality repair ended with verdict=fail"),
+                ));
+            }
+        }
+    } else if project.quality.on_violation == earthmesh_project::ViolationPolicy::AutoRefine {
         let target_nxp = project
             .try_lower()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?

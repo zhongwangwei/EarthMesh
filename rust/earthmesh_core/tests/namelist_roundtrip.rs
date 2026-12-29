@@ -428,6 +428,38 @@ fn core_namelist_parsers_accept_inline_groups_and_assignments() {
 }
 
 #[test]
+fn named_terminators_end_only_the_unquoted_group() {
+    for end in ["&end", "$END", "&EnD"] {
+        let first = format!("&mkgrd NL%expnme='a''b!$end/&end', ! /\n NL%nxp=4 {end}");
+        let tail = " ! preserve\r\n&mkrefine RL%max_iter_spc=2 /\r\n";
+        let raw = format!("{first}{tail}");
+        let assignments = earthmesh_core::namelist_assignments(&raw, "mkgrd").unwrap();
+        assert_eq!(assignments.len(), 2);
+        assert_eq!(assignments[0].value, "'a''b!$end/&end'");
+        assert_eq!(assignments[1].value, "4");
+        let rewritten =
+            earthmesh_core::rewrite_namelist_group_fields(&raw, "mkgrd", "NL", &[("nxp", "8")])
+                .unwrap();
+        assert!(rewritten.ends_with(tail), "{rewritten}");
+        assert_eq!(
+            earthmesh_core::namelist_assignments(&rewritten, "mkgrd").unwrap()[1].value,
+            "8"
+        );
+    }
+}
+
+#[test]
+fn rewrite_keeps_the_next_group_separate_even_on_the_same_line() {
+    let rewrite =
+        |text| earthmesh_core::rewrite_namelist_group_fields(text, "mkgrd", "NL", &[("nxp", "8")]);
+    let text = rewrite("&mkgrd NL%nxp=4/ &mkrefine RL%max_iter_spc=2 /").unwrap();
+    let next = earthmesh_core::namelist_assignments(&text, "mkrefine").unwrap();
+    assert_eq!(next.len(), 1, "{text}");
+    assert_eq!(next[0].value, "2");
+    assert!(rewrite("&mkgrd NL%nxp=4\n&mkrefine RL%max_iter_spc=2 /").is_err());
+}
+
+#[test]
 fn core_namelist_parser_preserves_multiline_array_continuations() {
     let refine = RefineConfig::from_mkrefine_namelist(
         "&mkrefine\n RL%Istransition=.true.\n RL%HALO=4,4,\n 3\n RL%SpringGlobal_type=1\n RL%SpringRegional_type=0\n RL%refine_spc=.true.\n RL%max_iter_spc=2\n/\n",
@@ -932,7 +964,10 @@ fn mpas_netcdf_format_defaults_omitted_roundtrips_and_validates() {
         let cfg = EarthmeshConfig::from_mkgrd_namelist(&nml).expect("parse cdf5");
         assert_eq!(cfg.mpas_netcdf_format, "cdf5");
         let rendered = cfg.to_mkgrd_namelist();
-        assert!(rendered.contains("NL%mpas_netcdf_format = 'cdf5'"), "{rendered}");
+        assert!(
+            rendered.contains("NL%mpas_netcdf_format = 'cdf5'"),
+            "{rendered}"
+        );
         let reparsed = EarthmeshConfig::from_mkgrd_namelist(&rendered).expect("reparse cdf5");
         assert_eq!(reparsed, cfg);
     }

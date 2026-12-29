@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,10 +17,8 @@ use earthmesh_project::{
 };
 
 fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "earthmesh_mpas_cdf5_{name}_{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("earthmesh_mpas_cdf5_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     root
@@ -44,11 +44,15 @@ fn write_fixture_gridfile(path: &Path) {
         MpasWidthSource::GridinitUniformBase,
     )
     .expect("mpas context");
+    let m_lineage = (0..mesh.m_points.len() as i64).collect::<Vec<_>>();
+    let w_lineage = (0..mesh.w_points.len() as i64).collect::<Vec<_>>();
     earthmesh_cli::unstructured_mesh_io::write_unstructured_mesh_netcdf_with_metadata(
         path,
         &mesh,
         GridfileMetadataSlices {
             mpas: Some(&context),
+            m_lineage: Some(&m_lineage),
+            w_lineage: Some(&w_lineage),
             ..GridfileMetadataSlices::default()
         },
     )
@@ -141,12 +145,36 @@ fn assert_mpas_angle_edge_exact(path: &Path) {
     let file = netcdf::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let n_cells = file.dimension_len("nCells").expect("nCells dim");
     let n_edges = file.dimension_len("nEdges").expect("nEdges dim");
-    let xc: Vec<f64> = file.variable("xCell").expect("xCell").get_values(..).unwrap();
-    let yc: Vec<f64> = file.variable("yCell").expect("yCell").get_values(..).unwrap();
-    let zc: Vec<f64> = file.variable("zCell").expect("zCell").get_values(..).unwrap();
-    let xe: Vec<f64> = file.variable("xEdge").expect("xEdge").get_values(..).unwrap();
-    let ye: Vec<f64> = file.variable("yEdge").expect("yEdge").get_values(..).unwrap();
-    let ze: Vec<f64> = file.variable("zEdge").expect("zEdge").get_values(..).unwrap();
+    let xc: Vec<f64> = file
+        .variable("xCell")
+        .expect("xCell")
+        .get_values(..)
+        .unwrap();
+    let yc: Vec<f64> = file
+        .variable("yCell")
+        .expect("yCell")
+        .get_values(..)
+        .unwrap();
+    let zc: Vec<f64> = file
+        .variable("zCell")
+        .expect("zCell")
+        .get_values(..)
+        .unwrap();
+    let xe: Vec<f64> = file
+        .variable("xEdge")
+        .expect("xEdge")
+        .get_values(..)
+        .unwrap();
+    let ye: Vec<f64> = file
+        .variable("yEdge")
+        .expect("yEdge")
+        .get_values(..)
+        .unwrap();
+    let ze: Vec<f64> = file
+        .variable("zEdge")
+        .expect("zEdge")
+        .get_values(..)
+        .unwrap();
     let lat_e: Vec<f64> = file
         .variable("latEdge")
         .expect("latEdge")
@@ -185,7 +213,11 @@ fn assert_mpas_angle_edge_exact(path: &Path) {
         let e = norm([xe[i], ye[i], ze[i]]);
         let dc = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
         let proj = dot3(dc, e);
-        let n_hat = norm([dc[0] - proj * e[0], dc[1] - proj * e[1], dc[2] - proj * e[2]]);
+        let n_hat = norm([
+            dc[0] - proj * e[0],
+            dc[1] - proj * e[1],
+            dc[2] - proj * e[2],
+        ]);
         let lat = lat_e[i];
         let lon = lon_e[i];
         let east = [-lon.sin(), lon.cos(), 0.0];
@@ -212,10 +244,9 @@ fn assert_mpas_angle_edge_exact(path: &Path) {
 }
 
 fn stdout_value(stdout: &str, key: &str) -> Option<String> {
-    stdout.lines().find_map(|line| {
-        line.strip_prefix(key)
-            .map(|value| value.trim().to_string())
-    })
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(key).map(|value| value.trim().to_string()))
 }
 
 fn mpas_project(name: &str, format: Option<MpasNetcdfFormat>) -> ProjectConfig {
@@ -236,6 +267,66 @@ fn mpas_project(name: &str, format: Option<MpasNetcdfFormat>) -> ProjectConfig {
     project.expert.niter = Some(1);
     project.delivery.mpas_netcdf_format = format;
     project
+}
+
+#[test]
+fn final_mpas_writer_never_cleans_up_its_input_as_a_stale_sibling() {
+    let root = temp_root("stale_input");
+    for container in [MpasNetcdfFormat::Cdf5, MpasNetcdfFormat::Netcdf4] {
+        let out = root.join(container.file_extension());
+        fs::create_dir(&out).unwrap();
+        let input = out.join(container.alternate_mesh_filename());
+        write_fixture_gridfile(&input);
+        let bytes = fs::read(&input).unwrap();
+        let target = out.join(container.final_mesh_filename());
+        fs::write(&target, b"old mesh").unwrap();
+        fs::write(out.join("graph.info"), b"old graph").unwrap();
+
+        let err = write_mpas_from_final_gridfile_with_format(
+            &input,
+            &out,
+            ModelFormat::MpasSimple,
+            container,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+        assert_eq!(fs::read(&target).unwrap(), b"old mesh");
+        assert_eq!(fs::read(out.join("graph.info")).unwrap(), b"old graph");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn final_mpas_writer_rejects_stale_sibling_aliases_of_parent_and_selection() {
+    use earthmesh_cli::mpas_gridfile_writers::write_mpas_from_final_gridfile_with_parent_and_format;
+
+    let root = temp_root("stale_alias");
+    let parent = root.join("parent.nc4");
+    let selected = root.join("selected.nc4");
+    write_fixture_gridfile(&parent);
+    fs::copy(&parent, &selected).unwrap();
+    let bytes = fs::read(&parent).unwrap();
+    for source in [&parent, &selected] {
+        let stale = root.join("mesh.nc4");
+        fs::hard_link(source, &stale).unwrap();
+        let err = write_mpas_from_final_gridfile_with_parent_and_format(
+            &selected,
+            &parent,
+            &root,
+            ModelFormat::Mpas,
+            MpasNetcdfFormat::Cdf5,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert_eq!(fs::read(&stale).unwrap(), bytes);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+        assert!(!root.join("mesh.nc").exists());
+        assert!(!root.join("graph.info").exists());
+        fs::remove_file(stale).unwrap();
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -297,11 +388,12 @@ fn cli_project_cdf5_delivery_writes_cdf5_mesh() {
     let project = mpas_project("proj_cdf5", Some(MpasNetcdfFormat::Cdf5));
     fs::write(&yaml_path, project.to_yaml().unwrap()).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
-        .current_dir(&root)
-        .args(["--project", yaml_path.to_str().unwrap(), "--quiet"])
-        .output()
-        .expect("run earthmesh_cli --project");
+    let output = support::output(
+        Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
+            .current_dir(&root)
+            .args(["--project", yaml_path.to_str().unwrap(), "--quiet"]),
+    )
+    .expect("run earthmesh_cli --project");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -380,7 +472,7 @@ fn cli_standalone_cmrc_namelist_and_flag_override_write_cdf5() {
         if use_cli_flag {
             cmd.args(["--mpas-format", "cdf5"]);
         }
-        let output = cmd.output().expect("run standalone cmrc");
+        let output = support::output(&mut cmd).expect("run standalone cmrc");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -394,12 +486,10 @@ fn cli_standalone_cmrc_namelist_and_flag_override_write_cdf5() {
         assert_cdf5_magic(&mesh);
         assert_mpas_kite_area_conservation(&mesh);
         assert_mpas_angle_edge_exact(&mesh);
-        assert!(
-            !cases_dir
-                .join(name)
-                .join("result/standard/MPAS_gridfile_NXP0008_hex/mesh.nc4")
-                .exists()
-        );
+        assert!(!cases_dir
+            .join(name)
+            .join("result/standard/MPAS_gridfile_NXP0008_hex/mesh.nc4")
+            .exists());
     }
 
     let _ = fs::remove_dir_all(&root);
@@ -411,15 +501,13 @@ fn cli_rejects_invalid_mpas_format_and_non_mpas_project() {
     let mpas_yaml = root.join("mpas.yaml");
     fs::write(&mpas_yaml, mpas_project("mpas_ok", None).to_yaml().unwrap()).unwrap();
 
-    let bad_fmt = Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
-        .args([
-            "--project",
-            mpas_yaml.to_str().unwrap(),
-            "--mpas-format",
-            "hdf4",
-        ])
-        .output()
-        .expect("run invalid format");
+    let bad_fmt = support::output(Command::new(env!("CARGO_BIN_EXE_earthmesh_cli")).args([
+        "--project",
+        mpas_yaml.to_str().unwrap(),
+        "--mpas-format",
+        "hdf4",
+    ]))
+    .expect("run invalid format");
     assert!(!bad_fmt.status.success());
     let stderr = String::from_utf8_lossy(&bad_fmt.stderr);
     assert!(
@@ -441,15 +529,13 @@ fn cli_rejects_invalid_mpas_format_and_non_mpas_project() {
     let icon_yaml = root.join("icon.yaml");
     fs::write(&icon_yaml, icon.to_yaml().unwrap()).unwrap();
 
-    let non_mpas = Command::new(env!("CARGO_BIN_EXE_earthmesh_cli"))
-        .args([
-            "--project",
-            icon_yaml.to_str().unwrap(),
-            "--mpas-format",
-            "cdf5",
-        ])
-        .output()
-        .expect("run non-mpas project with --mpas-format cdf5");
+    let non_mpas = support::output(Command::new(env!("CARGO_BIN_EXE_earthmesh_cli")).args([
+        "--project",
+        icon_yaml.to_str().unwrap(),
+        "--mpas-format",
+        "cdf5",
+    ]))
+    .expect("run non-mpas project with --mpas-format cdf5");
     assert!(!non_mpas.status.success());
     let stderr = String::from_utf8_lossy(&non_mpas.stderr);
     assert!(

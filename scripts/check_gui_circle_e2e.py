@@ -90,7 +90,7 @@ def main():
             return page.evaluate("window.__saved")
 
         # Specified geometry is a required draft, not optional threshold/default input.
-        opened = {**summary, "specified_refine_enabled": True, "specified_refine_kind": "radius",
+        opened = {**summary, "refine_enabled": True, "specified_refine_enabled": True, "specified_refine_kind": "radius",
                   "specified_refine_lon": 113.125, "specified_refine_lat": 22.5,
                   "specified_refine_radius_km": 150, "specified_refine_circle_count": 1}
         page.evaluate("c=>window.__opened=c", opened)

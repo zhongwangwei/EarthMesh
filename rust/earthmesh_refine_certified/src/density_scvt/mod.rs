@@ -37,11 +37,11 @@ use crate::requirement::{
 use frontal_init::refine_mesh_dyadic_crystal;
 use hybrid_polish::{
     close_angle_window, count_triangles_outside, hybrid_hr95_scvt_polish,
-    polish_dual_cv_ar_and_cvt_outliers, polish_voronoi_laplacian_outliers, shrink_deficit_cells,
-    touched_halo_mask, PolishOpts,
+    polish_dual_cv_ar_and_cvt_outliers, polish_severe_dual_cv_outliers,
+    polish_voronoi_laplacian_outliers, shrink_deficit_cells, touched_halo_mask, PolishOpts,
 };
-use multigrid_init::build_multigrid_scvt_mesh;
-use scvt_lbfgs::{optimize_scvt_lbfgs, optimize_scvt_lbfgs_ex, ScvtOptConfig};
+use multigrid_init::{build_multigrid_scvt_mesh, MultigridInitError};
+use scvt_lbfgs::{optimize_scvt_lbfgs_ex, ScvtOptConfig};
 use size_field::SmoothSizeField;
 use topology_cleanup::{cleanup_degrees, raster_cells_for_deficit_sites};
 
@@ -49,7 +49,10 @@ use topology_cleanup::{cleanup_degrees, raster_cells_for_deficit_sites};
 pub struct DensityScvtMesh {
     pub geometry: GeometryCertifiedMotherGrid,
     pub pentagons: [usize; 12],
+    /// Display/reporting refinement levels (may have unrequired isolated peaks lowered).
     pub delivered_levels: Vec<usize>,
+    /// Area-measured refinement levels captured before isolated-peak suppression.
+    pub geometric_levels: Vec<usize>,
     pub final_requirements: FinalCellRequirementCertificate,
 }
 
@@ -93,14 +96,26 @@ pub fn density_scvt_certified_mesh_with_config(
     }
     let has_refined_raster = raster.levels().iter().any(|&l| l > 0);
     if chosen_level == 0 || !has_refined_raster {
+        let uniform_cells = 10usize
+            .checked_mul(base_nxp)
+            .and_then(|v| v.checked_mul(base_nxp))
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "density_scvt base cell count overflows usize".to_string())?;
+        if uniform_cells > max_cells {
+            return Err(format!(
+                "density_scvt level-0 grid requires {uniform_cells} cells, exceeding budget {max_cells}"
+            ));
+        }
         let mother = MotherGrid::generate_optimized_with(base_nxp, uniform_objective, orientation)?;
-        let pentagons = certified_icosahedron_vertices(&mother.addresses)
-            .map_err(|e| e.to_string())?;
+        let pentagons =
+            certified_icosahedron_vertices(&mother.addresses).map_err(|e| e.to_string())?;
         let delivered_levels = vec![0usize; mother.mesh.vertex_count()];
-        let target = TargetLevelField::from_active_voronoi_cells(&mother.mesh, delivered_levels.clone())?;
+        let target =
+            TargetLevelField::from_active_voronoi_cells(&mother.mesh, delivered_levels.clone())?;
         let final_requirements =
-            certify_final_cell_requirements_from_raster(raster, &mother.mesh, &target, 1)
-                .map_err(|e| format!("density_scvt level-0 requirement certification failed: {e:?}"))?;
+            certify_final_cell_requirements_from_raster(raster, &mother.mesh, &target, 1).map_err(
+                |e| format!("density_scvt level-0 requirement certification failed: {e:?}"),
+            )?;
         let geometry = match crate::certify_geometry_with_contract(mother.mesh, angle_contract) {
             CertifiedMeshOutcome::GeometryCertified(g) => *g,
             other => {
@@ -112,6 +127,7 @@ pub fn density_scvt_certified_mesh_with_config(
         return Ok(DensityScvtMesh {
             geometry,
             pentagons,
+            geometric_levels: delivered_levels.clone(),
             delivered_levels,
             final_requirements,
         });
@@ -120,88 +136,136 @@ pub fn density_scvt_certified_mesh_with_config(
     let debug = std::env::var("EARTHMESH_DENSITY_SCVT_DEBUG").as_deref() == Ok("1");
 
     // Stage 1: Smooth continuous size field h*(x) (C^inf power-gradation).
-    let mut field = SmoothSizeField::new(raster, base_nxp, base_nxp, 0.928, gradation_rings_per_level);
-    let raw_predicted = field.predicted_cell_count();
-    if raw_predicted > max_cells {
-        return Err(format!(
-            "density_scvt predicted {raw_predicted} cells, exceeding budget {max_cells}"
-        ));
-    }
-
-    // Stage 2: Prefer multigrid coarse-to-fine global-bisection SCVT for
-    // contrast <= 40.0x (attempting up to L5); fall back to progressive
-    // octave-relaxed dyadic Red-Green crystal for deeper levels (L5–L20).
+    // Extend Multigrid + conformal Möbius up to contrast <= 300.0 (covering L6-L8),
+    // keeping contrast <= 40.0 (L1-L5) unchanged and falling back to dyadic_crystal
+    // for >300x contrast or tighter max_cells budgets.
+    let raster_max_level = raster.levels().iter().copied().max().unwrap_or(0);
     let mut used_multigrid = false;
-    let multigrid_attempt = if field.contrast_ratio() <= 40.0 {
-        build_multigrid_scvt_mesh(
-            &mut field,
-            base_nxp,
-            angle_contract,
-            max_cells,
-            uniform_objective,
-            orientation,
-        )
-        .ok()
+    let mut field_opt = None;
+    let mut multigrid_err: Option<String> = None;
+    let multigrid_attempt = if raster_max_level <= 9 {
+        let mut f =
+            SmoothSizeField::new(raster, base_nxp, base_nxp, 0.928, gradation_rings_per_level);
+        let raw_predicted = f.predicted_cell_count();
+        let contrast = f.contrast_ratio();
+        if raw_predicted > max_cells {
+            if contrast <= 40.0 {
+                return Err(format!(
+                    "density_scvt predicted {raw_predicted} cells, exceeding budget {max_cells}"
+                ));
+            }
+            multigrid_err = Some(format!(
+                "predicted {raw_predicted} cells exceeds budget {max_cells}"
+            ));
+            None
+        } else {
+            let attempt = if contrast <= 300.0 {
+                match build_multigrid_scvt_mesh(
+                    &mut f,
+                    base_nxp,
+                    angle_contract,
+                    max_cells,
+                    uniform_objective,
+                    orientation,
+                ) {
+                    Ok(built) => Some(built),
+                    Err(MultigridInitError::Fatal(err)) => {
+                        return Err(format!("density_scvt multigrid fatal error: {err}"));
+                    }
+                    Err(MultigridInitError::Fallback(err)) => {
+                        if debug {
+                            eprintln!(
+                                "[density_scvt] multigrid init fallback to dyadic_crystal: {err}"
+                            );
+                        }
+                        multigrid_err = Some(err);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            field_opt = Some((f, raw_predicted));
+            attempt
+        }
     } else {
         None
     };
 
-    let (mut mesh, ico_pentagons, sphere_radius) =
-        if let Some((m, pents, n0, nxp_final, bg_scale)) = multigrid_attempt {
-            used_multigrid = true;
-            let sr = m.sphere_radius();
-            if debug {
-                let (lo, hi, out) = angle_stats(&m, 38.0, 82.0);
-                let degs = degree_hist_str(&m);
-                eprintln!(
+    let (mut mesh, ico_pentagons, sphere_radius, mut field) = if let Some((
+        m,
+        pents,
+        n0,
+        nxp_final,
+        bg_scale,
+    )) = multigrid_attempt
+    {
+        used_multigrid = true;
+        let (f, raw_predicted) = field_opt.take().expect("multigrid field present");
+        let sr = m.sphere_radius();
+        if debug {
+            let (lo, hi, out) = angle_stats(&m, 38.0, 82.0);
+            let degs = degree_hist_str(&m);
+            eprintln!(
                     "[density_scvt] after multigrid: V={} n0={n0} nxp_final={nxp_final} raw_pred={raw_predicted} cal_pred={} bg_scale={bg_scale:.4} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}",
                     m.vertex_count(),
-                    field.predicted_cell_count()
+                    f.predicted_cell_count()
                 );
+        }
+        (m, pents, sr, f)
+    } else {
+        let crystal_base_nxp =
+            ((base_nxp as f64) * 1.07).ceil().max((base_nxp + 1) as f64) as usize;
+        let mut f = SmoothSizeField::new_with_gradation_mult(
+            raster,
+            base_nxp,
+            crystal_base_nxp,
+            0.98,
+            gradation_rings_per_level,
+            5.4,
+            20.0,
+        );
+        let with_mg_context = |crystal_err: String| -> String {
+            match &multigrid_err {
+                Some(mg_err) => {
+                    format!("density_scvt failed: multigrid_init: {mg_err}; dyadic_crystal fallback: {crystal_err}")
+                }
+                None => crystal_err,
             }
-            (m, pents, sr)
-        } else {
-            let crystal_base_nxp = ((base_nxp as f64) * 1.07)
-                .ceil()
-                .max((base_nxp + 1) as f64) as usize;
-            field = SmoothSizeField::new_with_gradation_mult(
-                raster,
-                base_nxp,
-                crystal_base_nxp,
-                0.98,
-                gradation_rings_per_level,
-                2.8,
-                12.0,
-            );
-        let fb_raw_predicted = field.predicted_cell_count();
+        };
+        let fb_raw_predicted = f.predicted_cell_count();
         if fb_raw_predicted > max_cells {
-            return Err(format!(
+            return Err(with_mg_context(format!(
                 "density_scvt predicted {fb_raw_predicted} cells, exceeding budget {max_cells}"
-            ));
+            )));
         }
         let mother =
-            MotherGrid::generate_optimized_with(crystal_base_nxp, uniform_objective, orientation)?;
-        let pents =
-            certified_icosahedron_vertices(&mother.addresses).map_err(|e| e.to_string())?;
+            MotherGrid::generate_optimized_with(crystal_base_nxp, uniform_objective, orientation)
+                .map_err(&with_mg_context)?;
+        let pents = certified_icosahedron_vertices(&mother.addresses)
+            .map_err(|e| with_mg_context(e.to_string()))?;
         let sr = mother.mesh.sphere_radius();
-        let target_crystal = (0.98 * fb_raw_predicted as f64).round() as usize;
+        let target_crystal = (0.96 * fb_raw_predicted as f64).round() as usize;
         let mut mesh_opt = None;
+        let mut chosen_pents = pents;
         let mut last_err = None;
-        let mut chosen_thresh = 0.74;
-        for thresh in [0.74_f64, 0.80, 0.86, 0.92, 0.96, 0.985] {
+        let mut chosen_thresh = 0.66;
+        for thresh in [0.66_f64, 0.72, 0.78, 0.85, 0.92, 0.985] {
+            let mut cand_pents = pents;
             match refine_mesh_dyadic_crystal(
                 &mother.mesh,
-                &field,
-                &pents,
+                &f,
+                &mut cand_pents,
                 chosen_level,
+                angle_contract,
                 sr,
                 max_cells,
                 thresh,
-            )
-            {
+            ) {
                 Ok(candidate) => {
                     let enough = candidate.vertex_count() >= target_crystal;
                     chosen_thresh = thresh;
+                    chosen_pents = cand_pents;
                     mesh_opt = Some(candidate);
                     if enough {
                         break;
@@ -218,29 +282,40 @@ pub fn density_scvt_certified_mesh_with_config(
         let m = match mesh_opt {
             Some(m) => m,
             None => {
-                return Err(last_err.unwrap_or_else(|| "density_scvt crystal init failed".into()))
+                return Err(with_mg_context(
+                    last_err.unwrap_or_else(|| "density_scvt crystal init failed".into()),
+                ))
             }
         };
-        let bg_scale = field.calibrate_background_for_cell_count(m.vertex_count());
+        let bg_scale = f.calibrate_background_for_cell_count(m.vertex_count());
         if debug {
             let (lo, hi, out) = angle_stats(&m, 38.0, 82.0);
             let degs = degree_hist_str(&m);
             eprintln!(
-                "[density_scvt] after crystal: V={} crystal_nxp={crystal_base_nxp} thresh={chosen_thresh:.2} raw_pred={fb_raw_predicted} cal_pred={} bg_scale={bg_scale:.4} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}",
-                m.vertex_count(),
-                field.predicted_cell_count()
-            );
+                    "[density_scvt] after crystal: V={} crystal_nxp={crystal_base_nxp} thresh={chosen_thresh:.2} raw_pred={fb_raw_predicted} cal_pred={} bg_scale={bg_scale:.4} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}",
+                    m.vertex_count(),
+                    f.predicted_cell_count()
+                );
         }
-        (m, pents, sr)
+        (m, chosen_pents, sr, f)
     };
 
-    // Stage 3: Fixed-Delaunay angle-guarded L-BFGS SCVT (multigrid) or Lloyd + L-BFGS (crystal).
+    // Stage 3: Fixed-Delaunay angle-guarded L-BFGS SCVT (multigrid) or scaled Lloyd + L-BFGS (crystal).
     let angle_guard = hybrid_polish::internal_angle_guard(angle_contract);
     let soft_lo = (angle_guard.0 + 2.25).min(43.5);
     let soft_hi = (angle_guard.1 - 6.95).max(73.8);
     let soft_barrier = Some((soft_lo, soft_hi, 100.0));
+    let n_verts = mesh.vertex_count();
     if used_multigrid {
-        let fine_iters = if mesh.vertex_count() > 200_000 { 360 } else { 680 };
+        let fine_iters = if n_verts > 1_000_000 {
+            140
+        } else if n_verts > 400_000 {
+            220
+        } else if n_verts > 200_000 {
+            360
+        } else {
+            680
+        };
         optimize_scvt_lbfgs_ex(
             &mut mesh,
             &field,
@@ -260,21 +335,82 @@ pub fn density_scvt_certified_mesh_with_config(
             },
         );
     } else {
-        // Intermediate octaves are already relaxed inside refine_mesh_dyadic_crystal.
-        optimize_scvt_lbfgs(&mut mesh, &field, sphere_radius, 30, 300);
+        // Intermediate octaves are already relaxed inside refine_mesh_dyadic_crystal;
+        // run L-BFGS directly (0 Lloyd warmup) so deep high-contrast levels never
+        // nucleate slivers during unguarded Lloyd sweeps.
+        let lbfgs_iters = if n_verts > 1_000_000 {
+            120
+        } else if n_verts > 400_000 {
+            180
+        } else if n_verts > 200_000 {
+            240
+        } else {
+            280
+        };
+        optimize_scvt_lbfgs_ex(
+            &mut mesh,
+            &field,
+            sphere_radius,
+            0,
+            lbfgs_iters,
+            ScvtOptConfig {
+                beta: 1.0,
+                quad_depth: 0,
+                max_step_factor: 0.24,
+                degree_bounded: true,
+                forbid_flat_nucleation: false,
+                nucleate_angle_sum_deg: 0.0,
+                fixed_delaunay_guard: false,
+                angle_guard_deg: None,
+                soft_angle_barrier: soft_barrier,
+            },
+        );
     }
     if debug {
         let (lo, hi, out) = angle_stats(&mesh, 38.0, 82.0);
         let degs = degree_hist_str(&mesh);
-        eprintln!("[density_scvt] after lbfgs:   V={} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}", mesh.vertex_count());
+        eprintln!(
+            "[density_scvt] after lbfgs:   V={} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}",
+            mesh.vertex_count()
+        );
     }
 
     // Stage 4: Topology cleanup ({5, 6, 7}) & requirement coverage outer loop.
-    cleanup_degrees(&mut mesh, &field, &ico_pentagons, sphere_radius, 12);
+    cleanup_degrees(
+        &mut mesh,
+        &field,
+        &ico_pentagons,
+        sphere_radius,
+        12,
+        max_cells,
+    );
+    if !used_multigrid && count_triangles_outside(&mesh, angle_guard.0, angle_guard.1) > 0 {
+        optimize_scvt_lbfgs_ex(
+            &mut mesh,
+            &field,
+            sphere_radius,
+            0,
+            80,
+            ScvtOptConfig {
+                beta: 1.0,
+                quad_depth: 0,
+                max_step_factor: 0.24,
+                degree_bounded: true,
+                forbid_flat_nucleation: false,
+                nucleate_angle_sum_deg: 0.0,
+                fixed_delaunay_guard: true,
+                angle_guard_deg: Some(angle_guard),
+                soft_angle_barrier: Some((soft_lo, soft_hi, 120.0)),
+            },
+        );
+    }
     if debug {
         let (lo, hi, out) = angle_stats(&mesh, 38.0, 82.0);
         let degs = degree_hist_str(&mesh);
-        eprintln!("[density_scvt] after cleanup: V={} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}", mesh.vertex_count());
+        eprintln!(
+            "[density_scvt] after cleanup: V={} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}",
+            mesh.vertex_count()
+        );
     }
 
     // Stage 4 + 5a: Joint closure loop certifying both requirement coverage
@@ -322,7 +458,7 @@ pub fn density_scvt_certified_mesh_with_config(
                             err.balance_residuals()
                         );
                     }
-                    if err.physical_residuals() == 0 {
+                    if err.physical_residuals() == 0 && err.balance_residuals() == 0 {
                         break;
                     }
                     let mut active_err = err;
@@ -363,7 +499,11 @@ pub fn density_scvt_certified_mesh_with_config(
                             }
                         }
                     }
-                    let deficit_sites: Vec<usize> = deficits.iter().map(|&(s, _)| s).collect();
+                    let mut deficit_sites: Vec<usize> = deficits.iter().map(|&(s, _)| s).collect();
+                    if deficit_sites.is_empty() && active_err.balance_residuals() > 0 {
+                        deficit_sites =
+                            balance_coarser_sites_from_error(&delivered_levels, &active_err);
+                    }
                     let source_cells = witness_source_cells(&active_err);
                     if deficit_sites.is_empty() && source_cells.is_empty() {
                         break;
@@ -394,7 +534,14 @@ pub fn density_scvt_certified_mesh_with_config(
                             soft_angle_barrier: soft_barrier,
                         },
                     );
-                    cleanup_degrees(&mut mesh, &field, &ico_pentagons, sphere_radius, 8);
+                    cleanup_degrees(
+                        &mut mesh,
+                        &field,
+                        &ico_pentagons,
+                        sphere_radius,
+                        8,
+                        max_cells,
+                    );
                     pre_close_verts = mesh.vertices().to_vec();
                     let _ = close_angle_window(&mut mesh, angle_contract, sphere_radius, 36);
                     delivered_levels = compute_delivered_levels(&mesh, field.a_base);
@@ -405,7 +552,14 @@ pub fn density_scvt_certified_mesh_with_config(
             return Err(last_req_err);
         }
 
-        cleanup_degrees(&mut mesh, &field, &ico_pentagons, sphere_radius, 12);
+        cleanup_degrees(
+            &mut mesh,
+            &field,
+            &ico_pentagons,
+            sphere_radius,
+            12,
+            max_cells,
+        );
         let _remaining = close_angle_window(&mut mesh, angle_contract, sphere_radius, 36);
         let out_after = count_triangles_outside(
             &mesh,
@@ -414,7 +568,11 @@ pub fn density_scvt_certified_mesh_with_config(
         );
         let bad_deg = has_degree_outside_5_to_7(&mesh);
         if debug {
-            let (lo, hi, out) = angle_stats(&mesh, final_window.minimum_degrees, final_window.maximum_degrees);
+            let (lo, hi, out) = angle_stats(
+                &mesh,
+                final_window.minimum_degrees,
+                final_window.maximum_degrees,
+            );
             let degs = degree_hist_str(&mesh);
             eprintln!("[density_scvt] after close (outer {outer}): V={} ang=[{lo:.2},{hi:.2}] out={out} bad_deg={bad_deg} deg={degs}", mesh.vertex_count());
         }
@@ -427,10 +585,40 @@ pub fn density_scvt_certified_mesh_with_config(
                 break;
             }
             Ok(_) => {
-                last_req_err = format!(
-                    "density_scvt closure incomplete (triangles outside [{}, {}]: {out_after}, degree outside 5..=7: {bad_deg})",
-                    final_window.minimum_degrees, final_window.maximum_degrees
-                );
+                if out_after > 0 && !bad_deg {
+                    let _ = close_angle_window(&mut mesh, angle_contract, sphere_radius, 72);
+                    let out_after2 = count_triangles_outside(
+                        &mesh,
+                        final_window.minimum_degrees,
+                        final_window.maximum_degrees,
+                    );
+                    let bad_deg2 = has_degree_outside_5_to_7(&mesh);
+                    if out_after2 == 0 && !bad_deg2 {
+                        let post_levels2 = compute_delivered_levels(&mesh, field.a_base);
+                        let post_target2 = TargetLevelField::from_active_voronoi_cells(
+                            &mesh,
+                            post_levels2.clone(),
+                        )?;
+                        if let Ok(cert2) = certify_final_cell_requirements_from_raster(
+                            raster,
+                            &mesh,
+                            &post_target2,
+                            1,
+                        ) {
+                            post_close_req = Some((post_levels2, cert2));
+                            break;
+                        }
+                    }
+                    last_req_err = format!(
+                        "density_scvt closure incomplete (triangles outside [{}, {}]: {out_after2}, degree outside 5..=7: {bad_deg2})",
+                        final_window.minimum_degrees, final_window.maximum_degrees
+                    );
+                } else {
+                    last_req_err = format!(
+                        "density_scvt closure incomplete (triangles outside [{}, {}]: {out_after}, degree outside 5..=7: {bad_deg})",
+                        final_window.minimum_degrees, final_window.maximum_degrees
+                    );
+                }
             }
             Err(err) => {
                 last_req_err = format!(
@@ -484,9 +672,12 @@ pub fn density_scvt_certified_mesh_with_config(
                         }
                     }
                 }
-                // Tighten exact overlapping deficit cells and re-balance.
+                // Tighten exact overlapping deficit cells (or coarser side of balance witnesses) and re-balance.
                 let deficits = deficit_pairs_from_error(&mesh, &post_levels, &err);
-                let deficit_sites: Vec<usize> = deficits.iter().map(|&(s, _)| s).collect();
+                let mut deficit_sites: Vec<usize> = deficits.iter().map(|&(s, _)| s).collect();
+                if err.balance_residuals() > 0 {
+                    deficit_sites.extend(balance_coarser_sites_from_error(&post_levels, &err));
+                }
                 let source_cells = witness_source_cells(&err);
                 if !deficit_sites.is_empty() || !source_cells.is_empty() {
                     let tighten = raster_cells_for_deficit_sites(
@@ -565,6 +756,24 @@ pub fn density_scvt_certified_mesh_with_config(
             &area_bounds,
         );
     } else {
+        optimize_scvt_lbfgs_ex(
+            &mut mesh,
+            &field,
+            sphere_radius,
+            0,
+            40,
+            ScvtOptConfig {
+                beta: 1.0,
+                quad_depth: 0,
+                max_step_factor: 0.20,
+                degree_bounded: true,
+                forbid_flat_nucleation: false,
+                nucleate_angle_sum_deg: 0.0,
+                fixed_delaunay_guard: true,
+                angle_guard_deg: Some(angle_guard),
+                soft_angle_barrier: soft_barrier,
+            },
+        );
         hybrid_hr95_scvt_polish(
             &mut mesh,
             &field,
@@ -611,31 +820,43 @@ pub fn density_scvt_certified_mesh_with_config(
             &area_bounds,
         );
     }
+    polish_severe_dual_cv_outliers(&mut mesh, angle_contract, sphere_radius, &area_bounds);
 
     // Final hard gates: if polish nudged any cell below its required level or
     // outside the angle contract, fall back to pre_polish_snapshot paired with
     // its EXACT matching post_close_req certificate.
     let polished_levels = compute_delivered_levels(&mesh, field.a_base);
-    let polished_result = TargetLevelField::from_active_voronoi_cells(&mesh, polished_levels.clone())
-        .ok()
-        .and_then(|target| {
-            certify_final_cell_requirements_from_raster(raster, &mesh, &target, 1).ok()
-        })
-        .and_then(|req| match crate::certify_geometry_with_contract(mesh.clone(), angle_contract) {
-            CertifiedMeshOutcome::GeometryCertified(g) => Some((*g, polished_levels, req)),
-            _ => None,
-        });
+    let polished_result =
+        TargetLevelField::from_active_voronoi_cells(&mesh, polished_levels.clone())
+            .ok()
+            .and_then(|target| {
+                certify_final_cell_requirements_from_raster(raster, &mesh, &target, 1).ok()
+            })
+            .and_then(|req| {
+                match crate::certify_geometry_with_contract(mesh.clone(), angle_contract) {
+                    CertifiedMeshOutcome::GeometryCertified(g) => Some((*g, polished_levels, req)),
+                    _ => None,
+                }
+            });
 
-    let (geometry, final_levels, final_req) = if let Some(ok) = polished_result {
+    let (geometry, mut final_levels, mut final_req) = if let Some(ok) = polished_result {
         if debug {
-            let (lo, hi, out) = angle_stats(ok.0.primal(), final_window.minimum_degrees, final_window.maximum_degrees);
+            let (lo, hi, out) = angle_stats(
+                ok.0.primal(),
+                final_window.minimum_degrees,
+                final_window.maximum_degrees,
+            );
             let degs = degree_hist_str(ok.0.primal());
             eprintln!("[density_scvt] after polish:  ACCEPTED V={} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}", ok.0.primal().vertex_count());
         }
         ok
     } else {
         if debug {
-            let (lo, hi, out) = angle_stats(&mesh, final_window.minimum_degrees, final_window.maximum_degrees);
+            let (lo, hi, out) = angle_stats(
+                &mesh,
+                final_window.minimum_degrees,
+                final_window.maximum_degrees,
+            );
             let degs = degree_hist_str(&mesh);
             eprintln!("[density_scvt] after polish:  ROLLED_BACK V={} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}", mesh.vertex_count());
         }
@@ -651,13 +872,97 @@ pub fn density_scvt_certified_mesh_with_config(
         (geometry, pre_polish_levels, post_close_req)
     };
 
+    // Preserve area-measured geometric levels before suppressing unrequired
+    // isolated refined peaks for display/quality-warning cleanliness.
+    let geometric_levels = final_levels.clone();
+    let mut candidate_levels = final_levels.clone();
+    let suppressed = suppress_isolated_refined_peaks(
+        geometry.primal(),
+        &mut candidate_levels,
+        final_req.required_levels(),
+    );
+    if suppressed > 0 {
+        if let Ok(target) =
+            TargetLevelField::from_active_voronoi_cells(geometry.primal(), candidate_levels.clone())
+        {
+            if let Ok(new_req) =
+                certify_final_cell_requirements_from_raster(raster, geometry.primal(), &target, 1)
+            {
+                final_levels = candidate_levels;
+                final_req = new_req;
+                if debug {
+                    eprintln!("[density_scvt] suppressed {suppressed} unrequired isolated refined peak(s)");
+                }
+            }
+        }
+    }
+
     let pentagons = select_twelve_pentagons(geometry.primal(), &ico_pentagons)?;
     Ok(DensityScvtMesh {
         geometry,
         pentagons,
         delivered_levels: final_levels,
+        geometric_levels,
         final_requirements: final_req,
     })
+}
+
+fn suppress_isolated_refined_peaks(
+    mesh: &MeshState,
+    delivered_levels: &mut [usize],
+    required_levels: &[usize],
+) -> usize {
+    let n = delivered_levels.len();
+    if n == 0 || required_levels.len() != n {
+        return 0;
+    }
+    let mut slot_to_idx = vec![usize::MAX; mesh.vertices().len()];
+    for (idx, slot) in mesh.active_vertex_slots().enumerate() {
+        slot_to_idx[slot] = idx;
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::with_capacity(6); n];
+    for t in mesh.active_triangle_slots() {
+        let [a, b, c] = mesh.triangles()[t];
+        let (ia, ib, ic) = (slot_to_idx[a], slot_to_idx[b], slot_to_idx[c]);
+        if ia == usize::MAX || ib == usize::MAX || ic == usize::MAX {
+            continue;
+        }
+        adj[ia].push(ib);
+        adj[ia].push(ic);
+        adj[ib].push(ia);
+        adj[ib].push(ic);
+        adj[ic].push(ia);
+        adj[ic].push(ib);
+    }
+    for nbs in &mut adj {
+        nbs.sort_unstable();
+        nbs.dedup();
+    }
+
+    let mut total = 0usize;
+    loop {
+        let mut changed = false;
+        for idx in 0..n {
+            let lvl = delivered_levels[idx];
+            if lvl == 0 || adj[idx].is_empty() {
+                continue;
+            }
+            let max_nb = adj[idx]
+                .iter()
+                .map(|&nb| delivered_levels[nb])
+                .max()
+                .unwrap_or(0);
+            if max_nb < lvl && required_levels[idx] <= max_nb {
+                delivered_levels[idx] = max_nb;
+                total += 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    total
 }
 
 fn compute_delivered_levels(mesh: &MeshState, a_base: f64) -> Vec<usize> {
@@ -737,11 +1042,9 @@ fn compute_polish_area_bounds(
             if let Ok(fan) = mesh.triangle_fan_from(site, seed) {
                 for &t in &fan {
                     let [a, b, c] = tris[t];
-                    if let (Some(pa), Some(pb), Some(pc)) = (
-                        unit_xyz(verts[a]),
-                        unit_xyz(verts[b]),
-                        unit_xyz(verts[c]),
-                    ) {
+                    if let (Some(pa), Some(pb), Some(pc)) =
+                        (unit_xyz(verts[a]), unit_xyz(verts[b]), unit_xyz(verts[c]))
+                    {
                         if let Some(cc) = triangle_circumcenter_unit(pa, pb, pc) {
                             max_req = max_req.max(sample_level(cc));
                             if let Some(mid) = normalize_p(add_p(p, cc)) {
@@ -809,6 +1112,23 @@ fn deficit_pairs_from_error(
             .collect(),
         FinalCellRequirementError::InvalidInput(_) => Vec::new(),
     }
+}
+
+fn balance_coarser_sites_from_error(
+    delivered_levels: &[usize],
+    err: &FinalCellRequirementError,
+) -> Vec<usize> {
+    let mut out = BTreeSet::new();
+    for w in err.witnesses() {
+        if w.kind == "balance" {
+            if let (Some(nb_cell), Some(nb_site)) = (w.neighbour_cell, w.neighbour_site) {
+                let dl = delivered_levels.get(w.target_cell).copied().unwrap_or(0);
+                let dr = delivered_levels.get(nb_cell).copied().unwrap_or(0);
+                out.insert(if dl < dr { w.target_site } else { nb_site });
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn witness_source_cells(err: &FinalCellRequirementError) -> Vec<usize> {
@@ -931,12 +1251,22 @@ pub(crate) fn vdot_p(a: &[P], b: &[P]) -> f64 {
     if a.len() < PAR_VEC_THRESHOLD {
         a.chunks(4096)
             .zip(b.chunks(4096))
-            .map(|(x, y)| x.iter().zip(y.iter()).map(|(&p, &q)| dot_p(p, q)).sum::<f64>())
+            .map(|(x, y)| {
+                x.iter()
+                    .zip(y.iter())
+                    .map(|(&p, &q)| dot_p(p, q))
+                    .sum::<f64>()
+            })
             .sum()
     } else {
         a.par_chunks(4096)
             .zip(b.par_chunks(4096))
-            .map(|(x, y)| x.iter().zip(y.iter()).map(|(&p, &q)| dot_p(p, q)).sum::<f64>())
+            .map(|(x, y)| {
+                x.iter()
+                    .zip(y.iter())
+                    .map(|(&p, &q)| dot_p(p, q))
+                    .sum::<f64>()
+            })
             .collect::<Vec<_>>()
             .into_iter()
             .sum()
@@ -1014,7 +1344,10 @@ pub(crate) fn legalize_stress_relief(
             let v_opp_b = tri_b[pos_b];
             let deg_e0 = m.triangle_fan_from(e0, t).map(|f| f.len()).unwrap_or(0);
             let deg_e1 = m.triangle_fan_from(e1, t).map(|f| f.len()).unwrap_or(0);
-            let deg_opp_a = m.triangle_fan_from(v_opp_a, t).map(|f| f.len()).unwrap_or(0);
+            let deg_opp_a = m
+                .triangle_fan_from(v_opp_a, t)
+                .map(|f| f.len())
+                .unwrap_or(0);
             let deg_opp_b = m
                 .triangle_fan_from(v_opp_b, nb)
                 .map(|f| f.len())
@@ -1090,7 +1423,10 @@ pub(crate) fn legalize_degree_bounded(mesh: &mut MeshState, max_sweeps: usize) -
             };
             let deg_e0 = m.triangle_fan_from(e0, t).map(|f| f.len()).unwrap_or(0);
             let deg_e1 = m.triangle_fan_from(e1, t).map(|f| f.len()).unwrap_or(0);
-            let deg_opp_a = m.triangle_fan_from(v_opp_a, t).map(|f| f.len()).unwrap_or(0);
+            let deg_opp_a = m
+                .triangle_fan_from(v_opp_a, t)
+                .map(|f| f.len())
+                .unwrap_or(0);
             let deg_opp_b = m
                 .triangle_fan_from(v_opp_b, nb)
                 .map(|f| f.len())
@@ -1150,7 +1486,10 @@ pub(crate) fn legalize_degree_bounded_guarded(
             let v_opp_b = tri_b[pos_b];
             let deg_e0 = m.triangle_fan_from(e0, t).map(|f| f.len()).unwrap_or(0);
             let deg_e1 = m.triangle_fan_from(e1, t).map(|f| f.len()).unwrap_or(0);
-            let deg_opp_a = m.triangle_fan_from(v_opp_a, t).map(|f| f.len()).unwrap_or(0);
+            let deg_opp_a = m
+                .triangle_fan_from(v_opp_a, t)
+                .map(|f| f.len())
+                .unwrap_or(0);
             let deg_opp_b = m
                 .triangle_fan_from(v_opp_b, nb)
                 .map(|f| f.len())

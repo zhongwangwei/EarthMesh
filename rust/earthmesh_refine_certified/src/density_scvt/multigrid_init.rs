@@ -17,12 +17,12 @@ use crate::certificate::AngleContractId;
 use crate::construction::certified_icosahedron_vertices;
 use crate::mother_grid::MotherGrid;
 
+#[cfg(test)]
+use super::cross_p;
 use super::hybrid_polish::{close_angle_window, internal_angle_guard};
 use super::scvt_lbfgs::{optimize_scvt_lbfgs_ex, scvt_energy_value, ScvtOptConfig};
 use super::size_field::SmoothSizeField;
 use super::topology_cleanup::cleanup_degrees;
-#[cfg(test)]
-use super::cross_p;
 use super::{
     add_p, angle_stats, arc_unit, degree_hist_str, dot_p, dual_areas, has_degree_outside_5_to_7,
     legalize_all_illegal_edges, mag_p, normalize_p, scale_p, sub_p, triangle_circumcenter_unit,
@@ -39,10 +39,20 @@ const MOSER_NLAT: usize = 90;
 ///
 /// Preserves the exact icosahedral topology (`deg7 = 0`, acute triangles) with
 /// zero shear before SCVT relaxation. Returns `Some(c)` when applied.
+#[cfg(test)]
 pub(crate) fn conformal_mobius_init(
     mesh: &mut MeshState,
     field: &SmoothSizeField,
     sphere_radius: f64,
+) -> Option<f64> {
+    conformal_mobius_init_with_cap(mesh, field, sphere_radius, field.contrast_ratio() > 40.0)
+}
+
+fn conformal_mobius_init_with_cap(
+    mesh: &mut MeshState,
+    field: &SmoothSizeField,
+    sphere_radius: f64,
+    deep_contrast: bool,
 ) -> Option<f64> {
     let nlon = MOSER_NLON;
     let nlat = MOSER_NLAT;
@@ -82,7 +92,13 @@ pub(crate) fn conformal_mobius_init(
         return None;
     }
     let u_hat = scale_p(d, 1.0 / d_norm);
-    let c = (0.95 * (h_max / h_min).sqrt()).clamp(1.25, 2.35);
+    let exact_contrast = field.contrast_ratio();
+    let c = if !deep_contrast && exact_contrast <= 40.0 {
+        (0.95 * (h_max / h_min).sqrt()).clamp(1.25, 2.35)
+    } else {
+        // Möbius pole-to-antipode linear contrast is c^2; match deep L6-L8 fields directly.
+        (0.95 * exact_contrast.sqrt()).clamp(2.35, 16.0)
+    };
     let a = (c - 1.0) / (c + 1.0);
     let a2 = a * a;
 
@@ -122,7 +138,11 @@ pub(crate) fn conformal_mobius_init(
         let p = pts[idx];
         mesh.move_vertex(
             v,
-            CartesianPoint::new(p[0] * sphere_radius, p[1] * sphere_radius, p[2] * sphere_radius),
+            CartesianPoint::new(
+                p[0] * sphere_radius,
+                p[1] * sphere_radius,
+                p[2] * sphere_radius,
+            ),
         );
     }
     let _ = legalize_all_illegal_edges(mesh, 8);
@@ -247,7 +267,8 @@ pub(crate) fn moser_equidistribute_mesh(
     }
 
     // Project (mu - 1) onto degree-1..=12 real orthonormal SH with Gaussian taper.
-    let mut coeffs: Vec<(usize, usize, f64, f64)> = Vec::with_capacity((l_max + 1) * (l_max + 2) / 2);
+    let mut coeffs: Vec<(usize, usize, f64, f64)> =
+        Vec::with_capacity((l_max + 1) * (l_max + 2) / 2);
     for l in 1..=l_max {
         let taper = (-((l as f64) / (l_max as f64)).powi(2)).exp();
         for m in 0..=l {
@@ -393,7 +414,11 @@ pub(crate) fn moser_equidistribute_mesh(
         let p = pts[idx];
         mesh.move_vertex(
             v,
-            CartesianPoint::new(p[0] * sphere_radius, p[1] * sphere_radius, p[2] * sphere_radius),
+            CartesianPoint::new(
+                p[0] * sphere_radius,
+                p[1] * sphere_radius,
+                p[2] * sphere_radius,
+            ),
         );
     }
     let _ = legalize_all_illegal_edges(mesh, 24);
@@ -448,30 +473,31 @@ pub(crate) fn bisect_mesh_global_1to4(
         .collect();
 
     let mut mid_of: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut get_mid = |u: usize, v: usize, verts: &mut Vec<CartesianPoint>| -> Result<usize, String> {
-        let key = edge_key(u, v);
-        if let Some(&idx) = mid_of.get(&key) {
-            return Ok(idx);
-        }
-        let (Some(pu), Some(pv)) = (unit_xyz(verts[u]), unit_xyz(verts[v])) else {
-            return Err(format!(
-                "density_scvt multigrid invalid endpoint while bisecting edge ({u}, {v})"
+    let mut get_mid =
+        |u: usize, v: usize, verts: &mut Vec<CartesianPoint>| -> Result<usize, String> {
+            let key = edge_key(u, v);
+            if let Some(&idx) = mid_of.get(&key) {
+                return Ok(idx);
+            }
+            let (Some(pu), Some(pv)) = (unit_xyz(verts[u]), unit_xyz(verts[v])) else {
+                return Err(format!(
+                    "density_scvt multigrid invalid endpoint while bisecting edge ({u}, {v})"
+                ));
+            };
+            let Some(pm) = normalize_p(add_p(pu, pv)) else {
+                return Err(format!(
+                    "density_scvt multigrid degenerate midpoint on edge ({u}, {v})"
+                ));
+            };
+            let idx = verts.len();
+            verts.push(CartesianPoint::new(
+                pm[0] * sphere_radius,
+                pm[1] * sphere_radius,
+                pm[2] * sphere_radius,
             ));
+            mid_of.insert(key, idx);
+            Ok(idx)
         };
-        let Some(pm) = normalize_p(add_p(pu, pv)) else {
-            return Err(format!(
-                "density_scvt multigrid degenerate midpoint on edge ({u}, {v})"
-            ));
-        };
-        let idx = verts.len();
-        verts.push(CartesianPoint::new(
-            pm[0] * sphere_radius,
-            pm[1] * sphere_radius,
-            pm[2] * sphere_radius,
-        ));
-        mid_of.insert(key, idx);
-        Ok(idx)
-    };
 
     let mut tris = Vec::with_capacity(parent_tris.len() * 4 + MESH_STATE_FIRST_ID);
     for _ in 0..MESH_STATE_FIRST_ID {
@@ -493,6 +519,7 @@ pub(crate) fn bisect_mesh_global_1to4(
     Ok(next)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_lvl0_candidate(
     base_mesh: &MeshState,
     field: &SmoothSizeField,
@@ -500,11 +527,15 @@ fn solve_lvl0_candidate(
     sphere_radius: f64,
     betas: &[f64],
     use_mobius: bool,
+    deep_contrast: bool,
     step_iters: usize,
+    max_cells: usize,
 ) -> Option<(MeshState, [usize; 12], f64, usize)> {
     let mut m = base_mesh.clone();
     let pents = *base_pents;
-    if use_mobius && conformal_mobius_init(&mut m, field, sphere_radius).is_none() {
+    if use_mobius
+        && conformal_mobius_init_with_cap(&mut m, field, sphere_radius, deep_contrast).is_none()
+    {
         return None;
     }
     let qd_step: u8 = if base_mesh.vertex_count() > 400 { 1 } else { 2 };
@@ -522,7 +553,7 @@ fn solve_lvl0_candidate(
             optimize_scvt_lbfgs_ex(&mut m, field, sphere_radius, 20, step_iters, cfg_lvl0);
         } else {
             optimize_scvt_lbfgs_ex(&mut m, field, sphere_radius, 25, 400, cfg_lvl0);
-            cleanup_degrees(&mut m, field, &pents, sphere_radius, 12);
+            cleanup_degrees(&mut m, field, &pents, sphere_radius, 12, max_cells);
             let cfg_polish = ScvtOptConfig {
                 beta: 1.0,
                 quad_depth: 2,
@@ -782,6 +813,7 @@ fn advance_multigrid_level(
     lvl: usize,
     levels: usize,
     log_steps: bool,
+    max_cells: usize,
 ) -> Result<(), String> {
     let angle_guard = internal_angle_guard(angle_contract);
     let soft_lo = (angle_guard.0 + 2.25).min(43.5);
@@ -813,7 +845,7 @@ fn advance_multigrid_level(
         let nucleate_angle_sum_deg = 0.0;
         if use_fixed_fine {
             if has_degree_outside_5_to_7(mesh) {
-                cleanup_degrees(mesh, field, ico_pentagons, sphere_radius, 10);
+                cleanup_degrees(mesh, field, ico_pentagons, sphere_radius, 10, max_cells);
             }
             let (_, hi_cur, _) = angle_stats(mesh, 38.0, 82.0);
             if hi_cur > 90.0 {
@@ -846,16 +878,9 @@ fn advance_multigrid_level(
                 soft_angle_barrier: next_is_fixed.then_some((soft_lo, soft_hi, 120.0)),
                 ..ScvtOptConfig::default()
             };
-            optimize_scvt_lbfgs_ex(
-                mesh,
-                field,
-                sphere_radius,
-                lloyd_warmup,
-                max_iters,
-                cfg,
-            );
+            optimize_scvt_lbfgs_ex(mesh, field, sphere_radius, lloyd_warmup, max_iters, cfg);
             if is_settle_level || has_degree_outside_5_to_7(mesh) {
-                cleanup_degrees(mesh, field, ico_pentagons, sphere_radius, 10);
+                cleanup_degrees(mesh, field, ico_pentagons, sphere_radius, 10, max_cells);
             }
         }
         if log_steps {
@@ -871,6 +896,25 @@ fn advance_multigrid_level(
     Ok(())
 }
 
+/// Classified failure from `build_multigrid_scvt_mesh`.
+///
+/// `Fallback` denotes expected heuristic/budget/quality conditions where
+/// `dyadic_crystal` may still succeed; `Fatal` denotes unexpected internal
+/// geometry or mother-grid corruption that should not be silently masked.
+#[derive(Debug, Clone)]
+pub(crate) enum MultigridInitError {
+    Fallback(String),
+    Fatal(String),
+}
+
+impl std::fmt::Display for MultigridInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fallback(msg) | Self::Fatal(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Build a low-defect, strictly Delaunay variable-density SCVT mesh by solving
 /// homotopy SCVT on a coarse `MotherGrid(n0)` (`n0 <= 6`) and applying global
 /// `1->4` bisections with intermediate SCVT + degree cleanup.
@@ -881,13 +925,10 @@ pub(crate) fn build_multigrid_scvt_mesh(
     max_cells: usize,
     uniform_objective: earthmesh_mesh::UniformMeshObjective,
     orientation: earthmesh_mesh::IcosahedronOrientation,
-) -> Result<(MeshState, [usize; 12], usize, usize, f64), String> {
+) -> Result<(MeshState, [usize; 12], usize, usize, f64), MultigridInitError> {
     let raw_pred = field.predicted_cell_count();
-    let nxp_target = (((raw_pred as f64 - 2.0) / 10.0)
-        .max(1.0)
-        .sqrt()
-        .ceil() as usize)
-        .max(base_nxp + 1);
+    let nxp_target =
+        (((raw_pred as f64 - 2.0) / 10.0).max(1.0).sqrt().ceil() as usize).max(base_nxp + 1);
 
     let high_contrast = field.contrast_ratio() > 9.0;
     let n0_cap = if high_contrast { 8 } else { 6 };
@@ -913,17 +954,20 @@ pub(crate) fn build_multigrid_scvt_mesh(
             n0 = n0_down;
             nxp_final = nxp_down;
         } else {
-            return Err(format!(
+            return Err(MultigridInitError::Fallback(format!(
                 "density_scvt multigrid init needs {} cells (n0={n0}, levels={levels}, nxp_final={nxp_final}), exceeding budget {max_cells}",
                 cells_of(nxp_final)
-            ));
+            )));
         }
     }
 
+    let raw_contrast = field.contrast_ratio();
+    let is_deep_contrast = raw_contrast > 40.0;
     let mut bg_scale = field.calibrate_background_for_cell_count(cells_of(nxp_final));
-    let mother = MotherGrid::generate_optimized_with(n0, uniform_objective, orientation)?;
-    let ico_pentagons =
-        certified_icosahedron_vertices(&mother.addresses).map_err(|e| e.to_string())?;
+    let mother = MotherGrid::generate_optimized_with(n0, uniform_objective, orientation)
+        .map_err(MultigridInitError::Fatal)?;
+    let ico_pentagons = certified_icosahedron_vertices(&mother.addresses)
+        .map_err(|e| MultigridInitError::Fatal(e.to_string()))?;
     let sphere_radius = mother.mesh.sphere_radius();
     let base_mesh = mother.mesh;
     let base_pents = ico_pentagons;
@@ -945,12 +989,49 @@ pub(crate) fn build_multigrid_scvt_mesh(
         ("mobius_3step", &[0.50, 0.78, 1.0], true, 140),
     ];
     let high_contrast_candidates: &[(&str, &[f64], bool, usize)] = &[
-        ("8step", &[0.12, 0.25, 0.38, 0.52, 0.66, 0.78, 0.90, 1.0], false, 140),
-        ("10step", &[0.10, 0.20, 0.30, 0.42, 0.54, 0.66, 0.76, 0.86, 0.94, 1.0], false, 140),
+        (
+            "8step",
+            &[0.12, 0.25, 0.38, 0.52, 0.66, 0.78, 0.90, 1.0],
+            false,
+            140,
+        ),
+        (
+            "10step",
+            &[0.10, 0.20, 0.30, 0.42, 0.54, 0.66, 0.76, 0.86, 0.94, 1.0],
+            false,
+            140,
+        ),
         ("mobius_4step", &[0.35, 0.58, 0.80, 1.0], true, 140),
     ];
-    let mut candidates: Vec<(&str, &[f64], bool, usize)> = base_candidates.to_vec();
-    if high_contrast {
+    let ultra_contrast_candidates: &[(&str, &[f64], bool, usize)] = &[
+        ("mobius_direct", &[1.0], true, 140),
+        ("mobius_2step", &[0.75, 1.0], true, 140),
+        ("mobius_2step_b", &[0.62, 1.0], true, 140),
+        ("mobius_3step", &[0.50, 0.78, 1.0], true, 140),
+        ("mobius_4step", &[0.35, 0.58, 0.80, 1.0], true, 140),
+        (
+            "mobius_6step",
+            &[0.20, 0.36, 0.52, 0.68, 0.84, 1.0],
+            true,
+            140,
+        ),
+    ];
+    let mut candidates: Vec<(&str, &[f64], bool, usize)> = if is_deep_contrast {
+        // For very high contrast (>40x), conformal Möbius initialization places the
+        // coarse mesh directly in the steep scaling regime without defect blow-up.
+        ultra_contrast_candidates.to_vec()
+    } else {
+        let mut v = base_candidates.to_vec();
+        if high_contrast {
+            v.extend_from_slice(high_contrast_candidates);
+        }
+        v
+    };
+    if is_deep_contrast && {
+        let mut probe = base_mesh.clone();
+        conformal_mobius_init_with_cap(&mut probe, field, sphere_radius, is_deep_contrast).is_none()
+    } {
+        candidates = base_candidates.to_vec();
         candidates.extend_from_slice(high_contrast_candidates);
     }
     let e_gersho_0 = field.gersho_energy_lower_bound(base_mesh.vertex_count());
@@ -978,7 +1059,9 @@ pub(crate) fn build_multigrid_scvt_mesh(
                 sphere_radius,
                 betas,
                 use_mobius,
+                is_deep_contrast,
                 step_iters,
+                max_cells,
             );
             (tag, solved)
         })
@@ -1023,10 +1106,11 @@ pub(crate) fn build_multigrid_scvt_mesh(
         } else {
             (0, 0)
         };
-        let score = e * (1.0
-            + 0.0002 * deg7 as f64
-            + 0.0006 * coarse_deg7 as f64
-            + 0.0004 * fine_deg7 as f64);
+        let score = e
+            * (1.0
+                + 0.0002 * deg7 as f64
+                + 0.0006 * coarse_deg7 as f64
+                + 0.0004 * fine_deg7 as f64);
         if debug {
             let ratio = if e_gersho_0 > 1.0e-30 {
                 e / e_gersho_0
@@ -1060,7 +1144,9 @@ pub(crate) fn build_multigrid_scvt_mesh(
         any_cands
     };
     if pool.is_empty() {
-        return Err("density_scvt multigrid lvl 0: all candidates failed".to_string());
+        return Err(MultigridInitError::Fallback(
+            "density_scvt multigrid lvl 0: all candidates failed".to_string(),
+        ));
     }
     pool.sort_by(|a, b| a.score.total_cmp(&b.score));
     let same_basin = |a: &Lvl0Candidate, b: &Lvl0Candidate| {
@@ -1107,69 +1193,71 @@ pub(crate) fn build_multigrid_scvt_mesh(
         tournament_levels += 1;
     }
 
-    let (best_tag, mut mesh, mut ico_pentagons, start_lvl) =
-        if tournament_levels > 0 && finalists.len() > 1 {
-            if debug {
-                eprintln!(
+    let (best_tag, mut mesh, mut ico_pentagons, start_lvl) = if tournament_levels > 0
+        && finalists.len() > 1
+    {
+        if debug {
+            eprintln!(
                     "[density_scvt] multigrid tournament: advancing {} finalists through {tournament_levels} level(s) (n0={n0})",
                     finalists.len()
                 );
-            }
-            let mut best_good_t: Option<(&'static str, MeshState, [usize; 12], CoarseMeshQuality)> =
-                None;
-            let mut best_any_t: Option<(&'static str, MeshState, [usize; 12], CoarseMeshQuality)> =
-                None;
-            let mut fallback: Option<(&'static str, MeshState, [usize; 12])> = None;
-            // Outer-parallel over independent finalists (V <= 7,000 runs strictly
-            // single-threaded internally via PAR_HEAVY_THRESHOLD).
-            let tourn_results: Vec<_> = finalists
-                .into_par_iter()
-                .map(|fin| {
-                    let mut m = fin.mesh;
-                    let mut pents = fin.pents;
-                    let mut ok = true;
-                    for lvl in 0..tournament_levels {
-                        if advance_multigrid_level(
-                            &mut m,
-                            &mut pents,
-                            field,
-                            angle_contract,
-                            sphere_radius,
-                            lvl,
-                            levels,
-                            false,
-                        )
-                        .is_err()
-                        {
-                            ok = false;
-                            break;
-                        }
+        }
+        let mut best_good_t: Option<(&'static str, MeshState, [usize; 12], CoarseMeshQuality)> =
+            None;
+        let mut best_any_t: Option<(&'static str, MeshState, [usize; 12], CoarseMeshQuality)> =
+            None;
+        let mut fallback: Option<(&'static str, MeshState, [usize; 12])> = None;
+        // Outer-parallel over independent finalists (V <= 7,000 runs strictly
+        // single-threaded internally via PAR_HEAVY_THRESHOLD).
+        let tourn_results: Vec<_> = finalists
+            .into_par_iter()
+            .map(|fin| {
+                let mut m = fin.mesh;
+                let mut pents = fin.pents;
+                let mut ok = true;
+                for lvl in 0..tournament_levels {
+                    if advance_multigrid_level(
+                        &mut m,
+                        &mut pents,
+                        field,
+                        angle_contract,
+                        sphere_radius,
+                        lvl,
+                        levels,
+                        false,
+                        max_cells,
+                    )
+                    .is_err()
+                    {
+                        ok = false;
+                        break;
                     }
-                    let q = if ok {
-                        evaluate_coarse_mesh_quality(&m, field)
-                    } else {
-                        None
-                    };
-                    (fin.tag, ok, m, pents, q)
-                })
-                .collect();
-            for (tag, ok, m, pents, q_opt) in tourn_results {
-                if !ok {
-                    if debug {
-                        eprintln!(
-                            "[density_scvt] multigrid tourn lvl={tournament_levels} cand={tag} failed"
-                        );
-                    }
-                    continue;
                 }
-                let Some(q) = q_opt else {
-                    if fallback.is_none() {
-                        fallback = Some((tag, m, pents));
-                    }
-                    continue;
+                let q = if ok {
+                    evaluate_coarse_mesh_quality(&m, field)
+                } else {
+                    None
                 };
+                (fin.tag, ok, m, pents, q)
+            })
+            .collect();
+        for (tag, ok, m, pents, q_opt) in tourn_results {
+            if !ok {
                 if debug {
                     eprintln!(
+                        "[density_scvt] multigrid tourn lvl={tournament_levels} cand={tag} failed"
+                    );
+                }
+                continue;
+            }
+            let Some(q) = q_opt else {
+                if fallback.is_none() {
+                    fallback = Some((tag, m, pents));
+                }
+                continue;
+            };
+            if debug {
+                eprintln!(
                         "[density_scvt] multigrid tourn lvl={tournament_levels} cand={tag} V={} deg_ok={} e/G={:.4} deg7={} fc7={} ff7={} cvRms={:.4} unp7={} cv_w={:.4} lapL2={:.4} lapLi={:.4} ang=[{:.2},{:.2}] score={:.5}",
                         m.vertex_count(),
                         q.deg_ok,
@@ -1186,19 +1274,19 @@ pub(crate) fn build_multigrid_scvt_mesh(
                         q.ang_hi,
                         q.score
                     );
-                }
-                let slot = if q.deg_ok {
-                    &mut best_good_t
-                } else {
-                    &mut best_any_t
-                };
-                if slot.as_ref().is_none_or(|b| q.score < b.3.score) {
-                    *slot = Some((tag, m, pents, q));
-                }
             }
-            if let Some((tag, m, pents, q)) = best_good_t.or(best_any_t) {
-                if debug {
-                    eprintln!(
+            let slot = if q.deg_ok {
+                &mut best_good_t
+            } else {
+                &mut best_any_t
+            };
+            if slot.as_ref().is_none_or(|b| q.score < b.3.score) {
+                *slot = Some((tag, m, pents, q));
+            }
+        }
+        if let Some((tag, m, pents, q)) = best_good_t.or(best_any_t) {
+            if debug {
+                eprintln!(
                         "[density_scvt] multigrid tourn winner={tag} V={} e/G={:.4} deg7={} fc7={} ff7={} cvRms={:.4} unp7={} cv_w={:.4} lapL2={:.4} lapLi={:.4} score={:.5}",
                         m.vertex_count(),
                         q.e_ratio,
@@ -1212,32 +1300,34 @@ pub(crate) fn build_multigrid_scvt_mesh(
                         q.lap_linf,
                         q.score
                     );
-                }
-                (tag, m, pents, tournament_levels)
-            } else if let Some((tag, m, pents)) = fallback {
-                (tag, m, pents, tournament_levels)
-            } else {
-                return Err("density_scvt multigrid tournament: all finalists failed".to_string());
             }
+            (tag, m, pents, tournament_levels)
+        } else if let Some((tag, m, pents)) = fallback {
+            (tag, m, pents, tournament_levels)
         } else {
-            let winner = finalists.into_iter().next().unwrap();
-            if debug {
-                let ratio = if e_gersho_0 > 1.0e-30 {
-                    winner.energy / e_gersho_0
-                } else {
-                    0.0
-                };
-                let (lo, hi, out) = angle_stats(&winner.mesh, 38.0, 82.0);
-                let degs = degree_hist_str(&winner.mesh);
-                eprintln!(
+            return Err(MultigridInitError::Fallback(
+                "density_scvt multigrid tournament: all finalists failed".to_string(),
+            ));
+        }
+    } else {
+        let winner = finalists.into_iter().next().unwrap();
+        if debug {
+            let ratio = if e_gersho_0 > 1.0e-30 {
+                winner.energy / e_gersho_0
+            } else {
+                0.0
+            };
+            let (lo, hi, out) = angle_stats(&winner.mesh, 38.0, 82.0);
+            let degs = degree_hist_str(&winner.mesh);
+            eprintln!(
                     "[density_scvt] multigrid lvl 0 winner={} e/G={ratio:.4} deg7={} V={} n0={n0} ang=[{lo:.2},{hi:.2}] out={out} deg={degs}",
                     winner.tag,
                     winner.deg7,
                     winner.mesh.vertex_count()
                 );
-            }
-            (winner.tag, winner.mesh, winner.pents, 0usize)
-        };
+        }
+        (winner.tag, winner.mesh, winner.pents, 0usize)
+    };
     let _ = best_tag;
 
     // Remaining coarse-to-fine global 1->4 bisection hierarchy.
@@ -1251,7 +1341,9 @@ pub(crate) fn build_multigrid_scvt_mesh(
             lvl,
             levels,
             debug,
-        )?;
+            max_cells,
+        )
+        .map_err(MultigridInitError::Fatal)?;
         if lvl + 1 == levels {
             bg_scale = field.calibrate_background_for_cell_count(mesh.vertex_count());
             if debug {
@@ -1275,18 +1367,17 @@ pub(crate) fn build_multigrid_scvt_mesh(
             )
         });
         if any_bad_tri {
-            return Err("density_scvt high-contrast multigrid produced invalid triangle".into());
+            return Err(MultigridInitError::Fallback(
+                "density_scvt high-contrast multigrid produced invalid triangle".into(),
+            ));
         }
         let degs = vertex_degrees(&mesh);
-        let deg7 = mesh
-            .active_vertex_slots()
-            .filter(|&v| degs[v] == 7)
-            .count();
+        let deg7 = mesh.active_vertex_slots().filter(|&v| degs[v] == 7).count();
         if deg7 > mesh.vertex_count() / 20 {
-            return Err(format!(
+            return Err(MultigridInitError::Fallback(format!(
                 "density_scvt high-contrast multigrid deg7={deg7} exceeds 5% of V={}",
                 mesh.vertex_count()
-            ));
+            )));
         }
     }
 

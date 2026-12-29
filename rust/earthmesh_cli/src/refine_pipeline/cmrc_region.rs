@@ -14,15 +14,22 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+pub(super) struct RegionalHexSurfaceMask<'a> {
+    pub landtype_file: &'a Path,
+    pub gridnum_perdegree: usize,
+    pub mesh_type: &'a str,
+    pub isolated_ocean: bool,
+}
+
 pub(super) fn publish_regional_hex(
     source: &Path,
     output: &Path,
-    landtype: Option<(&Path, usize)>,
+    surface_mask: Option<RegionalHexSurfaceMask<'_>>,
     region: &GridRegion,
     workdir: &Path,
 ) -> io::Result<CertifiedDomainPublication> {
     fs::create_dir_all(workdir)?;
-    let regional = if landtype.is_some() {
+    let regional = if surface_mask.is_some() {
         workdir.join("whole_regional_dual.nc4")
     } else {
         output.to_path_buf()
@@ -30,14 +37,18 @@ pub(super) fn publish_regional_hex(
     let selected = crate::regional_gridfile_writers::write_regional_gridfile(
         source, &regional, region, "hex",
     )?;
-    let kept_cells = if let Some((landtype, gridnum_perdegree)) = landtype {
-        crate::regional_gridfile_writers::write_landtype_masked_gridfile(
+    let kept_cells = if let Some(mask) = &surface_mask {
+        crate::regional_gridfile_writers::write_landtype_masked_gridfile_with_refine_levels(
             &regional,
             output,
-            landtype,
-            gridnum_perdegree,
+            mask.landtype_file,
+            mask.gridnum_perdegree,
             "hex",
-            "landmesh",
+            mask.mesh_type,
+            None,
+            None,
+            mask.isolated_ocean,
+            None,
         )?
     } else {
         selected
@@ -55,8 +66,16 @@ pub(super) fn publish_regional_hex(
     }
     verify_whole_cell_lineage(source, output, &grid)?;
     let (mut topology, quality_topology, mut geometry) = audit_regional_dual(&input)?;
-    if landtype.is_some() {
-        topology["component_policy"] = "preserve_all_land_components".into();
+    if let Some(mask) = &surface_mask {
+        topology["component_policy"] = if mask.mesh_type == "oceanmesh" {
+            if mask.isolated_ocean {
+                "retain_largest_ocean_component".into()
+            } else {
+                "preserve_all_ocean_components".into()
+            }
+        } else {
+            "preserve_all_land_components".into()
+        };
     }
     geometry["whole_cell_lineage_verified"] = true.into();
     let shape = match region {
@@ -65,16 +84,17 @@ pub(super) fn publish_regional_hex(
         GridRegion::Close { .. } => "close_polygon",
         GridRegion::Any(_) => "region_union",
     };
-    let mask = if landtype.is_some() {
-        "_and_IGBP_land"
-    } else {
-        ""
+    let mask_suffix = match &surface_mask {
+        Some(mask) if mask.mesh_type == "oceanmesh" => "_and_IGBP_ocean",
+        Some(_) => "_and_IGBP_land",
+        None => "",
     };
-    geometry["selection"] = format!("whole_cells_with_centres_inside_{shape}{mask}").into();
+    geometry["selection"] = format!("whole_cells_with_centres_inside_{shape}{mask_suffix}").into();
     geometry["boundary_clipping"] = false.into();
     Ok(CertifiedDomainPublication {
         report: crate::unstructured_mesh_write_report_from_file(output)?,
         kept_cells,
+        boundary_edge_flips: 0,
         topology,
         quality_topology,
         geometry,

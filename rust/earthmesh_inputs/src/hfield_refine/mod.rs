@@ -49,6 +49,8 @@ pub struct HfieldRefineOptions {
     pub geographic_origin: Option<(f64, f64)>,
     pub nlon: usize,
     pub nlat: usize,
+    /// `true` when the namelist explicitly specified `hfield_nlon` or `hfield_nlat`.
+    pub explicit_raster_shape: bool,
     /// Optional per-cell target field produced by the hydro refinement planner.
     /// Both files are required together; paths are normally absolute because
     /// the Project adapter materializes this group after the first hydro pass.
@@ -65,10 +67,25 @@ impl Default for HfieldRefineOptions {
             geographic_origin: None,
             nlon: 720,
             nlat: 360,
+            explicit_raster_shape: false,
             target_cells_geojson: None,
             target_levels_json: None,
         }
     }
+}
+
+/// Default HField raster dimensions for CVSM runs when the user did not
+/// explicitly specify `hfield_nlon` / `hfield_nlat`.
+pub fn default_cvsm_hfield_shape(base_m: f64, field_max_level: usize) -> (usize, usize) {
+    if field_max_level >= 5 {
+        let finest_m = base_m / 2_f64.powi(field_max_level.min(20) as i32);
+        if finest_m < 18_000.0 {
+            return (2880, 1440);
+        } else if finest_m < 35_000.0 {
+            return (1440, 720);
+        }
+    }
+    (720, 360)
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -399,6 +416,7 @@ pub fn read_hfield_refine_options(contents: &str) -> io::Result<Option<HfieldRef
     let mut origin_lat = None;
     let mut nlon = 720usize;
     let mut nlat = 360usize;
+    let mut explicit_raster_shape = false;
     let mut target_cells_geojson = None;
     let mut target_levels_json = None;
     for assignment in namelist_assignments(contents, "hfield")? {
@@ -415,8 +433,14 @@ pub fn read_hfield_refine_options(contents: &str) -> io::Result<Option<HfieldRef
             "hfield_origin_lat" => {
                 origin_lat = Some(parse_hfield_f64(&assignment.field, &assignment.value)?)
             }
-            "hfield_nlon" => nlon = parse_hfield_usize(&assignment.field, &assignment.value)?,
-            "hfield_nlat" => nlat = parse_hfield_usize(&assignment.field, &assignment.value)?,
+            "hfield_nlon" => {
+                nlon = parse_hfield_usize(&assignment.field, &assignment.value)?;
+                explicit_raster_shape = true;
+            }
+            "hfield_nlat" => {
+                nlat = parse_hfield_usize(&assignment.field, &assignment.value)?;
+                explicit_raster_shape = true;
+            }
             "hfield_target_cells_geojson" => {
                 target_cells_geojson = Some(
                     assignment
@@ -510,6 +534,7 @@ pub fn read_hfield_refine_options(contents: &str) -> io::Result<Option<HfieldRef
         geographic_origin,
         nlon,
         nlat,
+        explicit_raster_shape,
         target_cells_geojson,
         target_levels_json,
     }))
@@ -2422,11 +2447,17 @@ pub fn compose_requirement(
         threshold_level,
         domain,
     )?;
-    crate::hydro_refinement_adapter::apply_hydro_target_to_field(
+    let hydro_cap = if config.refine_backend.trim().eq_ignore_ascii_case("cvsm") {
+        options.max_level.unwrap_or(20).clamp(1, 20) as u8
+    } else {
+        5
+    };
+    crate::hydro_refinement_adapter::apply_hydro_target_to_field_with_cap(
         &mut field,
         options,
         hydro_base_m,
         domain,
+        hydro_cap,
     )?;
     Ok(ComposedRequirement {
         field,
@@ -5175,6 +5206,7 @@ mod tests {
             geographic_origin: None,
             nlon: 4,
             nlat: 2,
+            explicit_raster_shape: true,
             target_cells_geojson: None,
             target_levels_json: None,
         };
@@ -5243,6 +5275,7 @@ mod tests {
             geographic_origin: None,
             nlon: 4,
             nlat: 2,
+            explicit_raster_shape: true,
             target_cells_geojson: None,
             target_levels_json: None,
         };
@@ -6321,6 +6354,7 @@ mod tests {
             geographic_origin: None,
             nlon: 4,
             nlat: 2,
+            explicit_raster_shape: true,
             target_cells_geojson: None,
             target_levels_json: None,
         };

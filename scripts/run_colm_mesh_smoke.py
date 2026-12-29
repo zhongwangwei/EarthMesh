@@ -29,6 +29,30 @@ STRICT_FLAGS = shlex.split('-fopenmp -O2 -fdefault-real-8 -ffree-form -g -fcheck
 FLAGS = BASE_FLAGS
 
 
+def detect_gfortran_major(compiler: str = 'mpifort') -> int | None:
+    try:
+        out = subprocess.check_output(
+            [compiler, '--version'],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'GNU Fortran\b[^\n]*?\b(\d+)\.\d+', out)
+    return int(match.group(1)) if match else None
+
+
+def resolve_compile_flags(strict: bool, gfortran_major: int | None) -> list[str]:
+    if strict:
+        return list(STRICT_FLAGS)
+    if gfortran_major is not None and gfortran_major >= 16:
+        # GCC 16.x -fcheck=bounds miscompiles polymorphic class(...) allocatable
+        # array slices passed to implicit-interface mpi_gather in CoLM MOD_Pixelset.
+        return [f for f in BASE_FLAGS if f != '-fcheck=bounds']
+    return list(BASE_FLAGS)
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -178,7 +202,8 @@ def main():
     parser.add_argument('--strict-fpe-and-checks', action='store_true',
                         help='enable -fcheck=all and -ffpe-trap (may trap in conda HDF5 H5T_init or CoLM empty-block MPI gatherv)')
     args = parser.parse_args()
-    flags = STRICT_FLAGS if args.strict_fpe_and_checks else BASE_FLAGS
+    gfortran_major = detect_gfortran_major('mpifort')
+    flags = resolve_compile_flags(args.strict_fpe_and_checks, gfortran_major)
     repo, out = args.colm_repo.resolve(), args.out.resolve()
     require(not out.exists(), 'output directory already exists')
     require(not out.is_relative_to(repo), 'output must not be inside live CoLM checkout')
@@ -218,6 +243,7 @@ def main():
     (out / 'define.original.h').write_text(original)
     driver = Path(__file__).with_name('colm_mesh_driver.F90')
     manifest = {'colm_revision': revision, 'source_status': source_status, 'mpi_ranks': args.mpi_ranks,
+                'gfortran_major': gfortran_major, 'compile_flags': flags,
                 'archive_sha256': sha256(archive), 'driver_sha256': sha256(driver), 'runner_sha256': sha256(__file__),
                 'header_sha256': sha256(header), 'inputs': {name: {'path': str(path), 'sha256': sha256(path)}
                                                          for name, path in meshes.items()},
@@ -228,7 +254,7 @@ def main():
         run([tool, '--version' if tool == 'mpifort' else '--all'], build, logs / (tool + '.log'), records, args.timeout)
     include = subprocess.check_output(['nf-config', '--includedir'], text=True).strip()
     jobs, targets = shared_object_targets((build / 'Makefile').read_text())
-    run(['make', jobs, 'FF=mpifort', 'NETCDF_INC=' + include,
+    run(['make', jobs, 'FF=mpifort', 'NETCDF_AUTO=0', 'NETCDF_INC=' + include,
          'FOPTS=' + shlex.join(flags), *targets],
         build, logs / 'objects.log', records, args.timeout)
     libs = shlex.split(subprocess.check_output(['nf-config', '--flibs'], text=True))

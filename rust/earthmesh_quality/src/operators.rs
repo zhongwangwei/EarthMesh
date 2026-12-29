@@ -30,7 +30,7 @@ impl Vec3 {
 
     #[inline]
     fn from_point(p: Point) -> Option<Self> {
-        if !p.x.is_finite() || !p.y.is_finite() {
+        if !p.x.is_finite() || !p.y.is_finite() || !(-90.0..=90.0).contains(&p.y) {
             return None;
         }
         let lon = p.x.to_radians();
@@ -86,8 +86,8 @@ impl Vec3 {
 }
 
 #[inline]
-fn spherical_tri_area(a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    let num = a.dot(b.cross(c)).abs();
+fn signed_spherical_tri_area(a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let num = a.dot(b.cross(c));
     let den = 1.0 + a.dot(b) + b.dot(c) + c.dot(a);
     2.0 * num.atan2(den)
 }
@@ -109,22 +109,23 @@ fn cell_area_and_centroid(pts: &[Vec3]) -> Option<(f64, Vec3)> {
         seed = seed.add(p);
     }
     let p0 = seed.normalize()?;
-    let mut area = 0.0_f64;
+    let mut signed_area = 0.0_f64;
     let mut num = Vec3::zero();
     for k in 0..n {
         let va = pts[k];
         let vb = pts[(k + 1) % n];
-        let at = spherical_tri_area(p0, va, vb);
-        if !at.is_finite() || at <= 0.0 {
+        let at = signed_spherical_tri_area(p0, va, vb);
+        if !at.is_finite() {
             continue;
         }
-        area += at;
+        signed_area += at;
         num = num.add(p0.add(va).add(vb).scale(at / 3.0));
     }
+    let area = signed_area.abs();
     if !area.is_finite() || area <= 0.0 {
         return None;
     }
-    let centroid = num.scale(1.0 / area).normalize()?;
+    let centroid = num.scale(1.0 / signed_area).normalize()?;
     Some((area, centroid))
 }
 
@@ -205,7 +206,8 @@ pub fn compute_universal_operator_metrics(
 
         let tri_cc = if m == 3 {
             let cc = spherical_circumcenter(pts_buf[0], pts_buf[1], pts_buf[2]);
-            if let (Some(c), Some(bary)) = (cc, pts_buf[0].add(pts_buf[1]).add(pts_buf[2]).normalize())
+            if let (Some(c), Some(bary)) =
+                (cc, pts_buf[0].add(pts_buf[1]).add(pts_buf[2]).normalize())
             {
                 let off = c.arc_len(bary) / sqrt_a;
                 if off.is_finite() {
@@ -259,12 +261,9 @@ pub fn compute_universal_operator_metrics(
         let Some(c1) = c1_opt else {
             continue;
         };
-        let (Some(pa), Some(pb), Some(va), Some(vb)) = (
-            cell_node[c0],
-            cell_node[c1],
-            unit_verts[u],
-            unit_verts[v],
-        ) else {
+        let (Some(pa), Some(pb), Some(va), Some(vb)) =
+            (cell_node[c0], cell_node[c1], unit_verts[u], unit_verts[v])
+        else {
             continue;
         };
         let dc = pa.arc_len(pb);

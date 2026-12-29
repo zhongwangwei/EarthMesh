@@ -139,7 +139,16 @@ fn validate_level(level: &str, field: &str) -> Result<(), String> {
 /// Parse `quality_summary.json` text into a [`MeshQuality`]. `dir` is the report dir,
 /// used to locate the .md / worst-cells artifacts written alongside it.
 pub(crate) fn parse_quality_summary(text: &str, dir: &Path) -> Result<MeshQuality, String> {
-    let parsed: QualitySummaryJson = serde_json::from_str(text)
+    let value = serde_json::from_str(text)
+        .map_err(|error| format!("quality JSON schema error: {error}"))?;
+    parse_quality_value(value, dir)
+}
+
+pub(crate) fn parse_quality_value(
+    value: serde_json::Value,
+    dir: &Path,
+) -> Result<MeshQuality, String> {
+    let parsed: QualitySummaryJson = serde_json::from_value(value)
         .map_err(|error| format!("quality JSON schema error: {error}"))?;
     validate_level(&parsed.verdict, "verdict")?;
     if !matches!(parsed.cell_view.as_str(), "tri" | "hex") {

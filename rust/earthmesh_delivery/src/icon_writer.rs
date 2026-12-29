@@ -1103,12 +1103,7 @@ fn write_icon_grid(
             c1 + c2
         })
         .collect::<Vec<_>>();
-    write_f64_1d(
-        &mut file,
-        "quadrilateral_area",
-        "edge",
-        &quadrilateral_area,
-    )?;
+    write_f64_1d(&mut file, "quadrilateral_area", "edge", &quadrilateral_area)?;
 
     write_i32_1d(
         &mut file,
@@ -1480,7 +1475,7 @@ fn assemble_icon_grid(
         let b = vertex_xyz[vertices[1] as usize - 1];
         let midpoint = normalized(CartesianPoint::new(a.x + b.x, a.y + b.y, a.z + b.z))?;
         let lon = midpoint.y.atan2(midpoint.x);
-        let lat = midpoint.z.asin();
+        let lat = midpoint.z.clamp(-1.0, 1.0).asin();
         elon.push(lon);
         elat.push(lat);
         edge_length.push(arc_length_unit_sphere(a, b) * ICON_SPHERE_RADIUS_METERS);
@@ -1502,7 +1497,39 @@ fn assemble_icon_grid(
         };
         edge_cell_distance.push(vec![d1, d2]);
         dual_edge_length.push(d1 + d2);
-        let (east_primal, north_primal) = tangent_components(midpoint, c1, c2)?;
+        let (east_primal, north_primal) = if cells[1] > 0 {
+            tangent_components(midpoint, c1, c2)?
+        } else {
+            // For boundary edges (including 90 deg right and obtuse triangles whose
+            // circumcenter lies on or outside the edge), derive the outward primal
+            // normal directly orthogonal to midpoint and (b - a), oriented away from
+            // the opposite vertex of cell c1.
+            let c1_idx = cells[0] as usize - 1;
+            let opp_v = vertex_of_cell[c1_idx]
+                .iter()
+                .copied()
+                .find(|&v| v > 0 && v != vertices[0] && v != vertices[1]);
+            let t_ab = CartesianPoint::new(b.x - a.x, b.y - a.y, b.z - a.z);
+            let mut n_out = CartesianPoint::new(
+                midpoint.y * t_ab.z - midpoint.z * t_ab.y,
+                midpoint.z * t_ab.x - midpoint.x * t_ab.z,
+                midpoint.x * t_ab.y - midpoint.y * t_ab.x,
+            );
+            if let Some(ov) = opp_v {
+                let opp = vertex_xyz[ov as usize - 1];
+                let to_opp =
+                    CartesianPoint::new(opp.x - midpoint.x, opp.y - midpoint.y, opp.z - midpoint.z);
+                if n_out.x * to_opp.x + n_out.y * to_opp.y + n_out.z * to_opp.z > 0.0 {
+                    n_out = CartesianPoint::new(-n_out.x, -n_out.y, -n_out.z);
+                }
+            }
+            let tip = CartesianPoint::new(
+                midpoint.x + n_out.x,
+                midpoint.y + n_out.y,
+                midpoint.z + n_out.z,
+            );
+            tangent_components(midpoint, midpoint, tip)?
+        };
         let (east_dual, north_dual) = tangent_components(midpoint, a, b)?;
         zonal_normal_primal_edge.push(east_primal);
         meridional_normal_primal_edge.push(north_primal);
@@ -2088,7 +2115,7 @@ fn tangent_components(
     to: CartesianPoint,
 ) -> io::Result<(f64, f64)> {
     let lon = midpoint.y.atan2(midpoint.x);
-    let lat = midpoint.z.asin();
+    let lat = midpoint.z.clamp(-1.0, 1.0).asin();
     let east = CartesianPoint::new(-lon.sin(), lon.cos(), 0.0);
     let north = CartesianPoint::new(-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos());
     let delta = CartesianPoint::new(to.x - from.x, to.y - from.y, to.z - from.z);
@@ -2376,7 +2403,8 @@ mod tests {
             .map(|i| ([1, i + 2], [(i + 6) % 7 + 1, i + 1]))
             .collect::<Vec<_>>();
         edges.extend((0..7).map(|i| ([i + 2, (i + 1) % 7 + 2], [i + 1, -1])));
-        let err = build_icon_vertex_fans(8, &vertices, &cell_edges, &edges, None, None).unwrap_err();
+        let err =
+            build_icon_vertex_fans(8, &vertices, &cell_edges, &edges, None, None).unwrap_err();
         assert!(
             err.to_string()
                 .contains("ICON ne=6 cannot represent EarthMesh vertex 1 with degree 7"),
@@ -2426,7 +2454,8 @@ mod tests {
         let cell_edges = vec![vec![1, 2, 3]];
         let edges = vec![([1, 2], [1, -1]), ([2, 3], [1, -1]), ([3, 1], [1, -1])];
         let (cells, vertex_edges, neighbors, orientations) =
-            build_icon_vertex_fans(3, &vertices, &cell_edges, &edges, None, None).expect("open fan");
+            build_icon_vertex_fans(3, &vertices, &cell_edges, &edges, None, None)
+                .expect("open fan");
 
         assert_eq!(cells[0], vec![1, -1, -1, -1, -1, -1]);
         assert_eq!(vertex_edges[0], vec![1, 3, -1, -1, -1, -1]);
@@ -2450,13 +2479,17 @@ mod tests {
             .vlon
             .iter()
             .zip(&grid.vlat)
-            .map(|(&lo, &la)| CartesianPoint::new(la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()))
+            .map(|(&lo, &la)| {
+                CartesianPoint::new(la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin())
+            })
             .collect::<Vec<_>>();
         let c_xyz = grid
             .clon
             .iter()
             .zip(&grid.clat)
-            .map(|(&lo, &la)| CartesianPoint::new(la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()))
+            .map(|(&lo, &la)| {
+                CartesianPoint::new(la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin())
+            })
             .collect::<Vec<_>>();
         let sub = |a: CartesianPoint, b: CartesianPoint| {
             CartesianPoint::new(a.x - b.x, a.y - b.y, a.z - b.z)
@@ -2488,7 +2521,12 @@ mod tests {
                 let c1 = c_xyz[(cells[(i + 1) % k] - 1) as usize];
                 sum += dot(cross(sub(c0, v_xyz[v]), sub(c1, v_xyz[v])), v_xyz[v]);
                 let ce = &grid.edge_of_cell[(cells[i] - 1) as usize];
-                assert!(ce.contains(&vedges[i]), "cell {} missing edge {}", cells[i], vedges[i]);
+                assert!(
+                    ce.contains(&vedges[i]),
+                    "cell {} missing edge {}",
+                    cells[i],
+                    vedges[i]
+                );
                 assert!(
                     ce.contains(&vedges[(i + 1) % k]),
                     "cell {} missing edge {}",

@@ -8,8 +8,8 @@ use earthmesh_mesh::{orientation_on_sphere, CartesianPoint, MeshState, Sign};
 use super::scvt_lbfgs::{damped_lloyd_sweeps_ex, ScvtOptConfig};
 use super::size_field::SmoothSizeField;
 use super::{
-    add_p, cross_p, dot_p, legalize_degree_bounded, mag_p, normalize_p, project_tangent,
-    scale_p, site_seeds, sub_p, unit_xyz, vertex_degrees,
+    add_p, cross_p, dot_p, legalize_degree_bounded, mag_p, normalize_p, project_tangent, scale_p,
+    site_seeds, sub_p, unit_xyz, vertex_degrees,
 };
 
 /// Repair vertices with degree `< 5` (retire) and degree `>= 8` (flip / split)
@@ -20,6 +20,7 @@ pub(crate) fn cleanup_degrees(
     ico_pentagons: &[usize; 12],
     sphere_radius: f64,
     max_rounds: usize,
+    max_cells: usize,
 ) -> (usize, usize) {
     let mut retired = 0usize;
     let mut flips_or_splits = 0usize;
@@ -66,8 +67,8 @@ pub(crate) fn cleanup_degrees(
         }
 
         // 2. Lower degree >= 8 vertices via targeted edge flips first.
-        let degs = vertex_degrees(mesh);
-        let seeds = site_seeds(mesh);
+        let mut degs = vertex_degrees(mesh);
+        let mut seeds = site_seeds(mesh);
         for &u in &high {
             if !mesh.is_vertex_live(u) || degs[u] < 8 {
                 continue;
@@ -143,6 +144,8 @@ pub(crate) fn cleanup_degrees(
                 if mesh.flip_edge(best_fa, best_corner).is_ok() {
                     flips_or_splits += 1;
                     progress = true;
+                    degs = vertex_degrees(mesh);
+                    seeds = site_seeds(mesh);
                     true
                 } else {
                     false
@@ -153,9 +156,14 @@ pub(crate) fn cleanup_degrees(
 
             // Fallback: insert a neighbor site near u toward a low-degree pair in its ring
             // to split its star cleanly.
-            if !flipped && mesh.is_vertex_live(u) && try_split_high_degree(mesh, u, sphere_radius) {
+            if !flipped
+                && mesh.is_vertex_live(u)
+                && try_split_high_degree(mesh, u, sphere_radius, max_cells)
+            {
                 flips_or_splits += 1;
                 progress = true;
+                degs = vertex_degrees(mesh);
+                seeds = site_seeds(mesh);
             }
         }
 
@@ -183,7 +191,15 @@ pub(crate) fn cleanup_degrees(
 /// Split a vertex `u` of degree `>= 8` by symmetrically shifting `u` slightly
 /// opposite to `v_hat` and inserting one new Bowyer-Watson site `w` at
 /// `u + shift * v_hat`. Never calls `retire_vertex_transactionally` on `u`.
-fn try_split_high_degree(mesh: &mut MeshState, u: usize, sphere_radius: f64) -> bool {
+fn try_split_high_degree(
+    mesh: &mut MeshState,
+    u: usize,
+    sphere_radius: f64,
+    max_cells: usize,
+) -> bool {
+    if mesh.vertex_count() >= max_cells {
+        return false;
+    }
     let seeds = site_seeds(mesh);
     let seed = seeds[u];
     if seed == usize::MAX {
@@ -302,7 +318,25 @@ fn try_split_high_degree(mesh: &mut MeshState, u: usize, sphere_radius: f64) -> 
         mesh.move_vertex(u, orig_u);
         return false;
     };
+    let backup = mesh.clone();
     if mesh.insert_site_with_cavity(cw, tw, &cavw).is_err() {
+        *mesh = backup;
+        mesh.move_vertex(u, orig_u);
+        return false;
+    }
+    let all_new_positive = mesh.active_triangle_slots().all(|t| {
+        let tri = mesh.triangles()[t];
+        matches!(
+            orientation_on_sphere(
+                mesh.vertices()[tri[0]],
+                mesh.vertices()[tri[1]],
+                mesh.vertices()[tri[2]]
+            ),
+            Ok(Sign::Positive)
+        )
+    });
+    if !all_new_positive {
+        *mesh = backup;
         mesh.move_vertex(u, orig_u);
         return false;
     }

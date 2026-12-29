@@ -1,3 +1,6 @@
+#[path = "support/triangles.rs"]
+mod triangles;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -2225,33 +2228,37 @@ fn certified_close_land_triangles_preserve_global_faces_and_publication_guards()
 #[test]
 fn certified_regional_land_triangles_keep_vertex_touching_islands() {
     let root = temp_root("regional_land_tri_pinch");
-    let global_path = root.join("global.nml");
+    // Sample the actual regional carve, independent of the global optimizer's orientation.
+    let bbox = "inline:bbox:w=60,e=140,s=-40,n=40";
+    let reference_path = root.join("reference.nml");
     fs::write(
-        &global_path,
-        namelist(&root, "global_tri_pinch", 6, 1_000).replace("mode_grid='hex'", "mode_grid='tri'"),
+        &reference_path,
+        regional_unmasked_namelist(
+            &root,
+            "reference_tri_pinch",
+            "earthmesh",
+            "tri",
+            "CoLM",
+            "bbox",
+            bbox,
+        ),
     )
     .unwrap();
-    let global_run =
-        earthmesh_cli::run_refine_pipeline_namelist(&global_path, &root, 1_000, None).unwrap();
-    let global = earthmesh_cli::unstructured_mesh_io::read_unstructured_mesh_netcdf(
-        &global_run.output.output,
+    let reference_run =
+        earthmesh_cli::run_refine_pipeline_namelist(&reference_path, &root, 1_000, None).unwrap();
+    let reference = earthmesh_cli::unstructured_mesh_io::read_unstructured_mesh_netcdf(
+        &reference_run.output.output,
     )
     .unwrap();
-    assert_eq!(
-        global.m_to_w[2]
-            .iter()
-            .filter(|corner| global.m_to_w[4].contains(corner))
-            .count(),
-        1
-    );
+    let rows = triangles::vertex_touching_pair(&reference.m_to_w);
 
     let landtype = root.join("landtype.nc");
     write_all_ocean(&landtype);
     {
         let mut file = netcdf::append(&landtype).unwrap();
         let mut variable = file.variable_mut("landtype").unwrap();
-        for &row in &[2, 4] {
-            let center = global.m_points[row];
+        for row in rows {
+            let center = reference.m_points[row];
             let lon = (center.lon + 179.5).round().rem_euclid(360.0) as usize;
             let lat = (89.5 - center.lat).round().clamp(0.0, 179.0) as usize;
             variable.put_value(1_i8, [lon, lat]).unwrap();
@@ -2260,14 +2267,7 @@ fn certified_regional_land_triangles_keep_vertex_touching_islands() {
     let regional_path = root.join("regional.nml");
     fs::write(
         &regional_path,
-        regional_land_namelist(
-            &root,
-            "regional_tri_pinch",
-            &landtype,
-            "tri",
-            "bbox",
-            "inline:bbox:w=60,e=140,s=-40,n=40",
-        ),
+        regional_land_namelist(&root, "regional_tri_pinch", &landtype, "tri", "bbox", bbox),
     )
     .unwrap();
     let run = earthmesh_cli::run_refine_pipeline_namelist(&regional_path, &root, 1_000, None)
@@ -2280,6 +2280,9 @@ fn certified_regional_land_triangles_keep_vertex_touching_islands() {
             .unwrap();
     assert_regional_triangles_are_whole_global_subset(&regional, &lineages, &parent_mesh(&run));
     assert_eq!(regional.m_to_w.len() - 2, 2);
+    for row in rows {
+        assert!(regional.m_points[2..].contains(&reference.m_points[row]));
+    }
     assert!(lineages.w.iter().skip(2).collect::<BTreeSet<_>>().len() < lineages.w.len() - 2);
     let parent_path = run.refinement_parent_gridfile().to_path_buf();
     let resources: serde_json::Value =
@@ -2309,7 +2312,7 @@ fn certified_regional_land_triangles_keep_vertex_touching_islands() {
             &landtype,
             "tri",
             "bbox",
-            "inline:bbox:w=60,e=140,s=-40,n=40",
+            bbox,
         )
         .replace("output_format='CoLM'", "output_format='ICON'"),
     )

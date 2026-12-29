@@ -168,7 +168,11 @@ mod tests {
             netcdf::AttributeValue::Str("EarthMesh".to_string())
         );
         assert_eq!(
-            reopened.attribute("sphere_radius").unwrap().value().unwrap(),
+            reopened
+                .attribute("sphere_radius")
+                .unwrap()
+                .value()
+                .unwrap(),
             netcdf::AttributeValue::Double(1.0)
         );
         let _ = std::fs::remove_file(path);

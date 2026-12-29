@@ -127,6 +127,26 @@ workflow:
 
 Use `./mkgrd.x --help` for the top-level usage summary.
 
+### Guided Interactive CLI
+
+Running `earthmesh_cli` (or `./mkgrd.x`) with no arguments in an interactive
+terminal launches a guided menu inspired by OpenBench. Non-interactive/piped
+invocations with no arguments preserve the legacy exit code `2`.
+
+```bash
+earthmesh_cli          # Interactive main menu in a TTY
+earthmesh_cli wizard   # Open the guided main menu explicitly
+earthmesh_cli init [--from project.yaml] # Guided v3 Project YAML wizard (clone preset/YAML, multi-circle, multi-threshold & MERIT-Hydro)
+earthmesh_cli check    # Read-only project validate/lower and file check
+earthmesh_cli run      # Guided dry-run (default) or project execution
+earthmesh_cli quality  # Guided --mesh-quality / --project-quality launcher
+earthmesh_cli models   # List all declarative ModelSpec entries (read-only)
+earthmesh_cli hydro    # Nested MERIT-Hydro / CaMa / workflow submenu
+```
+
+Read-only queries (`models`, `check`), cancelled prompts, and `dry-run`
+previews never write `run_manifest.json` or mutate the working directory.
+
 ## Examples
 
 Runnable examples that do not require external data:

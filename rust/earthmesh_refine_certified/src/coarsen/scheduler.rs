@@ -951,7 +951,8 @@ fn run_elastic_component_epochs_impl(
         // - Keep only deep-core max_level sites (> MAX_LEVEL_TRANSITION_RINGS hops from
         //   any coarser site) frozen; allow the outer max_level transition halo to ease
         //   gradually into coarser levels while certify_local enforces delivered >= required.
-        let mut fixed_sites = edge_sites.clone();
+        let mut hard_fixed_sites = edge_sites.clone();
+        let mut fixed_sites = BTreeSet::new();
         {
             let mut vertex_neighbors: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
             for face in working_mesh.active_triangle_slots() {
@@ -959,7 +960,7 @@ fn run_elastic_component_epochs_impl(
                 let touches_edge = tri.iter().any(|v| edge_sites.contains(v));
                 if region.is_some() && touches_edge {
                     for &v in &tri {
-                        fixed_sites.insert(v);
+                        hard_fixed_sites.insert(v);
                     }
                 }
                 for &a in &tri {
@@ -973,13 +974,16 @@ fn run_elastic_component_epochs_impl(
             if region.is_some() {
                 for site in working_mesh.active_vertex_slots() {
                     if !site_certifies[site] {
-                        fixed_sites.insert(site);
+                        hard_fixed_sites.insert(site);
                     }
                 }
             }
+            fixed_sites.extend(hard_fixed_sites.iter().copied());
             let seeds: Vec<usize> = working_mesh
                 .active_vertex_slots()
-                .filter(|&site| site_delivered_level[site].is_some_and(|lvl| lvl < config.max_level))
+                .filter(|&site| {
+                    site_delivered_level[site].is_some_and(|lvl| lvl < config.max_level)
+                })
                 .collect();
             let dist = super::dual_repair::weighted_transition_distances(
                 &vertex_neighbors,
@@ -1103,20 +1107,22 @@ fn run_elastic_component_epochs_impl(
                 }
             }
             let stage_b_moves = if stage_a_moves > 0 || stage_a_flips > 0 {
-                super::dual_repair::repair_dual_edges_post_relaxation(
+                super::dual_repair::repair_dual_edges_post_relaxation_with_hard_fixed(
                     &mut working_mesh,
                     &edge_sites,
                     &fixed_sites,
+                    &hard_fixed_sites,
                     config.angle_contract,
                     &stage_b_thresholds,
                     timing_enabled,
                     &mut certify_local,
                 )
             } else {
-                super::dual_repair::repair_dual_edges_whole_mesh(
+                super::dual_repair::repair_dual_edges_whole_mesh_with_hard_fixed(
                     &mut working_mesh,
                     &edge_sites,
                     &fixed_sites,
+                    &hard_fixed_sites,
                     config.angle_contract,
                     &stage_b_thresholds,
                     timing_enabled,
@@ -1181,7 +1187,12 @@ fn run_elastic_component_epochs_impl(
                 ));
             }
             if short_circuit {
-                accepted = stage_a_moves + stage_a_flips + stage_b_moves + stage_c_moves;
+                if let Some((_, best_moves, best_mesh)) = best_attempt.take() {
+                    working_mesh = best_mesh;
+                    accepted = best_moves;
+                } else {
+                    accepted = stage_a_moves + stage_a_flips + stage_b_moves + stage_c_moves;
+                }
                 break;
             }
             if attempt_idx + 1 == attempts.len() {

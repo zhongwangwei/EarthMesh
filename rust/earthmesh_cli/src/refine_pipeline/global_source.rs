@@ -1259,6 +1259,7 @@ fn finish_refined(
             realized,
             &config,
             &file_dir,
+            source_gridnum_perdegree,
         );
     }
 

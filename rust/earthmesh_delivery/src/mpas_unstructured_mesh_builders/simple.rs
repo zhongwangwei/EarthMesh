@@ -78,10 +78,21 @@ pub fn build_mpas_simple_mesh_from_unstructured_one_based(
         })
         .collect::<io::Result<Vec<Vec<i32>>>>()?;
 
-    let min_cellwidth = cellwidth.iter().copied().fold(f64::INFINITY, f64::min);
+    let physical_widths = cellwidth.get(trim_cell_rows..).unwrap_or(&[]);
+    let min_cellwidth = physical_widths
+        .iter()
+        .copied()
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .fold(f64::INFINITY, f64::min);
     let mesh_density = cellwidth
         .iter()
-        .map(|width| (min_cellwidth / width).powi(4))
+        .map(|width| {
+            if min_cellwidth.is_finite() && width.is_finite() && *width > 0.0 {
+                (min_cellwidth / width).powi(4)
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     let mut simple = MpasSimpleMesh {

@@ -66,45 +66,17 @@ fn rewrite_mkgrd_mpas_netcdf_format(
     input: &str,
     format: earthmesh_project::MpasNetcdfFormat,
 ) -> Result<String, String> {
-    let mut in_mkgrd = false;
-    let mut found_mkgrd = false;
-    let mut closed_mkgrd = false;
-    let mut out = String::with_capacity(input.len() + 48);
-    let assignment = format!("  NL%mpas_netcdf_format = '{}'\n", format.engine_str());
-
-    for chunk in input.split_inclusive('\n') {
-        let trimmed = chunk.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if !found_mkgrd && (lower == "&mkgrd" || lower.starts_with("&mkgrd ") || lower.starts_with("&mkgrd\t")) {
-            in_mkgrd = true;
-            found_mkgrd = true;
-            out.push_str(chunk);
-            continue;
-        }
-        if in_mkgrd {
-            if trimmed == "/" {
-                out.push_str(&assignment);
-                out.push_str(chunk);
-                in_mkgrd = false;
-                closed_mkgrd = true;
-                continue;
-            }
-            let key = trimmed
-                .split_once('=')
-                .map(|(lhs, _)| lhs.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            if key == "nl%mpas_netcdf_format" || key == "mpas_netcdf_format" {
-                continue;
-            }
-        }
-        out.push_str(chunk);
-    }
-
-    if !found_mkgrd || !closed_mkgrd {
-        return Err("cannot apply --mpas-format: namelist has no closed &mkgrd block".to_string());
-    }
-    earthmesh_core::EarthmeshConfig::from_mkgrd_namelist(&out)
-        .map_err(|err| format!("failed to validate namelist after --mpas-format override: {err}"))?;
+    let value = format!("'{}'", format.engine_str());
+    let out = earthmesh_core::rewrite_namelist_group_fields(
+        input,
+        "mkgrd",
+        "NL",
+        &[("mpas_netcdf_format", &value)],
+    )
+    .map_err(|err| format!("cannot apply --mpas-format: {err}"))?;
+    earthmesh_core::EarthmeshConfig::from_mkgrd_namelist(&out).map_err(|err| {
+        format!("failed to validate namelist after --mpas-format override: {err}")
+    })?;
     Ok(out)
 }
 
@@ -140,10 +112,8 @@ fn stage_namelist_with_mpas_format(
             Ok((sibling_path.to_string_lossy().into_owned(), sibling_path))
         }
         Err(_) => {
-            let dir = env::temp_dir().join(format!(
-                "earthmesh-mpas-fmt-{}-{nanos}",
-                std::process::id()
-            ));
+            let dir =
+                env::temp_dir().join(format!("earthmesh-mpas-fmt-{}-{nanos}", std::process::id()));
             fs::create_dir_all(&dir)
                 .map_err(|err| format!("create temp dir {}: {err}", dir.display()))?;
             let path = dir.join("override.nml");
@@ -321,18 +291,6 @@ fn run_prepared_mkgrd(
         }
     }
 
-    let contents = fs::read_to_string(&namelist)
-        .map_err(|err| format!("failed to read namelist {namelist}: {err}"))?;
-    let config = earthmesh_core::EarthmeshConfig::from_mkgrd_namelist(&contents)
-        .map_err(|err| format!("failed to parse namelist {namelist}: {err}"))?;
-    let worker_count =
-        usize::try_from(config.openmp).map_err(|_| "NL%openmp must be positive".to_string())?;
-    earthmesh_mesh::configure_global_thread_pool(worker_count).map_err(|err| err.to_string())?;
-
-    let workdir = match project_workdir {
-        Some(path) => path,
-        None => env::current_dir().map_err(|err| err.to_string())?,
-    };
     let has_explicit_execution_mode = run_refine_passthrough
         || run_refine_landtype_source
         || run_mask_restart_ocean
@@ -346,6 +304,19 @@ fn run_prepared_mkgrd(
                 .to_string(),
         );
     }
+
+    let contents = fs::read_to_string(&namelist)
+        .map_err(|err| format!("failed to read namelist {namelist}: {err}"))?;
+    let config = earthmesh_core::EarthmeshConfig::from_mkgrd_namelist(&contents)
+        .map_err(|err| format!("failed to parse namelist {namelist}: {err}"))?;
+    let worker_count =
+        usize::try_from(config.openmp).map_err(|_| "NL%openmp must be positive".to_string())?;
+    earthmesh_mesh::configure_global_thread_pool(worker_count).map_err(|err| err.to_string())?;
+
+    let workdir = match project_workdir {
+        Some(path) => path,
+        None => env::current_dir().map_err(|err| err.to_string())?,
+    };
     if !has_explicit_execution_mode {
         let mut auto_refine_state = project
             .as_ref()
@@ -752,16 +723,13 @@ fn run_prepared_mkgrd(
                         model_artifacts.insert(role, path);
                     }
                 } else if spec.config.target.model_format != earthmesh_project::ModelFormat::CoLM {
-                    let parent = refinement_parent_gridfile(&report)
-                        .filter(|parent| *parent != gridfile);
+                    let parent =
+                        refinement_parent_gridfile(&report).filter(|parent| *parent != gridfile);
                     let nxp = usize::try_from(spec.config.try_lower()?.mkgrd.nxp)
                         .ok()
                         .filter(|&n| n > 0);
-                    let mpas_netcdf_format = spec
-                        .config
-                        .delivery
-                        .mpas_netcdf_format
-                        .unwrap_or_default();
+                    let mpas_netcdf_format =
+                        spec.config.delivery.mpas_netcdf_format.unwrap_or_default();
                     let registry = earthmesh_delivery::ModelDeliveryRegistry::default_registry();
                     let outcome = registry
                         .deliver(earthmesh_delivery::ModelDeliveryRequest {
@@ -786,7 +754,8 @@ fn run_prepared_mkgrd(
                     if let Some(reason) = outcome.skip_reason {
                         eprintln!("earthmesh_cli: {reason}; native gridfile retained");
                         if outcome.artifacts.is_empty()
-                            && spec.config.target.model_format == earthmesh_project::ModelFormat::Icon
+                            && spec.config.target.model_format
+                                == earthmesh_project::ModelFormat::Icon
                             && spec.config.target.cell == earthmesh_project::MeshCellKind::Tri
                         {
                             adapter_skip_reason = Some(reason);
@@ -805,6 +774,25 @@ fn run_prepared_mkgrd(
                         }
                     }
                     model_artifacts.extend(outcome.artifacts);
+                }
+                if let Some(coupled) = coupled_outputs(&report) {
+                    for (role, path) in [
+                        ("coupled_land_gridfile", coupled.land_output.output.clone()),
+                        (
+                            "coupled_ocean_gridfile",
+                            coupled.ocean_output.output.clone(),
+                        ),
+                        ("colm_coupling_csv", coupled.coupling_csv.clone()),
+                        (
+                            "colm_coupling_netcdf",
+                            coupled.coupling_netcdf.output.clone(),
+                        ),
+                        ("colm_coupling_quality", coupled.coupling_quality.clone()),
+                        ("colm_coupling_manifest", coupled.manifest.clone()),
+                    ] {
+                        println!("{role}={}", path.display());
+                        model_artifacts.insert(role, path);
+                    }
                 }
                 if let Some(report) = write_project_colm_mesh_delivery(&spec.config, gridfile)? {
                     let pixels_per_degree = spec
@@ -1033,28 +1021,51 @@ fn run_prepared_mkgrd(
 /// that passed before still passes. A namelist that cannot be read or parsed
 /// falls back to the floor rather than failing here -- the later stages parse
 /// it again and report the real problem with the context to explain it.
+fn checked_scale_by_pow4(base: usize, passes: u32) -> Option<usize> {
+    let shift = passes.checked_mul(2)?;
+    let factor = 1usize.checked_shl(shift)?;
+    base.checked_mul(factor)
+}
+
+const DEFAULT_TRIANGLE_BUDGET_FLOOR: usize = 100_000;
+
+fn refine_triangle_budget(
+    base: usize,
+    passes: u32,
+    max_cells_cap: Option<usize>,
+) -> Result<usize, String> {
+    let mut budget = base.max(DEFAULT_TRIANGLE_BUDGET_FLOOR);
+    if let Some(max_cells) = max_cells_cap {
+        budget = budget.max(max_cells);
+    }
+    match checked_scale_by_pow4(base, passes) {
+        Some(scaled) => Ok(budget.max(scaled)),
+        None if max_cells_cap.is_some() => Ok(budget),
+        None => Err("project refined triangle budget exceeds this platform".to_string()),
+    }
+}
+
 fn namelist_triangle_budget(namelist_source: &str) -> usize {
-    const FLOOR: usize = 100_000;
     let Ok(contents) = fs::read_to_string(namelist_source) else {
-        return FLOOR;
+        return DEFAULT_TRIANGLE_BUDGET_FLOOR;
     };
     let Ok(config) = earthmesh_core::EarthmeshConfig::from_mkgrd_namelist(&contents) else {
-        return FLOOR;
+        return DEFAULT_TRIANGLE_BUDGET_FLOOR;
     };
     let Ok(nxp) = usize::try_from(config.nxp) else {
-        return FLOOR;
+        return DEFAULT_TRIANGLE_BUDGET_FLOOR;
     };
     let Some(base) = 20usize
         .checked_mul(nxp)
         .and_then(|scaled| scaled.checked_mul(nxp))
     else {
-        return FLOOR;
+        return DEFAULT_TRIANGLE_BUDGET_FLOOR;
     };
-    let mut budget = base.max(FLOOR);
     if !config.refine {
-        return budget;
+        return base.max(DEFAULT_TRIANGLE_BUDGET_FLOOR);
     }
 
+    let mut max_cells_cap: Option<usize> = None;
     if config
         .refine_backend
         .trim()
@@ -1062,22 +1073,26 @@ fn namelist_triangle_budget(namelist_source: &str) -> usize {
         || earthmesh_inputs::namelist_reader::namelist_has_section(&contents, "certified")
     {
         if let Ok(certified) = earthmesh_cli::read_certified_options(&contents) {
-            budget = budget.max(certified.maximum_cells);
+            max_cells_cap = Some(max_cells_cap.map_or(certified.maximum_cells, |cur| {
+                cur.max(certified.maximum_cells)
+            }));
         }
     }
     if config.refine_backend.trim().eq_ignore_ascii_case("cvsm")
         || earthmesh_inputs::namelist_reader::namelist_has_section(&contents, "cvsm")
     {
         if let Ok(cvsm) = earthmesh_cli::read_cvsm_options(&contents) {
-            budget = budget.max(cvsm.maximum_cells);
+            max_cells_cap =
+                Some(max_cells_cap.map_or(cvsm.maximum_cells, |cur| cur.max(cvsm.maximum_cells)));
         }
     }
 
-    if let Ok(refine) = earthmesh_core::RefineConfig::from_mkrefine_namelist(
+    let passes = earthmesh_core::RefineConfig::from_mkrefine_namelist(
         &contents,
         config.mesh_type.trim(),
         config.mode_grid.trim(),
-    ) {
+    )
+    .map(|refine| {
         let spc_passes = if refine.refine_spc {
             usize::try_from(refine.max_iter_spc.max(0)).unwrap_or(0)
         } else {
@@ -1088,12 +1103,15 @@ fn namelist_triangle_budget(namelist_source: &str) -> usize {
         } else {
             0
         };
-        let passes = spc_passes.max(cal_passes).min(8) as u32;
-        if let Some(scaled) = base.checked_shl(passes * 2) {
-            budget = budget.max(scaled);
-        }
-    }
-    budget
+        spc_passes.max(cal_passes).min(8) as u32
+    })
+    .unwrap_or(0);
+
+    refine_triangle_budget(base, passes, max_cells_cap).unwrap_or_else(|_| {
+        max_cells_cap
+            .unwrap_or(base)
+            .max(DEFAULT_TRIANGLE_BUDGET_FLOOR)
+    })
 }
 
 fn project_triangle_budget(config: &earthmesh_project::ProjectConfig) -> Result<usize, String> {
@@ -1113,9 +1131,20 @@ fn project_triangle_budget(config: &earthmesh_project::ProjectConfig) -> Result<
     } else {
         0
     };
-    base.checked_shl(u32::from(passes) * 2)
-        .map(|budget| budget.max(100_000))
-        .ok_or_else(|| "project refined triangle budget exceeds this platform".to_string())
+    let max_cells_cap = if config.refinement.enabled {
+        match config.refinement.backend {
+            earthmesh_project::RefinementBackend::Cvsm => {
+                Some(config.refinement.cvsm.maximum_cells)
+            }
+            earthmesh_project::RefinementBackend::Certified => {
+                Some(config.refinement.certified.maximum_cells)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    refine_triangle_budget(base, u32::from(passes), max_cells_cap)
 }
 
 fn final_gridfile(
@@ -1148,6 +1177,22 @@ fn icon_nest_run(
         DefaultReport::RefinePipeline(run)
         | DefaultReport::Dispatch(DispatchReport::RefinePipeline(run)) => {
             run.icon_nest_run.as_ref()
+        }
+        _ => None,
+    }
+}
+
+fn coupled_outputs(
+    report: &earthmesh_cli::mkgrd_run_types::MkgrdTopLevelDefaultRestartRefineRunReport,
+) -> Option<&earthmesh_cli::mkgrd_run_types::RefineCoupledOutputReport> {
+    use earthmesh_cli::mkgrd_run_types::{
+        MkgrdTopLevelDefaultRestartRefineRunReport as DefaultReport,
+        MkgrdTopLevelDispatchRunReport as DispatchReport,
+    };
+    match report {
+        DefaultReport::RefinePipeline(run)
+        | DefaultReport::Dispatch(DispatchReport::RefinePipeline(run)) => {
+            run.coupled_outputs.as_ref()
         }
         _ => None,
     }
@@ -1532,6 +1577,9 @@ mod tests {
             DomainConfig::Global,
             ResolutionSpec::Nxp(801),
         );
+        project.refinement.enabled = false;
+        project.quality.on_violation = ViolationPolicy::Warn;
+        assert_eq!(project_triangle_budget(&project).unwrap(), 20 * 801 * 801);
         project.refinement.enabled = true;
         project.refinement.max_passes = 3;
         project.refinement.specified_circle =
@@ -1543,7 +1591,6 @@ mod tests {
                 },
             ));
 
-        project.quality.on_violation = ViolationPolicy::Warn;
         assert_eq!(project_triangle_budget(&project).unwrap(), 821_249_280);
 
         project.quality.on_violation = ViolationPolicy::AutoRefine;
@@ -1616,6 +1663,127 @@ mod tests {
                 .to_string_lossy()
                 .contains("earthmesh-run")
         }));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn checked_scale_by_pow4_returns_none_on_overflow() {
+        assert_eq!(checked_scale_by_pow4(10, 0), Some(10));
+        assert_eq!(checked_scale_by_pow4(10, 2), Some(160));
+        assert_eq!(checked_scale_by_pow4(1, 32), None);
+        assert_eq!(checked_scale_by_pow4(usize::MAX / 2, 1), None);
+    }
+
+    #[test]
+    fn rewrite_mkgrd_mpas_netcdf_format_handles_comments_end_and_commas() {
+        let raw = "&mkgrd\n  NL%EXPNME = 'test', NL%mesh_type = 'atmosmesh', NL%mode_grid = 'hex', NL%output_format = 'MPAS'\n  / ! trailing comment\n&other\n/\n";
+        let updated =
+            rewrite_mkgrd_mpas_netcdf_format(raw, earthmesh_project::MpasNetcdfFormat::Cdf5)
+                .expect("rewrite should succeed");
+        assert!(
+            updated.contains("NL%mpas_netcdf_format = 'cdf5'"),
+            "{updated}"
+        );
+        assert!(updated.contains("/ ! trailing comment"), "{updated}");
+        let end_raw =
+            "&mkgrd\n  NL%mesh_type = 'atmosmesh', NL%mode_grid = 'hex', NL%output_format = 'MPAS', NL%mpas_netcdf_format = 'classic'\n&end\n";
+        let end_updated =
+            rewrite_mkgrd_mpas_netcdf_format(end_raw, earthmesh_project::MpasNetcdfFormat::Cdf5)
+                .expect("rewrite with &end should succeed");
+        assert!(
+            end_updated.contains("NL%mpas_netcdf_format = 'cdf5'"),
+            "{end_updated}"
+        );
+        assert!(
+            !end_updated.contains("'classic'"),
+            "old format value should be replaced: {end_updated}"
+        );
+    }
+
+    #[test]
+    fn mpas_format_override_keeps_following_groups_readable() {
+        for end in [
+            "/",
+            " /",
+            "\n/",
+            "\n&end",
+            "\n$END",
+            " &eNd",
+            ", $end",
+            "/ ! comment",
+        ] {
+            for header in ["&mkgrd ", "&mkgrd\n"] {
+                let raw = format!(
+                    "{header}NL%base_dir='a/!b/', NL%mesh_type='atmosmesh', NL%mode_grid='hex', NL%output_format='MPAS'{end}\r\n\
+                     &cvsm\n NL%uniform_only=.true., NL%maximum_cells=571\n/\n\
+                     &mkrefine\n RL%niter_refine=17\n/\n"
+                );
+                let updated = rewrite_mkgrd_mpas_netcdf_format(
+                    &raw,
+                    earthmesh_project::MpasNetcdfFormat::Cdf5,
+                )
+                .unwrap();
+                let grid = earthmesh_core::EarthmeshConfig::from_mkgrd_namelist(&updated).unwrap();
+                assert_eq!(grid.mpas_netcdf_format, "cdf5", "{updated}");
+                assert_eq!(grid.base_dir, "a/!b/", "{updated}");
+                let cvsm = earthmesh_cli::read_cvsm_options(&updated).unwrap();
+                assert!(cvsm.uniform_only, "{updated}");
+                assert_eq!(cvsm.maximum_cells, 571, "{updated}");
+                let refine = earthmesh_core::namelist_assignments(&updated, "mkrefine").unwrap();
+                assert_eq!(refine.len(), 1, "{updated}");
+                assert_eq!(refine[0].value, "17", "{updated}");
+            }
+        }
+    }
+
+    #[test]
+    fn cvsm_project_and_namelist_triangle_budgets_match_maximum_cells() {
+        let root = std::env::temp_dir().join(format!(
+            "earthmesh_cli_cvsm_budget_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut project = ProjectConfig::scaffold(
+            "cvsm_budget",
+            MeshIntentPreset::AtmosphereMpas,
+            DomainConfig::Global,
+            ResolutionSpec::Nxp(40),
+        );
+        project.refinement.enabled = true;
+        project.refinement.backend = earthmesh_project::RefinementBackend::Cvsm;
+        project.refinement.max_passes = 1;
+        project.refinement.specified_circle =
+            Some(earthmesh_project::SpecifiedCircleRefinements::One(
+                earthmesh_project::SpecifiedCircleRefinement {
+                    lon: 0.0,
+                    lat: 0.0,
+                    radius_km: 100.0,
+                },
+            ));
+        project.refinement.cvsm.maximum_cells = 10_000_000;
+        project.quality.on_violation = ViolationPolicy::Warn;
+
+        let nml_path = root.join("cvsm.nml");
+        fs::write(
+            &nml_path,
+            "&mkgrd\n  NL%EXPNME='cvsm_budget'\n  NL%base_dir='./'\n  NL%NXP=40\n  NL%mesh_type='atmosmesh'\n  NL%mode_grid='hex'\n  NL%mode_file='none'\n  NL%mode_file_description='none'\n  NL%landtype_file='none'\n  NL%mask_domain_global=.true.\n  NL%mask_patch_on=.false.\n  NL%output_format='MPAS'\n  NL%refine=.true.\n  NL%refine_backend='cvsm'\n/\n&mkrefine\n  RL%refine_spc=.true.\n  RL%max_iter_spc=1\n/\n&cvsm\n  NL%maximum_cells=10000000\n/\n",
+        )
+        .unwrap();
+
+        assert_eq!(project_triangle_budget(&project).unwrap(), 10_000_000);
+        assert_eq!(
+            namelist_triangle_budget(nml_path.to_str().unwrap()),
+            10_000_000
+        );
+
+        // On pow4 overflow, maximum_cells is already measured in triangles (no * 2).
+        assert_eq!(
+            refine_triangle_budget(20 * 40 * 40, 32, Some(250_000)).unwrap(),
+            250_000
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 }
