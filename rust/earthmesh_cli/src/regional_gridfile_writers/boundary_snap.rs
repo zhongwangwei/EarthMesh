@@ -2622,7 +2622,7 @@ mod tests {
     #[test]
     fn nearby_island_is_neither_moved_nor_marked_as_outer_wall() {
         let mut mesh = make_rect_mesh(4, 4, 0.05, 2.4, -1.5, 1.5);
-        for row in mesh.w_points[1..].chunks_exact_mut(4) {
+        for row in mesh.w_points[1..].as_chunks_mut::<4>().0 {
             row[1].lon = 0.4;
             row[2].lon = 1.4;
         }
