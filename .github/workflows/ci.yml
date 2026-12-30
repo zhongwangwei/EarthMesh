@@ -133,8 +133,19 @@ jobs:
     name: heavy (cli, system NetCDF)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # Ephemeral runner: skip incremental cache writes and strip DWARF from
+      # ~160 earthmesh_cli integration test binaries so lld does not hit
+      # ENOSPC / SIGBUS on the ~14 GB default root partition.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v5
+      - name: Free runner disk space for CLI test binaries
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /usr/local/.ghcup
+          df -h /
       - name: Install NetCDF system deps
         run: |
           sudo apt-get update
