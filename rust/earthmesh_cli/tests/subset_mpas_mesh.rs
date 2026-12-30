@@ -1,7 +1,9 @@
 //! Subsetting a global MPAS mesh to a region must re-index connectivity
 //! topologically consistently: dropped cells/edges/vertices collapse to the
 //! MPAS `0` no-neighbour marker, a once-interior edge on the new boundary keeps
-//! one real cell, flux-stencil weights for dropped neighbour edges are zeroed,
+//! one real cell and clears its TRiSK stencil (`n_edges_on_edge`,
+//! `edges_on_edge`, `weights_on_edge`) to zero, a surviving interior edge
+//! compacts surviving stencil neighbours and updates `n_edges_on_edge`,
 //! and per-cell/vertex/edge geometry is copied verbatim for the kept rows.
 
 use earthmesh_cli::{mpas_mesh_types::MpasMesh, mpas_topology::subset_mpas_mesh};
@@ -99,10 +101,11 @@ fn keeping_one_cell_collapses_dropped_canonicals_to_zero() {
 
     // The once-interior shared edge e1 keeps its real cell, the other → 0.
     assert_eq!(r.cells_on_edge[1], [1, 0]);
-    // Its stencil neighbours e4,e5 dropped → 0; e2,e3 kept and renumbered.
-    assert_eq!(r.edges_on_edge[1], vec![2, 3, 0, 0]);
-    // Weights for dropped stencil edges zeroed; kept ones preserved.
-    assert_eq!(r.weights_on_edge[1], vec![0.1, 0.2, 0.0, 0.0]);
+    // Newly-boundary edges clear their TRiSK stencil to 0, matching
+    // compute_compact_edge_weights_row / set_weights_on_edge_one_based.
+    assert_eq!(r.n_edges_on_edge[1], 0);
+    assert_eq!(r.edges_on_edge[1], vec![0, 0, 0, 0]);
+    assert_eq!(r.weights_on_edge[1], vec![0.0, 0.0, 0.0, 0.0]);
 
     // Boundary vertex: cellsOnVertex maps dropped cell 2 → 0.
     assert_eq!(r.cells_on_vertex[1], vec![1, 0, 0]);
@@ -146,4 +149,47 @@ fn ordered_subset_preserves_requested_rows_and_rejects_bad_ids() {
     for ids in [&[0][..], &[3], &[1, 1]] {
         assert!(earthmesh_cli::mpas_topology::subset_mpas_mesh_in_cell_order(&g, ids).is_err());
     }
+}
+
+#[test]
+fn interior_edge_compacts_surviving_stencil_and_updates_count() {
+    let mut g = two_cell_global();
+    // Append a 3rd cell (dropped) and a 6th edge owned only by cell 3 (dropped).
+    g.lat_cell.push(33.0);
+    g.lon_cell.push(33.0);
+    g.x_cell.push(33.0);
+    g.y_cell.push(33.0);
+    g.z_cell.push(33.0);
+    g.n_edges_on_cell.push(1);
+    g.cells_on_cell.push(vec![0, 0, 0]);
+    g.vertices_on_cell.push(vec![1, 4, 0]);
+    g.edges_on_cell.push(vec![6, 0, 0]);
+    g.area_cell.push(3.3);
+    g.mesh_density.push(1.0);
+
+    g.lat_edge.push(206.0);
+    g.lon_edge.push(206.0);
+    g.x_edge.push(206.0);
+    g.y_edge.push(206.0);
+    g.z_edge.push(206.0);
+    g.cells_on_edge.push([3, 0]);
+    g.vertices_on_edge.push([1, 4]);
+    g.n_edges_on_edge.push(0);
+    g.edges_on_edge.push(vec![]);
+    g.dv_edge.push(26.0);
+    g.dc_edge.push(36.0);
+    g.angle_edge.push(0.6);
+    g.weights_on_edge.push(vec![]);
+    g.error_segment.push(0.0);
+
+    // Interior edge e1 mixes dropped (6) and surviving (2, 4) stencil edges.
+    g.n_edges_on_edge[1] = 4;
+    g.edges_on_edge[1] = vec![6, 2, 6, 4];
+    g.weights_on_edge[1] = vec![0.9, 0.1, 0.8, 0.3];
+
+    let r = subset_mpas_mesh(&g, &[false, true, true, false]).expect("subset");
+    assert_eq!(r.cells_on_edge[1], [1, 2]);
+    assert_eq!(r.n_edges_on_edge[1], 2);
+    assert_eq!(r.edges_on_edge[1], vec![2, 4, 0, 0]);
+    assert_eq!(r.weights_on_edge[1], vec![0.1, 0.3, 0.0, 0.0]);
 }
